@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Purrallax Community Wallpapers API — Real, zero-dependency, zero-mock server.
+Purrallax community wallpaper HTTP API (stdlib only).
 
 Endpoints:
   GET    /api/health

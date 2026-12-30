@@ -45,7 +45,7 @@ Requires `blood` (`0.0.27`), `clang`, `wayland-protocols`, `libwayland-dev`, `li
 ```bash
 blood check
 blood test
-./packaging/linux/build_deb.sh 0.1.4
+./packaging/linux/build_deb.sh 0.2.0
 ```
 
 ## Community

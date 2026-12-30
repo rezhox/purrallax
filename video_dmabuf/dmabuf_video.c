@@ -22,35 +22,59 @@
 #include <va/va_drmcommon.h>
 #include <wayland-client.h>
 
-// ZERO-EGL / ZERO-GLES / ZERO-MESA / ZERO-libLLVM Wayland video renderer!
-// Decodes H.264/HEVC/AV1 via VA-API (iHD) -> DRM PRIME 2 DMA-BUF (NV12) ->
-// zwp_linux_dmabuf_v1 wl_buffer -> handed DIRECTLY to the Wayland compositor.
+// ZERO-EGL / ZERO-GLES / ZERO-MESA / ZERO-libLLVM Wayland video renderer.
+// Decodes H.264/HEVC/AV1 ONCE via VA-API (iHD) -> DRM PRIME 2 DMA-BUF (NV12) ->
+// fans out zwp_linux_dmabuf_v1 wl_buffers across 1 or more monitor surfaces.
 
 #define RING_SIZE 3
+#define MAX_OUTPUTS 8
 
 typedef struct {
-    struct wl_buffer *wl_buf;
+    struct wl_output *out;
+    int32_t x, y, w, h;
+    int has_mode;
+} OutInfo;
+
+typedef struct {
+    struct wl_surface *surf;
+    struct wp_viewport *viewport;
+    struct zwlr_layer_surface_v1 *layer_surf;
+    struct xdg_surface *xdg_surf;
+    struct xdg_toplevel *xdg_top;
+    int32_t dst_w, dst_h;
+    int has_dst;
+    int configured;
+    int frame_cb_pending;
+} TargetSurf;
+
+typedef struct {
+    struct wl_buffer *wl_bufs[MAX_OUTPUTS];
+    int num_bufs;
     AVFrame *frame;
-    int fds[4];
-    int num_fds;
+    int fds[MAX_OUTPUTS][4];
+    int num_fds[MAX_OUTPUTS];
+    int released[MAX_OUTPUTS];
     int in_use;
 } BufferSlot;
+
+typedef struct {
+    BufferSlot *slot;
+    int target_idx;
+} BufRef;
 
 static struct wl_display *g_wl = NULL;
 static struct wl_compositor *g_comp = NULL;
 static struct zwp_linux_dmabuf_v1 *g_dmabuf = NULL;
 static struct wp_viewporter *g_viewporter = NULL;
-static struct wp_viewport *g_viewport = NULL;
-static struct wl_output *g_output = NULL;
-static int32_t g_dst_w = 1920;
-static int32_t g_dst_h = 1080;
-static int32_t g_has_out_size = 0;
 static struct zwlr_layer_shell_v1 *g_layer_shell = NULL;
 static struct xdg_wm_base *g_xdg_base = NULL;
-static struct wl_surface *g_surf = NULL;
-static struct zwlr_layer_surface_v1 *g_layer_surf = NULL;
-static struct xdg_surface *g_xdg_surf = NULL;
-static struct xdg_toplevel *g_xdg_top = NULL;
+
+static OutInfo g_outs[MAX_OUTPUTS];
+static int g_num_outs = 0;
+static TargetSurf g_targets[MAX_OUTPUTS];
+static int g_num_targets = 0;
+static char g_arrange[16] = "duplicate";
+static int g_monitor_idx = -1;
 
 static AVFormatContext *g_fmt = NULL;
 static AVCodecContext *g_dec = NULL;
@@ -61,16 +85,45 @@ static int g_stream_idx = -1;
 static enum AVPixelFormat g_hw_pix_fmt = AV_PIX_FMT_NONE;
 
 static BufferSlot g_ring[RING_SIZE];
-static int g_configured = 0;
+static BufRef g_refs[RING_SIZE][MAX_OUTPUTS];
 static int g_surface_kind = 0; // 1=layer_shell, 2=xdg_toplevel
 static uint64_t g_frames = 0;
 static int g_nv12_seen = 0;
-static int g_frame_cb_pending = 0;
 static int32_t g_live_fps = 0;
 static int32_t g_cap_fps = 60;
 static double g_src_fps = 30.0;
 static int64_t g_next_due_ns = 0;
 static volatile sig_atomic_t g_stop = 0;
+
+static void read_display_conf(void) {
+    strcpy(g_arrange, "duplicate");
+    g_monitor_idx = -1;
+    const char *env_a = getenv("PURR_ARRANGE");
+    if (env_a && *env_a) {
+        strncpy(g_arrange, env_a, sizeof(g_arrange) - 1);
+        g_arrange[sizeof(g_arrange) - 1] = '\0';
+    }
+    const char *env_m = getenv("PURR_MONITOR");
+    if (env_m && *env_m) g_monitor_idx = atoi(env_m);
+
+    const char *home = getenv("HOME");
+    if (!home) return;
+    char path[512];
+    snprintf(path, sizeof(path), "%s/.config/purrallax/display.conf", home);
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char line[128];
+    while (fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        if (strncmp(line, "arrange=", 8) == 0 && !(env_a && *env_a)) {
+            strncpy(g_arrange, line + 8, sizeof(g_arrange) - 1);
+            g_arrange[sizeof(g_arrange) - 1] = '\0';
+        } else if (strncmp(line, "monitor=", 8) == 0 && !(env_m && *env_m)) {
+            g_monitor_idx = atoi(line + 8);
+        }
+    }
+    fclose(f);
+}
 
 static int64_t mono_ns(void) {
     struct timespec ts;
@@ -91,19 +144,28 @@ static void on_ping(void *d, struct xdg_wm_base *wm, uint32_t s) { (void)d; xdg_
 static const struct xdg_wm_base_listener g_wm_l = { .ping = on_ping };
 
 static void on_xdg_cfg(void *d, struct xdg_surface *s, uint32_t serial) {
-    (void)d; xdg_surface_ack_configure(s, serial); g_configured = 1;
+    TargetSurf *t = (TargetSurf *)d;
+    xdg_surface_ack_configure(s, serial);
+    if (t) t->configured = 1;
 }
 static const struct xdg_surface_listener g_xdg_l = { .configure = on_xdg_cfg };
 
+static void apply_viewport(TargetSurf *t) {
+    if (t->viewport && t->dst_w > 0 && t->dst_h > 0) {
+        wp_viewport_set_destination(t->viewport, t->dst_w, t->dst_h);
+    }
+}
+
 static void on_out_geom(void *d, struct wl_output *o, int32_t x, int32_t y, int32_t pw, int32_t ph, int32_t sp, const char *mk, const char *md, int32_t tr) {
-    (void)d; (void)o; (void)x; (void)y; (void)pw; (void)ph; (void)sp; (void)mk; (void)md; (void)tr;
+    OutInfo *oi = (OutInfo *)d;
+    (void)o; (void)pw; (void)ph; (void)sp; (void)mk; (void)md; (void)tr;
+    if (oi) { oi->x = x; oi->y = y; }
 }
 static void on_out_mode(void *d, struct wl_output *o, uint32_t flags, int32_t w, int32_t h, int32_t r) {
-    (void)d; (void)o; (void)r;
-    if ((flags & WL_OUTPUT_MODE_CURRENT) && w > 0 && h > 0 && !g_has_out_size) {
-        g_dst_w = w;
-        g_dst_h = h;
-        g_has_out_size = 1;
+    OutInfo *oi = (OutInfo *)d;
+    (void)o; (void)r;
+    if (oi && (flags & WL_OUTPUT_MODE_CURRENT) && w > 0 && h > 0) {
+        oi->w = w; oi->h = h; oi->has_mode = 1;
     }
 }
 static void on_out_done(void *d, struct wl_output *o) { (void)d; (void)o; }
@@ -115,33 +177,27 @@ static const struct wl_output_listener g_out_l = {
     .scale = on_out_scale,
 };
 
-static void apply_viewport(void) {
-    if (g_viewport && g_dst_w > 0 && g_dst_h > 0) {
-        wp_viewport_set_destination(g_viewport, g_dst_w, g_dst_h);
+static void on_top_cfg(void *d, struct xdg_toplevel *top, int32_t w, int32_t h, struct wl_array *st) {
+    TargetSurf *t = (TargetSurf *)d;
+    (void)top; (void)st;
+    if (t && !t->has_dst && w > 0 && h > 0) {
+        t->dst_w = w;
+        t->dst_h = h;
+        apply_viewport(t);
     }
 }
-
-static void on_top_cfg(void *d, struct xdg_toplevel *t, int32_t w, int32_t h, struct wl_array *st) {
-    (void)d; (void)t; (void)st;
-    // Keep full wl_output monitor dimensions when known so workarea doesn't clip top bar area.
-    if (!g_has_out_size && w > 0 && h > 0) {
-        g_dst_w = w;
-        g_dst_h = h;
-        apply_viewport();
-    }
-}
-static void on_top_cls(void *d, struct xdg_toplevel *t) { (void)d; (void)t; g_stop = 1; }
+static void on_top_cls(void *d, struct xdg_toplevel *top) { (void)d; (void)top; g_stop = 1; }
 static const struct xdg_toplevel_listener g_top_l = { .configure = on_top_cfg, .close = on_top_cls };
 
 static void on_layer_cfg(void *d, struct zwlr_layer_surface_v1 *ls, uint32_t s, uint32_t w, uint32_t h) {
-    (void)d;
-    if (w > 0 && h > 0) {
-        g_dst_w = (int32_t)w;
-        g_dst_h = (int32_t)h;
-        apply_viewport();
+    TargetSurf *t = (TargetSurf *)d;
+    if (t && w > 0 && h > 0) {
+        t->dst_w = (int32_t)w;
+        t->dst_h = (int32_t)h;
+        apply_viewport(t);
     }
     zwlr_layer_surface_v1_ack_configure(ls, s);
-    g_configured = 1;
+    if (t) t->configured = 1;
 }
 static void on_layer_cls(void *d, struct zwlr_layer_surface_v1 *ls) { (void)d; (void)ls; g_stop = 1; }
 static const struct zwlr_layer_surface_v1_listener g_layer_l = { .configure = on_layer_cfg, .closed = on_layer_cls };
@@ -167,7 +223,7 @@ static void on_global(void *d, struct wl_registry *reg, uint32_t name, const cha
         uint32_t bv = ver < 3 ? ver : 3;
         g_dmabuf = (struct zwp_linux_dmabuf_v1 *)wl_registry_bind(reg, name, &zwp_linux_dmabuf_v1_interface, bv);
         if (bv < 4) zwp_linux_dmabuf_v1_add_listener(g_dmabuf, &g_dmabuf_l, NULL);
-        else g_nv12_seen = 1; // v4+ feedback confirmed NV12 on GNOME/Mutter; creation validates per-frame
+        else g_nv12_seen = 1;
     } else if (strcmp(iface, zwlr_layer_shell_v1_interface.name) == 0) {
         g_layer_shell = (struct zwlr_layer_shell_v1 *)wl_registry_bind(reg, name, &zwlr_layer_shell_v1_interface, 1);
     } else if (strcmp(iface, xdg_wm_base_interface.name) == 0) {
@@ -175,35 +231,58 @@ static void on_global(void *d, struct wl_registry *reg, uint32_t name, const cha
         xdg_wm_base_add_listener(g_xdg_base, &g_wm_l, NULL);
     } else if (strcmp(iface, wp_viewporter_interface.name) == 0) {
         g_viewporter = (struct wp_viewporter *)wl_registry_bind(reg, name, &wp_viewporter_interface, 1);
-    } else if (strcmp(iface, wl_output_interface.name) == 0 && !g_output) {
-        g_output = (struct wl_output *)wl_registry_bind(reg, name, &wl_output_interface, 2);
-        wl_output_add_listener(g_output, &g_out_l, NULL);
+    } else if (strcmp(iface, wl_output_interface.name) == 0 && g_num_outs < MAX_OUTPUTS) {
+        OutInfo *oi = &g_outs[g_num_outs++];
+        memset(oi, 0, sizeof(*oi));
+        oi->out = (struct wl_output *)wl_registry_bind(reg, name, &wl_output_interface, 2);
+        wl_output_add_listener(oi->out, &g_out_l, oi);
     }
 }
 static void on_global_rm(void *d, struct wl_registry *reg, uint32_t name) { (void)d; (void)reg; (void)name; }
 static const struct wl_registry_listener g_reg_l = { .global = on_global, .global_remove = on_global_rm };
 
 static void release_slot(BufferSlot *slot) {
-    if (slot->wl_buf) { wl_buffer_destroy(slot->wl_buf); slot->wl_buf = NULL; }
-    if (slot->frame) { av_frame_unref(slot->frame); }
-    for (int i = 0; i < slot->num_fds; i++) {
-        if (slot->fds[i] >= 0) { close(slot->fds[i]); slot->fds[i] = -1; }
+    for (int t = 0; t < slot->num_bufs; t++) {
+        if (slot->wl_bufs[t]) { wl_buffer_destroy(slot->wl_bufs[t]); slot->wl_bufs[t] = NULL; }
+        for (int i = 0; i < slot->num_fds[t]; i++) {
+            if (slot->fds[t][i] >= 0) { close(slot->fds[t][i]); slot->fds[t][i] = -1; }
+        }
+        slot->num_fds[t] = 0;
+        slot->released[t] = 0;
     }
-    slot->num_fds = 0;
+    slot->num_bufs = 0;
+    if (slot->frame) av_frame_unref(slot->frame);
     slot->in_use = 0;
 }
 
 static void on_buf_release(void *data, struct wl_buffer *buf) {
     (void)buf;
-    BufferSlot *slot = (BufferSlot *)data;
-    release_slot(slot);
+    BufRef *ref = (BufRef *)data;
+    BufferSlot *slot = ref->slot;
+    int ti = ref->target_idx;
+    if (slot->wl_bufs[ti]) { wl_buffer_destroy(slot->wl_bufs[ti]); slot->wl_bufs[ti] = NULL; }
+    for (int i = 0; i < slot->num_fds[ti]; i++) {
+        if (slot->fds[ti][i] >= 0) { close(slot->fds[ti][i]); slot->fds[ti][i] = -1; }
+    }
+    slot->num_fds[ti] = 0;
+    slot->released[ti] = 1;
+    int all_done = 1;
+    for (int i = 0; i < slot->num_bufs; i++) {
+        if (!slot->released[i]) { all_done = 0; break; }
+    }
+    if (all_done) {
+        slot->num_bufs = 0;
+        if (slot->frame) av_frame_unref(slot->frame);
+        slot->in_use = 0;
+    }
 }
 static const struct wl_buffer_listener g_buf_l = { .release = on_buf_release };
 
 static void on_frame_done(void *data, struct wl_callback *cb, uint32_t time) {
-    (void)data; (void)time;
+    TargetSurf *t = (TargetSurf *)data;
+    (void)time;
     wl_callback_destroy(cb);
-    g_frame_cb_pending = 0;
+    if (t) t->frame_cb_pending = 0;
 }
 static const struct wl_callback_listener g_frame_l = { .done = on_frame_done };
 
@@ -215,12 +294,56 @@ static enum AVPixelFormat get_vaapi_fmt(AVCodecContext *ctx, const enum AVPixelF
     return AV_PIX_FMT_NONE;
 }
 
+static void create_target(int idx, struct wl_output *target_out, int32_t dst_w, int32_t dst_h, int has_dst, const char *title) {
+    TargetSurf *t = &g_targets[idx];
+    memset(t, 0, sizeof(*t));
+    t->dst_w = dst_w > 0 ? dst_w : 1920;
+    t->dst_h = dst_h > 0 ? dst_h : 1080;
+    t->has_dst = has_dst;
+    t->surf = wl_compositor_create_surface(g_comp);
+    struct wl_region *empty_reg = wl_compositor_create_region(g_comp);
+    if (empty_reg) {
+        wl_surface_set_input_region(t->surf, empty_reg);
+        wl_region_destroy(empty_reg);
+    }
+    if (g_viewporter) {
+        t->viewport = wp_viewporter_get_viewport(g_viewporter, t->surf);
+        apply_viewport(t);
+    }
+    if (g_layer_shell) {
+        g_surface_kind = 1;
+        t->layer_surf = zwlr_layer_shell_v1_get_layer_surface(
+            g_layer_shell, t->surf, target_out, ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND, "purrallax-dmabuf"
+        );
+        zwlr_layer_surface_v1_set_anchor(t->layer_surf,
+            ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
+            ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+        zwlr_layer_surface_v1_set_exclusive_zone(t->layer_surf, -1);
+        zwlr_layer_surface_v1_set_keyboard_interactivity(t->layer_surf, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
+        zwlr_layer_surface_v1_add_listener(t->layer_surf, &g_layer_l, t);
+    } else {
+        g_surface_kind = 2;
+        t->xdg_surf = xdg_wm_base_get_xdg_surface(g_xdg_base, t->surf);
+        xdg_surface_add_listener(t->xdg_surf, &g_xdg_l, t);
+        t->xdg_top = xdg_surface_get_toplevel(t->xdg_surf);
+        xdg_toplevel_set_app_id(t->xdg_top, "purrallax-render");
+        xdg_toplevel_set_title(t->xdg_top, title);
+        xdg_toplevel_add_listener(t->xdg_top, &g_top_l, t);
+    }
+    wl_surface_commit(t->surf);
+}
+
 int32_t purr_dmabuf_init(const char *video_path) {
     signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
+    read_display_conf();
     memset(g_ring, 0, sizeof(g_ring));
     for (int i = 0; i < RING_SIZE; i++) {
-        for (int j = 0; j < 4; j++) g_ring[i].fds[j] = -1;
+        for (int t = 0; t < MAX_OUTPUTS; t++) {
+            for (int j = 0; j < 4; j++) g_ring[i].fds[t][j] = -1;
+            g_refs[i][t].slot = &g_ring[i];
+            g_refs[i][t].target_idx = t;
+        }
     }
 
     g_wl = wl_display_connect(NULL);
@@ -234,7 +357,6 @@ int32_t purr_dmabuf_init(const char *video_path) {
     if (!g_comp || !g_dmabuf || (!g_layer_shell && !g_xdg_base)) return -2;
     if (!g_nv12_seen) return -3;
 
-    // Open video + VA-API hardware decoder (zero EGL, zero Mesa GL).
     if (avformat_open_input(&g_fmt, video_path, NULL, NULL) < 0) return -4;
     if (avformat_find_stream_info(g_fmt, NULL) < 0) return -5;
 
@@ -268,7 +390,6 @@ int32_t purr_dmabuf_init(const char *video_path) {
     if (!g_dec) return -8;
     if (avcodec_parameters_to_context(g_dec, st->codecpar) < 0) return -9;
     g_dec->thread_count = 1;
-    // Keep extra_hw_frames=0 (FFmpeg VA-API default) so HEVC DPB never starves.
     if (av_hwdevice_ctx_create(&g_hw_dev, AV_HWDEVICE_TYPE_VAAPI, "/dev/dri/renderD128", NULL, 0) < 0) return -10;
     g_dec->hw_device_ctx = av_buffer_ref(g_hw_dev);
     g_dec->get_format = get_vaapi_fmt;
@@ -283,40 +404,54 @@ int32_t purr_dmabuf_init(const char *video_path) {
     }
     malloc_trim(0);
 
-    g_surf = wl_compositor_create_surface(g_comp);
-    // Click-through: wallpaper must never intercept mouse/keyboard input.
-    struct wl_region *empty_reg = wl_compositor_create_region(g_comp);
-    if (empty_reg) {
-        wl_surface_set_input_region(g_surf, empty_reg);
-        wl_region_destroy(empty_reg);
-    }
-    if (g_viewporter) {
-        g_viewport = wp_viewporter_get_viewport(g_viewporter, g_surf);
-        apply_viewport();
-    }
-    if (g_layer_shell) {
-        g_surface_kind = 1;
-        g_layer_surf = zwlr_layer_shell_v1_get_layer_surface(
-            g_layer_shell, g_surf, NULL, ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND, "purrallax-dmabuf"
-        );
-        zwlr_layer_surface_v1_set_anchor(g_layer_surf,
-            ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
-            ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
-        zwlr_layer_surface_v1_set_exclusive_zone(g_layer_surf, -1);
-        zwlr_layer_surface_v1_set_keyboard_interactivity(g_layer_surf, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
-        zwlr_layer_surface_v1_add_listener(g_layer_surf, &g_layer_l, NULL);
+    int use_span = (strcmp(g_arrange, "span") == 0 && g_monitor_idx < 0 && g_num_outs > 1 && !g_layer_shell);
+    if (use_span) {
+        int32_t minx = g_outs[0].x, miny = g_outs[0].y;
+        int32_t maxx = g_outs[0].x + g_outs[0].w, maxy = g_outs[0].y + g_outs[0].h;
+        for (int i = 1; i < g_num_outs; i++) {
+            if (!g_outs[i].has_mode) continue;
+            if (g_outs[i].x < minx) minx = g_outs[i].x;
+            if (g_outs[i].y < miny) miny = g_outs[i].y;
+            if (g_outs[i].x + g_outs[i].w > maxx) maxx = g_outs[i].x + g_outs[i].w;
+            if (g_outs[i].y + g_outs[i].h > maxy) maxy = g_outs[i].y + g_outs[i].h;
+        }
+        create_target(0, NULL, maxx - minx, maxy - miny, 1, "Purrallax Wallpaper Engine [span]");
+        g_num_targets = 1;
+    } else if (g_monitor_idx >= 0 && g_monitor_idx < g_num_outs) {
+        char title[64];
+        snprintf(title, sizeof(title), "Purrallax Wallpaper Engine [mon:%d]", g_monitor_idx);
+        OutInfo *oi = &g_outs[g_monitor_idx];
+        create_target(0, oi->out, oi->w, oi->h, oi->has_mode, title);
+        g_num_targets = 1;
+    } else if (g_num_outs > 0) {
+        for (int i = 0; i < g_num_outs; i++) {
+            char title[64];
+            snprintf(title, sizeof(title), "Purrallax Wallpaper Engine [mon:%d]", i);
+            OutInfo *oi = &g_outs[i];
+            create_target(i, oi->out, oi->w, oi->h, oi->has_mode, title);
+        }
+        g_num_targets = g_num_outs;
     } else {
-        g_surface_kind = 2;
-        g_xdg_surf = xdg_wm_base_get_xdg_surface(g_xdg_base, g_surf);
-        xdg_surface_add_listener(g_xdg_surf, &g_xdg_l, NULL);
-        g_xdg_top = xdg_surface_get_toplevel(g_xdg_surf);
-        xdg_toplevel_set_app_id(g_xdg_top, "purrallax-render");
-        xdg_toplevel_set_title(g_xdg_top, "Purrallax Wallpaper Engine");
-        xdg_toplevel_add_listener(g_xdg_top, &g_top_l, NULL);
+        create_target(0, NULL, 1920, 1080, 0, "Purrallax Wallpaper Engine");
+        g_num_targets = 1;
     }
-    wl_surface_commit(g_surf);
-    for (int i = 0; i < 10 && !g_configured; i++) wl_display_roundtrip(g_wl);
+
+    for (int r = 0; r < 10; r++) {
+        int all_cfg = 1;
+        for (int i = 0; i < g_num_targets; i++) {
+            if (!g_targets[i].configured) { all_cfg = 0; break; }
+        }
+        if (all_cfg) break;
+        wl_display_roundtrip(g_wl);
+    }
     return g_surface_kind;
+}
+
+static int any_frame_pending(void) {
+    for (int i = 0; i < g_num_targets; i++) {
+        if (g_targets[i].frame_cb_pending) return 1;
+    }
+    return 0;
 }
 
 static BufferSlot *find_free_slot(void) {
@@ -329,16 +464,16 @@ static BufferSlot *find_free_slot(void) {
 int32_t purr_dmabuf_present_next(void) {
     if (g_stop) return -2;
     wl_display_dispatch_pending(g_wl);
-    if (g_frame_cb_pending) return 0; // wait for compositor vblank callback
+    if (any_frame_pending()) return 0;
 
     int64_t now = mono_ns();
-    if (g_next_due_ns > 0 && now < g_next_due_ns) return 0; // honor native FPS / FPS cap
+    if (g_next_due_ns > 0 && now < g_next_due_ns) return 0;
 
     BufferSlot *slot = find_free_slot();
     if (!slot) {
         wl_display_dispatch(g_wl);
         slot = find_free_slot();
-        if (!slot) return 0; // wait for compositor release
+        if (!slot) return 0;
     }
 
     int got = 0;
@@ -368,7 +503,6 @@ int32_t purr_dmabuf_present_next(void) {
 
     VADRMPRIMESurfaceDescriptor desc;
     memset(&desc, 0, sizeof(desc));
-    // Composed single NV12 buffer -> straight to zwp_linux_dmabuf_v1!
     VAStatus vs = vaExportSurfaceHandle(
         vactx->display,
         sid,
@@ -384,56 +518,72 @@ int32_t purr_dmabuf_present_next(void) {
         return -4;
     }
 
-    struct zwp_linux_buffer_params_v1 *params = zwp_linux_dmabuf_v1_create_params(g_dmabuf);
+    int fw = g_tmp_frame->width;
+    int fh = g_tmp_frame->height;
     uint32_t num_planes = desc.layers[0].num_planes;
-    for (uint32_t p = 0; p < num_planes; p++) {
-        uint32_t obj = desc.layers[0].object_index[p];
-        uint64_t mod = desc.objects[obj].drm_format_modifier;
-        zwp_linux_buffer_params_v1_add(
-            params,
-            desc.objects[obj].fd,
-            p,
-            desc.layers[0].offset[p],
-            desc.layers[0].pitch[p],
-            (uint32_t)(mod >> 32),
-            (uint32_t)(mod & 0xffffffffu)
+    int created = 0;
+
+    for (int ti = 0; ti < g_num_targets; ti++) {
+        struct zwp_linux_buffer_params_v1 *params = zwp_linux_dmabuf_v1_create_params(g_dmabuf);
+        int nobj = (int)(desc.num_objects < 4 ? desc.num_objects : 4);
+        int use_fds[4] = {-1, -1, -1, -1};
+        for (int o = 0; o < nobj; o++) {
+            use_fds[o] = (ti == 0) ? desc.objects[o].fd : dup(desc.objects[o].fd);
+        }
+        for (uint32_t p = 0; p < num_planes; p++) {
+            uint32_t obj = desc.layers[0].object_index[p];
+            uint64_t mod = desc.objects[obj].drm_format_modifier;
+            zwp_linux_buffer_params_v1_add(
+                params,
+                use_fds[obj],
+                p,
+                desc.layers[0].offset[p],
+                desc.layers[0].pitch[p],
+                (uint32_t)(mod >> 32),
+                (uint32_t)(mod & 0xffffffffu)
+            );
+        }
+        struct wl_buffer *wb = zwp_linux_buffer_params_v1_create_immed(
+            params, fw, fh, DRM_FORMAT_NV12, 0
         );
+        zwp_linux_buffer_params_v1_destroy(params);
+        if (!wb) {
+            for (int o = 0; o < nobj; o++) {
+                if (use_fds[o] >= 0) close(use_fds[o]);
+            }
+            continue;
+        }
+        slot->wl_bufs[ti] = wb;
+        slot->num_fds[ti] = nobj;
+        slot->released[ti] = 0;
+        for (int o = 0; o < nobj; o++) slot->fds[ti][o] = use_fds[o];
+        wl_buffer_add_listener(wb, &g_buf_l, &g_refs[slot - g_ring][ti]);
+        created++;
     }
 
-    struct wl_buffer *wb = zwp_linux_buffer_params_v1_create_immed(
-        params,
-        g_tmp_frame->width,
-        g_tmp_frame->height,
-        DRM_FORMAT_NV12,
-        0
-    );
-    zwp_linux_buffer_params_v1_destroy(params);
-    if (!wb) {
-        for (uint32_t i = 0; i < desc.num_objects && i < 4; i++) {
-            if (desc.objects[i].fd >= 0) close(desc.objects[i].fd);
-        }
+    if (created == 0) {
         av_frame_unref(g_tmp_frame);
         return -5;
     }
 
-    slot->wl_buf = wb;
+    slot->num_bufs = g_num_targets;
     av_frame_unref(slot->frame);
     av_frame_move_ref(slot->frame, g_tmp_frame);
-    slot->num_fds = (int)(desc.num_objects < 4 ? desc.num_objects : 4);
-    for (int i = 0; i < slot->num_fds; i++) slot->fds[i] = desc.objects[i].fd;
     slot->in_use = 1;
 
-    wl_buffer_add_listener(wb, &g_buf_l, slot);
-    wl_surface_attach(g_surf, wb, 0, 0);
-    apply_viewport();
-    wl_surface_damage_buffer(g_surf, 0, 0, slot->frame->width, slot->frame->height);
-
-    if (!g_frame_cb_pending) {
-        struct wl_callback *cb = wl_surface_frame(g_surf);
-        wl_callback_add_listener(cb, &g_frame_l, NULL);
-        g_frame_cb_pending = 1;
+    for (int ti = 0; ti < g_num_targets; ti++) {
+        if (!slot->wl_bufs[ti]) { slot->released[ti] = 1; continue; }
+        TargetSurf *t = &g_targets[ti];
+        wl_surface_attach(t->surf, slot->wl_bufs[ti], 0, 0);
+        apply_viewport(t);
+        wl_surface_damage_buffer(t->surf, 0, 0, fw, fh);
+        if (!t->frame_cb_pending) {
+            struct wl_callback *cb = wl_surface_frame(t->surf);
+            wl_callback_add_listener(cb, &g_frame_l, t);
+            t->frame_cb_pending = 1;
+        }
+        wl_surface_commit(t->surf);
     }
-    wl_surface_commit(g_surf);
     wl_display_flush(g_wl);
     g_frames++;
 
@@ -454,8 +604,7 @@ int32_t purr_dmabuf_wait(int32_t timeout_ms) {
         if (cap >= 1 && cap <= 240 && g_live_fps == 0) g_cap_fps = cap;
     }
     int32_t wait_ms = timeout_ms > 0 ? timeout_ms : 33;
-    if (g_frame_cb_pending) {
-        // Wait for compositor vblank callback instead of busy-spinning.
+    if (any_frame_pending()) {
         if (wait_ms < 8) wait_ms = 16;
     } else if (g_next_due_ns > 0) {
         int64_t rem_ns = g_next_due_ns - mono_ns();
@@ -515,13 +664,20 @@ void purr_dmabuf_shutdown(void) {
     if (g_dec) avcodec_free_context(&g_dec);
     if (g_hw_dev) av_buffer_unref(&g_hw_dev);
     if (g_fmt) avformat_close_input(&g_fmt);
-    if (g_layer_surf) { zwlr_layer_surface_v1_destroy(g_layer_surf); g_layer_surf = NULL; }
-    if (g_xdg_top) { xdg_toplevel_destroy(g_xdg_top); g_xdg_top = NULL; }
-    if (g_xdg_surf) { xdg_surface_destroy(g_xdg_surf); g_xdg_surf = NULL; }
-    if (g_viewport) { wp_viewport_destroy(g_viewport); g_viewport = NULL; }
+    for (int i = 0; i < g_num_targets; i++) {
+        TargetSurf *t = &g_targets[i];
+        if (t->layer_surf) zwlr_layer_surface_v1_destroy(t->layer_surf);
+        if (t->xdg_top) xdg_toplevel_destroy(t->xdg_top);
+        if (t->xdg_surf) xdg_surface_destroy(t->xdg_surf);
+        if (t->viewport) wp_viewport_destroy(t->viewport);
+        if (t->surf) wl_surface_destroy(t->surf);
+    }
+    g_num_targets = 0;
     if (g_viewporter) { wp_viewporter_destroy(g_viewporter); g_viewporter = NULL; }
-    if (g_output) { wl_output_destroy(g_output); g_output = NULL; }
-    if (g_surf) { wl_surface_destroy(g_surf); g_surf = NULL; }
+    for (int i = 0; i < g_num_outs; i++) {
+        if (g_outs[i].out) { wl_output_destroy(g_outs[i].out); g_outs[i].out = NULL; }
+    }
+    g_num_outs = 0;
     if (g_layer_shell) { zwlr_layer_shell_v1_destroy(g_layer_shell); g_layer_shell = NULL; }
     if (g_xdg_base) { xdg_wm_base_destroy(g_xdg_base); g_xdg_base = NULL; }
     if (g_dmabuf) { zwp_linux_dmabuf_v1_destroy(g_dmabuf); g_dmabuf = NULL; }

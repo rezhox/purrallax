@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-VER="${1:-0.1.4}"
+VER="${1:-0.2.0}"
 ARCH="${2:-amd64}"
 PKG_NAME="purrallax_${VER}_${ARCH}"
 STAGE="$ROOT/dist/$PKG_NAME"

@@ -97,12 +97,38 @@ export default class PurrallaxAnchorExtension extends Extension {
         if (wmClass.includes('studio'))
             return false;
         const title = win.get_title() || '';
-        return WORKER_APP_IDS.has(wmClass) || WORKER_TITLES.has(title);
+        if (WORKER_APP_IDS.has(wmClass) || WORKER_TITLES.has(title))
+            return true;
+        return title.startsWith('Purrallax Wallpaper Engine') || title.startsWith('Purrallax Static');
     }
 
     _rectFor(win) {
         const monitors = Main.layoutManager.monitors;
+        const title = win?.get_title?.() || '';
         if (monitors && monitors.length > 0) {
+            // [span] covers the union bounding box across all monitors.
+            if (title.includes('[span]')) {
+                let minX = monitors[0].x;
+                let minY = monitors[0].y;
+                let maxX = monitors[0].x + monitors[0].width;
+                let maxY = monitors[0].y + monitors[0].height;
+                for (let i = 1; i < monitors.length; i++) {
+                    const m = monitors[i];
+                    if (m.x < minX) minX = m.x;
+                    if (m.y < minY) minY = m.y;
+                    if (m.x + m.width > maxX) maxX = m.x + m.width;
+                    if (m.y + m.height > maxY) maxY = m.y + m.height;
+                }
+                return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
+            }
+            // [mon:N] pins the worker window to monitor index N.
+            const match = title.match(/\[mon:(\d+)\]/);
+            if (match) {
+                const want = parseInt(match[1], 10);
+                if (want >= 0 && want < monitors.length)
+                    return monitors[want];
+                return monitors[0];
+            }
             let idx = -1;
             try {
                 idx = win.get_monitor();

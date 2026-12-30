@@ -6,6 +6,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -74,6 +75,16 @@ headerbar.purr-header {
 .purr-inspector {
     background-color: #1b1b1d;
     border-left: 1px solid #2a2a2c;
+}
+
+.purr-splash {
+    background-color: #131315;
+    opacity: 1;
+    transition: opacity 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.purr-splash.hidden {
+    opacity: 0;
 }
 
 .purr-brand {
@@ -416,6 +427,105 @@ scrollbar trough {
 """
 
 
+def find_brand_icon_path() -> Path | None:
+    for p in (
+        REPO_ROOT / "assets" / "icon.svg",
+        REPO_ROOT / "packaging" / "linux" / "dev.purrallax.studio.svg",
+        Path("/usr/share/icons/hicolor/scalable/apps/dev.purrallax.studio.svg"),
+    ):
+        if p.is_file():
+            return p
+    return None
+
+
+def brand_logo_image(size: int = 28) -> Gtk.Widget:
+    p = find_brand_icon_path()
+    if p is not None:
+        try:
+            pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(p), size, size, True)
+            fmt = Gdk.MemoryFormat.R8G8B8A8 if pb.get_has_alpha() else Gdk.MemoryFormat.R8G8B8
+            tex = Gdk.MemoryTexture.new(pb.get_width(), pb.get_height(), fmt, pb.read_pixel_bytes(), pb.get_rowstride())
+            pic = Gtk.Picture.new_for_paintable(tex)
+            pic.set_size_request(size, size)
+            pic.set_can_shrink(True)
+            pic.set_halign(Gtk.Align.CENTER)
+            pic.set_valign(Gtk.Align.CENTER)
+            return pic
+        except Exception:
+            pass
+    return PurrallaxLogoLoader(size=size, animate=False)
+
+
+class PurrallaxLogoLoader(Gtk.DrawingArea):
+    """Animated 3-layer geometric Purrallax mark (zero CPU when stopped)."""
+
+    def __init__(self, size: int = 48, animate: bool = True) -> None:
+        super().__init__()
+        self.set_content_width(size)
+        self.set_content_height(size)
+        self.set_halign(Gtk.Align.CENTER)
+        self.set_valign(Gtk.Align.CENTER)
+        self._phase: float = 0.0
+        self._timer_id: int = 0
+        self._animate_enabled = animate
+        self.set_draw_func(self._draw)
+        self.connect("destroy", lambda _w: self.stop())
+
+    def _draw_cat_plane(self, cr, ox: float, oy: float, r: float, g: float, b: float, a: float) -> None:
+        # Matches assets/icon.svg normalized silhouette (188 x 212)
+        cr.save()
+        cr.translate(ox, oy)
+        cr.move_to(0, 30)
+        cr.curve_to(0, 11, 10, 3, 24, 12)
+        cr.line_to(58, 34)
+        cr.curve_to(76, 31, 112, 31, 130, 34)
+        cr.line_to(164, 12)
+        cr.curve_to(178, 3, 188, 11, 188, 30)
+        cr.line_to(188, 158)
+        cr.curve_to(188, 194, 166, 212, 134, 212)
+        cr.line_to(54, 212)
+        cr.curve_to(22, 212, 0, 194, 0, 158)
+        cr.close_path()
+        cr.set_source_rgba(r, g, b, a)
+        cr.fill()
+        cr.restore()
+
+    def _draw(self, _area, cr, width: int, height: int) -> None:
+        s = min(width, height) / 512.0
+        cr.save()
+        cr.translate((width - 512.0 * s) / 2.0, (height - 512.0 * s) / 2.0)
+        cr.scale(s, s)
+
+        # Gentle staggered parallax float across the three depth planes
+        w1 = math.sin(self._phase) * 14.0
+        w2 = math.sin(self._phase - 0.85) * 14.0
+        w3 = math.sin(self._phase - 1.70) * 14.0
+
+        self._draw_cat_plane(cr, 186, 130 + w3, 0.24, 0.24, 0.27, 0.92)
+        self._draw_cat_plane(cr, 162, 150 + w2, 0.46, 0.46, 0.51, 0.96)
+        self._draw_cat_plane(cr, 138, 170 + w1, 0.96, 0.96, 0.97, 1.0)
+        cr.restore()
+
+    def start(self) -> None:
+        settings = Gtk.Settings.get_default()
+        allow = bool(settings.get_property("gtk-enable-animations")) if settings else True
+        if self._timer_id or not self._animate_enabled or not allow:
+            self.queue_draw()
+            return
+
+        def tick() -> bool:
+            self._phase += 0.14
+            self.queue_draw()
+            return True
+
+        self._timer_id = GLib.timeout_add(16, tick)
+
+    def stop(self) -> None:
+        if self._timer_id:
+            GLib.source_remove(self._timer_id)
+            self._timer_id = 0
+
+
 def svg_icon(name: str, color: str = "#8e9193", size: int = 16) -> Gtk.Image:
     body = ICONS[name].replace("currentColor", color)
     svg = f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 24 24">{body}</svg>'
@@ -576,6 +686,7 @@ def load_config() -> dict:
         "author": os.environ.get("USER", "local"),
         "fit": "Fill",
         "arrangement": "Per display",
+        "display_idx": -1,
         "fps_cap": "60",
         "pause_fullscreen": True,
         "pause_covered": True,
@@ -752,8 +863,11 @@ class PurrallaxApp(Adw.Application):
         self.toasts = Adw.ToastOverlay()
         self.win.set_content(self.toasts)
 
+        overlay = Gtk.Overlay()
+        self.toasts.set_child(overlay)
+
         outer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
-        self.toasts.set_child(outer)
+        overlay.set_child(outer)
 
         outer.append(self._build_sidebar())
 
@@ -781,9 +895,47 @@ class PurrallaxApp(Adw.Application):
 
         outer.append(right)
 
+        # Brief animated logo splash on app launch (fades out cleanly once Library loads)
+        self.launch_splash = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        self.launch_splash.add_css_class("purr-splash")
+        self.launch_splash.set_hexpand(True)
+        self.launch_splash.set_vexpand(True)
+        self.launch_splash.set_halign(Gtk.Align.FILL)
+        self.launch_splash.set_valign(Gtk.Align.FILL)
+        splash_center = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        splash_center.set_halign(Gtk.Align.CENTER)
+        splash_center.set_valign(Gtk.Align.CENTER)
+        splash_center.set_vexpand(True)
+        self.launch_loader = PurrallaxLogoLoader(size=72, animate=True)
+        splash_lbl = Gtk.Label(label="Purrallax")
+        splash_lbl.add_css_class("purr-brand")
+        splash_center.append(self.launch_loader)
+        splash_center.append(splash_lbl)
+        self.launch_splash.append(splash_center)
+        overlay.add_overlay(self.launch_splash)
+        self.launch_loader.start()
+
         self.switch_page("library")
-        self.refresh_library()
         self.win.present()
+
+        def finish_launch() -> bool:
+            self.refresh_library()
+            if self._animations_enabled():
+                self.launch_splash.add_css_class("hidden")
+                self.launch_splash.set_can_target(False)
+
+                def hide_splash() -> bool:
+                    self.launch_loader.stop()
+                    self.launch_splash.set_visible(False)
+                    return False
+
+                GLib.timeout_add(240, hide_splash)
+            else:
+                self.launch_loader.stop()
+                self.launch_splash.set_visible(False)
+            return False
+
+        GLib.timeout_add(160, finish_launch)
 
     def _animations_enabled(self) -> bool:
         settings = Gtk.Settings.get_default()
@@ -815,18 +967,23 @@ class PurrallaxApp(Adw.Application):
         sb.set_hexpand(False)
         sb.add_css_class("purr-sidebar")
 
-        # Draggable sidebar header
-        head = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        head.set_margin_top(22)
+        # Draggable sidebar header with Purrallax logo
+        head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        head.set_margin_top(20)
         head.set_margin_bottom(22)
-        head.set_margin_start(18)
-        head.set_margin_end(18)
+        head.set_margin_start(16)
+        head.set_margin_end(16)
+        head.set_valign(Gtk.Align.CENTER)
+        head.append(brand_logo_image(30))
+        brand_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        brand_col.set_valign(Gtk.Align.CENTER)
         b = Gtk.Label(label="Purrallax", xalign=0)
         b.add_css_class("purr-brand")
         s = Gtk.Label(label="Wallpaper Studio", xalign=0)
         s.add_css_class("purr-brand-sub")
-        head.append(b)
-        head.append(s)
+        brand_col.append(b)
+        brand_col.append(s)
+        head.append(brand_col)
         sb.append(head)
 
         nav_wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
@@ -996,6 +1153,11 @@ class PurrallaxApp(Adw.Application):
         disp_lbl.add_css_class("purr-muted")
         disp_dd = Gtk.DropDown.new_from_strings(self._monitor_names())
         disp_dd.add_css_class("purr-dropdown")
+        saved_idx = int(self.cfg.get("display_idx", -1))
+        n_disp = disp_dd.get_model().get_n_items() if disp_dd.get_model() else 1
+        want_sel = 0 if saved_idx < 0 else min(saved_idx + 1, max(0, n_disp - 1))
+        disp_dd.set_selected(want_sel)
+        disp_dd.connect("notify::selected", self._on_display_selected)
         disp_wrap.append(disp_lbl)
         disp_wrap.append(disp_dd)
         insp_in.append(disp_wrap)
@@ -1061,6 +1223,29 @@ class PurrallaxApp(Adw.Application):
                 g = m.get_geometry()
                 names.append(f"Display {i + 1} — {g.width}×{g.height}")
         return names
+
+    def _arrange_key(self) -> str:
+        a = str(self.cfg.get("arrangement", "Per display")).lower()
+        if a == "span":
+            return "span"
+        if a == "duplicate":
+            return "duplicate"
+        return "per"
+
+    def _write_display_conf(self) -> None:
+        CONF_DIR = CONFIG_PATH.parent
+        CONF_DIR.mkdir(parents=True, exist_ok=True)
+        mon_idx = int(self.cfg.get("display_idx", -1))
+        (CONF_DIR / "display.conf").write_text(
+            f"arrange={self._arrange_key()}\nmonitor={mon_idx}\n",
+            "utf-8",
+        )
+
+    def _on_display_selected(self, dd: Gtk.DropDown, _pspec) -> None:
+        idx = int(dd.get_selected())
+        self.cfg["display_idx"] = -1 if idx == 0 else (idx - 1)
+        save_config(self.cfg)
+        self._write_display_conf()
 
     def _on_fit(self, val: str) -> None:
         self.cfg["fit"] = val
@@ -1269,6 +1454,7 @@ class PurrallaxApp(Adw.Application):
             return
         self.paused = not self.paused
         cmd = "pause" if self.paused else "resume"
+        self._write_display_conf()
         ok, msg = send_ipc(cmd)
         if ok:
             self.pause_btn.set_label("Resume" if self.paused else "Pause")
@@ -1366,14 +1552,15 @@ class PurrallaxApp(Adw.Application):
             ("org.gnome.desktop.screensaver", "picture-uri"),
         ):
             self._gsettings_set(schema, key, uri)
-        self._gsettings_set("org.gnome.desktop.background", "picture-options", "zoom")
-        self._gsettings_set("org.gnome.desktop.screensaver", "picture-options", "zoom")
+        opt = "spanned" if (self._arrange_key() == "span" and int(self.cfg.get("display_idx", -1)) < 0) else "zoom"
+        self._gsettings_set("org.gnome.desktop.background", "picture-options", opt)
+        self._gsettings_set("org.gnome.desktop.screensaver", "picture-options", opt)
 
     def _video_poster_paths(self, src: Path, local_dir: Path) -> tuple[Path, Path]:
         safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", src.stem).strip("._") or "media"
         tag = hashlib.sha256(str(src.resolve()).encode()).hexdigest()[:8]
-        ppm = local_dir / f"{safe_stem}_{tag}_poster.ppm"
-        png = local_dir / f"{safe_stem}_{tag}_poster.png"
+        ppm = local_dir / f"{safe_stem}_{tag}_poster_f0.ppm"
+        png = local_dir / f"{safe_stem}_{tag}_poster_f0.png"
         src_mtime = src.stat().st_mtime_ns if src.exists() else 0
         if (ppm.is_file() and png.is_file()
                 and ppm.stat().st_mtime_ns >= src_mtime
@@ -1382,10 +1569,13 @@ class PurrallaxApp(Adw.Application):
         try:
             ppm.unlink(missing_ok=True)
             png.unlink(missing_ok=True)
+            (local_dir / f"{safe_stem}_{tag}_poster.ppm").unlink(missing_ok=True)
+            (local_dir / f"{safe_stem}_{tag}_poster.png").unlink(missing_ok=True)
         except OSError:
             pass
         ok = False
-        for seek in ("1", "0"):
+        # Extract frame 0 so the static fallback matches the exact frame where playback starts/resumes.
+        for seek in ("0", "0.5", "1"):
             cmd = ["ffmpeg", "-y", "-loglevel", "error"]
             if seek != "0":
                 cmd += ["-ss", seek]
@@ -1491,6 +1681,7 @@ class PurrallaxApp(Adw.Application):
         ]:
             send_ipc(f"policy {pk} {'on' if self.cfg.get(ck, True) else 'off'}")
 
+        self._write_display_conf()
         ok, msg = send_ipc(cmd)
         if ok and not msg.startswith("err"):
             self.cfg["last_media"] = str(media)
@@ -1567,6 +1758,24 @@ class PurrallaxApp(Adw.Application):
         self.comm_empty.add_css_class("purr-muted")
         box.append(self.comm_empty)
 
+        self.comm_stack = Gtk.Stack()
+        self.comm_stack.set_transition_type(
+            Gtk.StackTransitionType.CROSSFADE if self._animations_enabled() else Gtk.StackTransitionType.NONE
+        )
+        self.comm_stack.set_transition_duration(160 if self._animations_enabled() else 0)
+        self.comm_stack.set_vexpand(True)
+        self.comm_stack.set_hexpand(True)
+
+        loader_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        loader_box.set_halign(Gtk.Align.CENTER)
+        loader_box.set_valign(Gtk.Align.CENTER)
+        self.comm_loader = PurrallaxLogoLoader(size=54, animate=True)
+        loader_lbl = Gtk.Label(label="Loading wallpapers…")
+        loader_lbl.add_css_class("purr-muted")
+        loader_box.append(self.comm_loader)
+        loader_box.append(loader_lbl)
+        self.comm_stack.add_named(loader_box, "loading")
+
         scroll = Gtk.ScrolledWindow()
         scroll.set_vexpand(True)
         scroll.set_hexpand(True)
@@ -1579,7 +1788,10 @@ class PurrallaxApp(Adw.Application):
         self.comm_grid.set_hexpand(True)
         self.comm_grid.set_valign(Gtk.Align.START)
         scroll.set_child(self.comm_grid)
-        box.append(scroll)
+        self.comm_stack.add_named(scroll, "content")
+
+        self.comm_stack.set_visible_child_name("content")
+        box.append(self.comm_stack)
         return box
 
     def _on_comm_search(self, e: Gtk.Entry) -> None:
@@ -1833,6 +2045,10 @@ class PurrallaxApp(Adw.Application):
         base = self._community_url()
         is_feed = self._is_github_feed(base)
         url = base if is_feed else f"{base}/api/wallpapers"
+        if hasattr(self, "comm_stack") and not self._comm_items_raw:
+            self.comm_empty.set_label("")
+            self.comm_loader.start()
+            self.comm_stack.set_visible_child_name("loading")
 
         def worker() -> None:
             try:
@@ -1846,6 +2062,10 @@ class PurrallaxApp(Adw.Application):
         threading.Thread(target=worker, daemon=True).start()
 
     def _set_community_items(self, items: list[dict], err: str | None) -> bool:
+        if hasattr(self, "comm_loader"):
+            self.comm_loader.stop()
+        if hasattr(self, "comm_stack"):
+            self.comm_stack.set_visible_child_name("content")
         self._comm_items_raw = items
         if err:
             while (ch := self.comm_grid.get_first_child()) is not None:
@@ -2193,6 +2413,13 @@ class PurrallaxApp(Adw.Application):
     def _on_arrangement(self, val: str) -> None:
         self.cfg["arrangement"] = val
         save_config(self.cfg)
+        self._write_display_conf()
+        opt = "spanned" if (self._arrange_key() == "span" and int(self.cfg.get("display_idx", -1)) < 0) else "zoom"
+        self._gsettings_set("org.gnome.desktop.background", "picture-options", opt)
+        self._gsettings_set("org.gnome.desktop.screensaver", "picture-options", opt)
+        if self.selected:
+            self._apply_item_headless(self.selected)
+        self.toast(f"Arrangement: {val}")
 
     def _on_fps(self, val: str) -> None:
         self.cfg["fps_cap"] = val

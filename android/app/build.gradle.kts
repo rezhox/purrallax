@@ -12,7 +12,7 @@ android {
         minSdk = 28
         targetSdk = 35
         versionCode = (findProperty("versionCode") as String?)?.toIntOrNull() ?: 1
-        versionName = (findProperty("versionName") as String?) ?: "0.1.5"
+        versionName = (findProperty("versionName") as String?) ?: "0.2.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
