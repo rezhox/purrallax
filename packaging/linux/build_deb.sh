@@ -21,6 +21,7 @@ mkdir -p \
 install -m 0755 "$ROOT/bin/purrallaxd" "$STAGE/usr/lib/purrallax/purrallaxd"
 install -m 0755 "$ROOT/bin/purrallax-render" "$STAGE/usr/lib/purrallax/purrallax-render"
 install -m 0755 "$ROOT/bin/purrallax-video" "$STAGE/usr/lib/purrallax/purrallax-video"
+install -m 0755 "$ROOT/bin/purrallax-x11" "$STAGE/usr/lib/purrallax/purrallax-x11"
 install -m 0755 "$ROOT/bin/purrctl" "$STAGE/usr/lib/purrallax/purrctl"
 
 # Native libadwaita UI
@@ -50,10 +51,11 @@ Section: utils
 Priority: optional
 Architecture: ${ARCH}
 Maintainer: rezhox <rezhox@users.noreply.github.com>
-Depends: python3, python3-gi, gir1.2-gtk-4.0, gir1.2-adw-1, gir1.2-gdkpixbuf-2.0, ffmpeg, libglib2.0-bin, libwayland-client0, libwayland-egl1, libegl1, libgles2, libva2, libva-drm2, libavformat62 | libavformat61 | libavformat60, libavcodec62 | libavcodec61 | libavcodec60, libavutil60 | libavutil59 | libavutil58
+Depends: python3, python3-gi, gir1.2-gtk-4.0, gir1.2-adw-1, gir1.2-gdkpixbuf-2.0, ffmpeg, libglib2.0-bin, libwayland-client0, libwayland-egl1, libegl1, libgles2, libva2, libva-drm2, libx11-6, libxrandr2, libavformat62 | libavformat61 | libavformat60, libavcodec62 | libavcodec61 | libavcodec60, libavutil60 | libavutil59 | libavutil58, libswscale9 | libswscale8 | libswscale7
+Recommends: intel-media-va-driver | mesa-va-drivers
 Description: Lightweight live wallpaper engine written in Blood
- Depth-map parallax and zero-EGL VA-API DMA-BUF video wallpapers with a
- decoupled daemon and bundled GNOME Wayland extension.
+ Depth-map parallax and zero-EGL VA-API DMA-BUF video wallpapers on Wayland,
+ plus an X11 desktop fallback backend (purrallax-x11).
 EOF
 
 # Post-install script (updates desktop/icon caches + pre-enables GNOME extension when available)

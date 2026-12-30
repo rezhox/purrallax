@@ -10,6 +10,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import threading
@@ -1421,8 +1422,75 @@ class PurrallaxApp(Adw.Application):
 
                 threading.Thread(target=extract, daemon=True).start()
 
+    def _is_x11_session(self) -> bool:
+        st = os.environ.get("XDG_SESSION_TYPE", "").strip().lower()
+        if st == "x11":
+            return True
+        if not os.environ.get("WAYLAND_DISPLAY") and os.environ.get("DISPLAY"):
+            return True
+        return False
+
+    def _x11_pid_path(self) -> Path:
+        return DAEMON_CWD / "x11.pid"
+
+    def _read_x11_pid(self) -> int | None:
+        pf = self._x11_pid_path()
+        try:
+            pid = int(pf.read_text("utf-8").strip())
+            os.kill(pid, 0)
+            return pid
+        except (OSError, ValueError):
+            return None
+
+    def _stop_x11_host(self) -> None:
+        pid = self._read_x11_pid()
+        if pid is not None:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        try:
+            self._x11_pid_path().unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _apply_item_x11(self, item: dict) -> tuple[bool, str]:
+        x11_bin = BIN_DIR / "purrallax-x11"
+        if not x11_bin.is_file():
+            return False, "purrallax-x11 binary not found (rebuild Linux package)"
+        media: Path = item["media"]
+        if not media.is_file():
+            return False, f"File not found: {media}"
+        kind = item["kind"]
+        local_dir = DAEMON_CWD / "active_pack"
+        local_dir.mkdir(parents=True, exist_ok=True)
+        play_path = self._maybe_downscale_1080p(media, local_dir) if kind == "video" else media
+        fps_num = "60" if self.cfg.get("fps_cap") == "Auto" else str(self.cfg.get("fps_cap", "60"))
+        fit_val = str(self.cfg.get("fit", "Fill")).lower()
+        disp_idx = int(self.cfg.get("display_idx", -1))
+        arr = self._arrange_key()
+        self._stop_x11_host()
+        try:
+            proc = subprocess.Popen(
+                [str(x11_bin), str(play_path),
+                 "--fit", fit_val, "--fps", fps_num,
+                 "--display", str(disp_idx), "--arrange", arr],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            self._x11_pid_path().write_text(str(proc.pid), "utf-8")
+            self.cfg["last_media"] = str(media)
+            self.cfg["last_depth"] = str(item["depth"]) if item.get("depth") else ""
+            self.cfg["last_kind"] = kind
+            save_config(self.cfg)
+            return True, "ok"
+        except OSError as exc:
+            return False, f"Failed to launch purrallax-x11: {exc}"
+
     def _gnome_anchor_state(self) -> str:
         """Returns 'active', 'disabled', 'error', 'needs_relogin', 'missing', or 'not_gnome'."""
+        if self._is_x11_session():
+            return "not_gnome"
         if "gnome" not in os.environ.get("XDG_CURRENT_DESKTOP", "").lower():
             return "not_gnome"
         if os.environ.get("PURR_ALLOW_UNANCHORED") == "1":
@@ -1500,6 +1568,19 @@ class PurrallaxApp(Adw.Application):
         dlg.present(self.win)
 
     def on_toggle_pause(self, _btn: Gtk.Button) -> None:
+        if self._is_x11_session():
+            pid = self._read_x11_pid()
+            if pid is None:
+                self.toast("Apply a wallpaper first")
+                return
+            try:
+                os.kill(pid, signal.SIGUSR1)
+                self.paused = not self.paused
+                self.pause_btn.set_label("Resume" if self.paused else "Pause")
+                self.toast("Wallpaper paused" if self.paused else "Wallpaper resumed")
+            except OSError as exc:
+                self.toast(str(exc))
+            return
         ok_d, err_d = ensure_daemon_running()
         if not ok_d:
             self.toast(err_d)
@@ -1545,7 +1626,7 @@ class PurrallaxApp(Adw.Application):
             return src
         safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", src.stem).strip("._") or "media"
         tag = hashlib.sha256(str(src.resolve()).encode()).hexdigest()[:8]
-        out = local_dir / f"{safe_stem}_{tag}_1080p_v2.mp4"
+        out = local_dir / f"{safe_stem}_{tag}_1080p_v3.mp4"
         if out.is_file() and out.stat().st_mtime_ns >= src.stat().st_mtime_ns:
             return out
         tmp = out.with_name(out.name + ".tmp.mp4")
@@ -1553,8 +1634,8 @@ class PurrallaxApp(Adw.Application):
             subprocess.run(
                 ["ffmpeg", "-y", "-loglevel", "error", "-i", str(src),
                  "-vf", "scale='min(1920,iw)':-2", "-c:v", "libx264",
-                 "-preset", "medium", "-crf", "17", "-pix_fmt", "yuv420p",
-                 "-an", str(tmp)],
+                 "-preset", "medium", "-crf", "16", "-bf", "0", "-refs", "1",
+                 "-pix_fmt", "yuv420p", "-an", str(tmp)],
                 timeout=180, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
             tmp.replace(out)
@@ -1738,6 +1819,8 @@ class PurrallaxApp(Adw.Application):
             pass
 
     def _apply_item_headless(self, item: dict) -> tuple[bool, str]:
+        if self._is_x11_session():
+            return self._apply_item_x11(item)
         ok_d, err_d = ensure_daemon_running()
         if not ok_d:
             return False, err_d

@@ -17,8 +17,8 @@ jobs:
           sudo apt-get install -y -qq \
             clang pkg-config wayland-protocols \
             libwayland-dev libegl-dev libgles-dev \
-            libva-dev libdrm-dev \
-            libavformat-dev libavcodec-dev libavutil-dev \
+            libva-dev libdrm-dev libx11-dev libxrandr-dev \
+            libavformat-dev libavcodec-dev libavutil-dev libswscale-dev \
             python3
 
       - name: Install Blood 0.0.27
@@ -38,6 +38,7 @@ jobs:
           blood lint || true
           python3 -m py_compile ui/linux/purrallax_ui.py
           node --input-type=module --check < gnome-ext/extension.js
+          clang -O2 -Wall -Wextra -Werror -o /tmp/purrallax-x11 x11/purrallax_x11.c $(pkg-config --cflags --libs x11 xrandr libavformat libavcodec libavutil libswscale)
 
   windows-check:
     runs-on: windows-latest

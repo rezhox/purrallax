@@ -11,7 +11,10 @@ blood build purrallax_render.main --release -o bin/purrallax-render
 blood build purrallax_dmabuf.main --release -o bin/purrallax-video
 blood build purrallax_cli.main --release -o bin/purrctl
 
-strip bin/purrallaxd bin/purrallax-render bin/purrallax-video bin/purrctl bin/libpurrallax_core.so
+clang -O2 -Wall -Wextra -o bin/purrallax-x11 x11/purrallax_x11.c \
+  $(pkg-config --cflags --libs x11 xrandr libavformat libavcodec libavutil libswscale)
+
+strip bin/purrallaxd bin/purrallax-render bin/purrallax-video bin/purrallax-x11 bin/purrctl bin/libpurrallax_core.so
 
 cat << 'EOF' > bin/purrallax-ui
 #!/usr/bin/env bash
