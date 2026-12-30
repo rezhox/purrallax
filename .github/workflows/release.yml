@@ -59,8 +59,10 @@ jobs:
         run: |
           mkdir -p /tmp/blood
           curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.27/blood-0.0.27-linux-${{ matrix.blood_arch }}.tar.gz" \
-            | tar -xz -C /tmp/blood --strip-components=1
-          echo "/tmp/blood" >> "$GITHUB_PATH"
+            | tar -xz -C /tmp/blood
+          BLOOD_BIN="$(find /tmp/blood -maxdepth 3 -name blood -type f | head -n 1)"
+          test -n "$BLOOD_BIN" && chmod +x "$BLOOD_BIN"
+          echo "$(dirname "$BLOOD_BIN")" >> "$GITHUB_PATH"
 
       - name: Check and test
         run: |
@@ -94,8 +96,10 @@ jobs:
         run: |
           mkdir -p /tmp/blood
           curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.27/blood-0.0.27-linux-x86_64.tar.gz \
-            | tar -xz -C /tmp/blood --strip-components=1
-          echo "/tmp/blood" >> "$GITHUB_PATH"
+            | tar -xz -C /tmp/blood
+          BLOOD_BIN="$(find /tmp/blood -maxdepth 3 -name blood -type f | head -n 1)"
+          test -n "$BLOOD_BIN" && chmod +x "$BLOOD_BIN"
+          echo "$(dirname "$BLOOD_BIN")" >> "$GITHUB_PATH"
 
       - name: Setup Android NDK r28c
         id: ndk
@@ -172,8 +176,10 @@ jobs:
         run: |
           mkdir -p /tmp/blood
           curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.27/blood-0.0.27-macos-arm64.tar.gz \
-            | tar -xz -C /tmp/blood --strip-components=1
-          echo "/tmp/blood" >> "$GITHUB_PATH"
+            | tar -xz -C /tmp/blood
+          BLOOD_BIN="$(find /tmp/blood -maxdepth 3 -name blood -type f | head -n 1)"
+          test -n "$BLOOD_BIN" && chmod +x "$BLOOD_BIN"
+          echo "$(dirname "$BLOOD_BIN")" >> "$GITHUB_PATH"
 
       - name: Build macOS arm64 core dylib
         env:
