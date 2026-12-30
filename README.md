@@ -50,7 +50,7 @@ blood test
 
 ## Community
 
-Wallpapers are hosted and moderated at [rezhox/purrallax-wallpapers](https://github.com/rezhox/purrallax-wallpapers).
+Wallpapers are hosted and moderated at [rezhox/purrallax-wallpapers](https://github.com/rezhox/purrallax-wallpapers). If you own rights to a listed wallpaper and want it removed, open an issue there with the wallpaper ID and it will be taken down promptly.
 
 ## License
 
