@@ -728,6 +728,12 @@ class PurrallaxApp(Adw.Application):
         self.community_compat = "compatible"
         self._comm_items_raw: list[dict] = []
         self._comm_tex_cache: dict[str, Gdk.Texture] = {}
+        self._comm_preview_cache: dict[str, list[Gdk.Texture]] = {}
+        self._comm_hover_timer: int = 0
+        self._comm_hover_gen: int = 0
+        self._comm_hover_idx: int = 0
+        self._comm_hover_frames: list[Gdk.Texture] = []
+        self._comm_hover_pic: Gtk.Picture | None = None
         self.win: Adw.ApplicationWindow | None = None
         self.toasts: Adw.ToastOverlay | None = None
 
@@ -1548,7 +1554,7 @@ class PurrallaxApp(Adw.Application):
         search_entry.connect("changed", self._on_comm_search)
         hdr.append(search_entry)
 
-        hdr.append(SegmentedControl(["All", "Parallax", "Video", "Static"], "All", self._on_comm_filter))
+        hdr.append(SegmentedControl(["All", "Video", "Static"], "All", self._on_comm_filter))
         hdr.append(SegmentedControl(["Compatible", "All sizes"], "Compatible", self._on_comm_compat))
 
         upload = Gtk.Button(label="Upload")
@@ -1738,6 +1744,91 @@ class PurrallaxApp(Adw.Application):
         frame.set_child(self._make_cover_pic(tex))
         return False
 
+    def _slice_preview_sprite(self, path: Path, count: int) -> list[Gdk.Texture]:
+        if count <= 0 or not path.is_file():
+            return []
+        try:
+            pb = GdkPixbuf.Pixbuf.new_from_file(str(path))
+            tw, th = pb.get_width(), pb.get_height()
+            fw = tw // count
+            if fw <= 0 or th <= 0:
+                return []
+            fmt = Gdk.MemoryFormat.R8G8B8A8 if pb.get_has_alpha() else Gdk.MemoryFormat.R8G8B8
+            out: list[Gdk.Texture] = []
+            for i in range(count):
+                sub = pb.new_subpixbuf(i * fw, 0, fw, th)
+                out.append(Gdk.MemoryTexture.new(sub.get_width(), sub.get_height(), fmt, sub.read_pixel_bytes(), sub.get_rowstride()))
+            return out
+        except Exception:
+            return []
+
+    def _stop_comm_preview(self, frame: Gtk.Frame | None = None, thumb_url: str | None = None) -> None:
+        self._comm_hover_gen += 1
+        if self._comm_hover_timer:
+            GLib.source_remove(self._comm_hover_timer)
+            self._comm_hover_timer = 0
+        self._comm_hover_frames = []
+        self._comm_hover_pic = None
+        if frame is not None and thumb_url:
+            tex = self._comm_tex_cache.get(thumb_url)
+            if tex is not None:
+                frame.set_child(self._make_cover_pic(tex))
+
+    def _play_comm_preview(self, frame: Gtk.Frame, frames: list[Gdk.Texture], gen: int) -> bool:
+        if gen != self._comm_hover_gen or not frames:
+            return False
+        self._comm_hover_frames = frames
+        self._comm_hover_idx = 0
+        pic = self._make_cover_pic(frames[0])
+        self._comm_hover_pic = pic
+        frame.set_child(pic)
+
+        def step() -> bool:
+            if gen != self._comm_hover_gen or not self._comm_hover_pic or not self._comm_hover_frames:
+                self._comm_hover_timer = 0
+                return False
+            self._comm_hover_idx = (self._comm_hover_idx + 1) % len(self._comm_hover_frames)
+            self._comm_hover_pic.set_paintable(self._comm_hover_frames[self._comm_hover_idx])
+            return True
+
+        self._comm_hover_timer = GLib.timeout_add(125, step)
+        return False
+
+    def _start_comm_preview(self, item: dict, frame: Gtk.Frame) -> None:
+        if not self._animations_enabled():
+            return
+        url = item.get("preview_url")
+        count = int(item.get("preview_frames") or 12)
+        if not url or item.get("kind") != "video":
+            return
+        self._stop_comm_preview()
+        gen = self._comm_hover_gen
+        cached = self._comm_preview_cache.get(url)
+        if cached:
+            self._play_comm_preview(frame, cached, gen)
+            return
+        THUMB_DIR.mkdir(parents=True, exist_ok=True)
+        cache = THUMB_DIR / f"prev_{hashlib.sha256(url.encode()).hexdigest()[:16]}.jpg"
+        if cache.is_file():
+            frames = self._slice_preview_sprite(cache, count)
+            if frames:
+                self._comm_preview_cache[url] = frames
+                self._play_comm_preview(frame, frames, gen)
+                return
+
+        def worker() -> None:
+            try:
+                with urllib.request.urlopen(url, timeout=8.0) as resp:
+                    cache.write_bytes(resp.read())
+                frames = self._slice_preview_sprite(cache, count)
+                if frames:
+                    self._comm_preview_cache[url] = frames
+                    GLib.idle_add(self._play_comm_preview, frame, frames, gen)
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def refresh_community(self) -> None:
         base = self._community_url()
         is_feed = self._is_github_feed(base)
@@ -1777,6 +1868,7 @@ class PurrallaxApp(Adw.Application):
         return self._render_community(items, None)
 
     def _render_community(self, items: list[dict], err: str | None) -> bool:
+        self._stop_comm_preview()
         while (ch := self.comm_grid.get_first_child()) is not None:
             self.comm_grid.remove(ch)
         if err:
@@ -1815,8 +1907,9 @@ class PurrallaxApp(Adw.Application):
             card.append(aspect)
 
             motion = Gtk.EventControllerMotion.new()
-            motion.connect("enter", lambda _m, _x, _y, f=fr: f.add_css_class("hover"))
-            motion.connect("leave", lambda _m, f=fr: f.remove_css_class("hover"))
+            turl = it.get("thumb_url")
+            motion.connect("enter", lambda _m, _x, _y, f=fr, item=it: (f.add_css_class("hover"), self._start_comm_preview(item, f)))
+            motion.connect("leave", lambda _m, f=fr, tu=turl: (f.remove_css_class("hover"), self._stop_comm_preview(f, tu)))
             card.add_controller(motion)
 
             row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)

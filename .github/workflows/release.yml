@@ -174,7 +174,9 @@ jobs:
             -o dist\windows-x86_64\purrallax_core.dll
           Copy-Item windows\purrallax_win.c,LICENSE,README.md dist\windows-x86_64\
           if (Test-Path dist\windows-x86_64\purrallax_core.lib) {
-            cl /O2 windows\purrallax_win.c /Idist\windows-x86_64 dist\windows-x86_64\purrallax_core.lib user32.lib d3d11.lib dxgi.lib winhttp.lib /Fe:dist\windows-x86_64\purrallax-win.exe
+            cl /O2 /W3 windows\purrallax_win.c /Idist\windows-x86_64 dist\windows-x86_64\purrallax_core.lib `
+              d3d11.lib dxgi.lib mfplat.lib mfreadwrite.lib mfuuid.lib ole32.lib shell32.lib user32.lib `
+              /Fe:dist\windows-x86_64\purrallax-win.exe
           }
           Compress-Archive -Path dist\windows-x86_64\* -DestinationPath "dist\purrallax-$env:VER-windows-x86_64.zip" -Force
 
