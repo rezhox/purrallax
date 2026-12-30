@@ -64,5 +64,5 @@ jobs:
             --emit-header dist\windows-x86_64\purrallax_core.h `
             -o dist\windows-x86_64\purrallax_core.dll
           cl /O2 /W3 windows\purrallax_win.c /Idist\windows-x86_64 dist\windows-x86_64\purrallax_core.lib `
-            d3d11.lib dxgi.lib mfplat.lib mfreadwrite.lib mfuuid.lib ole32.lib shell32.lib user32.lib `
+            d3d11.lib dxgi.lib dxguid.lib mfplat.lib mfreadwrite.lib mfuuid.lib ole32.lib shell32.lib user32.lib `
             /Fe:dist\windows-x86_64\purrallax-win.exe

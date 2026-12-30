@@ -186,8 +186,15 @@ static IMFSourceReader *open_video_reader(const wchar_t *path, UINT *out_w, UINT
     IMFMediaType_Release(req);
 
     if (SUCCEEDED(IMFSourceReader_GetCurrentMediaType(reader, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, &cur))) {
-        MFGetAttributeSize((IMFAttributes *)cur, &MF_MT_FRAME_SIZE, &w, &h);
-        MFGetAttributeRatio((IMFAttributes *)cur, &MF_MT_FRAME_RATE, &num, &den);
+        UINT64 sz = 0, fr = 0;
+        if (SUCCEEDED(IMFMediaType_GetUINT64(cur, &MF_MT_FRAME_SIZE, &sz))) {
+            w = (UINT32)(sz >> 32);
+            h = (UINT32)(sz & 0xffffffffu);
+        }
+        if (SUCCEEDED(IMFMediaType_GetUINT64(cur, &MF_MT_FRAME_RATE, &fr))) {
+            num = (UINT32)(fr >> 32);
+            den = (UINT32)(fr & 0xffffffffu);
+        }
         IMFMediaType_Release(cur);
     }
     *out_w = (UINT)w;
