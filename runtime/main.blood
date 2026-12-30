@@ -1,0 +1,414 @@
+namespace purrallax_runtime
+
+extern service Ipc {
+    fn listen() -> i32 = "purr_ipc_listen"
+    fn wait_cmd(mut buf: [u8], timeout_ms: i32) -> i32 = "purr_ipc_wait_cmd"
+    fn reply(buf: [u8]) -> i32 = "purr_ipc_reply"
+    fn spawn_worker(
+        bin_path: std.ffi.CStr,
+        mode: std.ffi.CStr,
+        media_path: std.ffi.CStr,
+        depth_path: std.ffi.CStr,
+        max_fps: u32,
+        depth_pct: u32,
+        speed_pct: u32,
+        fit_mode: u32,
+    ) -> i32 = "purr_ipc_spawn_worker"
+    fn send_worker(buf: [u8]) -> i32 = "purr_ipc_send_worker"
+    fn stop_worker() = "purr_ipc_stop_worker"
+    fn worker_pid() -> i32 = "purr_ipc_worker_pid"
+    fn close() = "purr_ipc_close"
+    fn shm_commit_ppm(path: std.ffi.CStr) -> i32 = "purr_shm_commit_ppm"
+    fn shm_clear() = "purr_shm_clear"
+}
+
+@derive(Copy)
+struct RuntimeCfg {
+    depth_pct: u32
+    speed_pct: u32
+    max_fps: u32
+    fit_mode: u32
+    policy_fullscreen: bool
+    policy_occluded: bool
+    policy_battery: bool
+    policy_locked: bool
+}
+
+fn default_cfg() -> RuntimeCfg {
+    RuntimeCfg {
+        depth_pct: 45
+        speed_pct: 30
+        max_fps: 60
+        fit_mode: 0
+        policy_fullscreen: true
+        policy_occluded: true
+        policy_battery: true
+        policy_locked: true
+    }
+}
+
+fn fit_name(code: u32) -> str {
+    if code == 1 { "fit" }
+    else if code == 2 { "center" }
+    else { "fill" }
+}
+
+fn worker_name(w: purrallax_core.WorkerMode) -> str {
+    match w {
+        .Stopped => "stopped"
+        .ShmStatic => "shm_static"
+        .GpuParallax => "gpu_parallax"
+        .GpuVideo => "gpu_video"
+    }
+}
+
+fn kind_name(k: purrallax_core.WallKind) -> str {
+    match k {
+        .Static => "static"
+        .Parallax => "parallax"
+        .Video => "video"
+        .Shader => "shader"
+    }
+}
+
+fn bflag(v: bool) -> str { if v { "1" } else { "0" } }
+
+fn format_status(s: purrallax_core.EngineState, cfg: RuntimeCfg, media: str, depth: str, pid: i32) -> str {
+    let k = kind_name(s.kind)
+    let w = worker_name(s.worker)
+    let fs = bflag(s.fullscreen)
+    let occ = bflag(s.occluded)
+    let lck = bflag(s.locked)
+    let bat = bflag(s.battery_saver)
+    let idl = bflag(s.idle)
+    let fn_ = fit_name(cfg.fit_mode)
+    let pfs = bflag(cfg.policy_fullscreen)
+    let poc = bflag(cfg.policy_occluded)
+    let pbt = bflag(cfg.policy_battery)
+    let plk = bflag(cfg.policy_locked)
+    "kind=$k worker=$w pid=$pid idle=$idl fullscreen=$fs occluded=$occ locked=$lck battery=$bat depth_pct=${cfg.depth_pct} speed_pct=${cfg.speed_pct} fps=${cfg.max_fps} fit=$fn_ pol_fs=$pfs pol_occ=$poc pol_bat=$pbt pol_lck=$plk media=$media depth=$depth\n"
+}
+
+fn parse_bool_word(v: str) -> bool {
+    v == "on" || v == "1" || v == "true"
+}
+
+fn parse_u32_clamped(s: str, lo: u32, hi: u32, fb: u32) -> u32 {
+    let v = (std.num.parse_u64(s) catch {
+        std.Malformed => fb.to_u64()
+        std.Overflow => hi.to_u64()
+    }).to_u32()
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+fn slice_to_str(buf: [u8], len: u64) -> Option<str> {
+    if len == 0 {
+        return .Some("")
+    }
+    let out = std.bytes.Bytes.with_capacity(len)
+    for i in 0..len {
+        out.push_byte(buf[i])
+    }
+    try {
+        .Some(out.to_str()?.trim())
+    } catch {
+        std.Malformed => .None
+    }
+}
+
+fn validate_ok(m: purrallax_core.PackManifest) -> bool {
+    try {
+        purrallax_core.validate_manifest(m)?
+        true
+    } catch {
+        purrallax_core.ManifestError.EmptyId => false
+        purrallax_core.ManifestError.EmptyPath => false
+        purrallax_core.ManifestError.UnsafePath => false
+        purrallax_core.ManifestError.MissingDepthMap => false
+        purrallax_core.ManifestError.InvalidFps => false
+        purrallax_core.ManifestError.InvalidStrength => false
+        purrallax_core.ManifestError.UnsupportedExecutable => false
+    }
+}
+
+fn forward_line(line: str) needs { Ipc } {
+    if Ipc.worker_pid() > 0 {
+        let b = std.bytes.Bytes.new()
+        b.push_str(line)
+        let _ = Ipc.send_worker(b)
+    }
+}
+
+fn apply_actions(
+    actions: Vec<purrallax_core.Action>,
+    render_bin: str,
+    media: str,
+    depth: str,
+    poster: str,
+    cfg: RuntimeCfg,
+    mut timeout_ms: i32,
+) -> str needs { Ipc } {
+    let err = ""
+    for i in 0..actions.len() {
+        match actions[i] {
+            .StopGpuWorker => { Ipc.stop_worker() }
+            .CancelIdleSleep => { timeout_ms = -1 }
+            .ScheduleIdleSleep => { timeout_ms = 5000 }
+            .RequestFrame => {}
+            .UploadShmStatic => {
+                let sp = if poster.is_empty() { media } else { poster }
+                if !sp.is_empty() && sp.ends_with(".ppm") {
+                    provide { std.mem.Arena } {
+                        let p_c = std.ffi.CStr.from_str(sp) catch { std.Malformed => c"" }
+                        let _ = Ipc.shm_commit_ppm(p_c)
+                    }
+                }
+            }
+            .StartGpuParallax => {
+                Ipc.shm_clear()
+                provide { std.mem.Arena } {
+                    let b_c = std.ffi.CStr.from_str(render_bin) catch { std.Malformed => c"" }
+                    let mo_c = c"parallax"
+                    let m_c = std.ffi.CStr.from_str(media) catch { std.Malformed => c"" }
+                    let d_c = std.ffi.CStr.from_str(depth) catch { std.Malformed => c"" }
+                    let pid = Ipc.spawn_worker(b_c, mo_c, m_c, d_c, cfg.max_fps, cfg.depth_pct, cfg.speed_pct, cfg.fit_mode)
+                    if pid < 0 {
+                        err = "err failed to spawn parallax worker pid=$pid\n"
+                    }
+                }
+            }
+            .StartGpuVideo(_) => {
+                Ipc.shm_clear()
+                provide { std.mem.Arena } {
+                    let b_c = std.ffi.CStr.from_str(render_bin) catch { std.Malformed => c"" }
+                    let mo_c = c"video"
+                    let m_c = std.ffi.CStr.from_str(media) catch { std.Malformed => c"" }
+                    let d_c = c""
+                    let pid = Ipc.spawn_worker(b_c, mo_c, m_c, d_c, cfg.max_fps, cfg.depth_pct, cfg.speed_pct, cfg.fit_mode)
+                    if pid < 0 {
+                        err = "err failed to spawn video worker pid=$pid\n"
+                    }
+                }
+            }
+        }
+    }
+    err
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let render_bin = if args.len() > 0 { args[0] } else { "./purrallax-render" }
+
+    provide { Ipc } {
+        let rc = Ipc.listen()
+        if rc != 0 {
+            std.sys.Stdio.write_out("purrallaxd: listen failed rc=$rc\n")?
+            return 1
+        }
+        defer {
+            Ipc.shm_clear()
+            Ipc.close()
+        }
+
+        let st = purrallax_core.initial_state()
+        let cfg = default_cfg()
+        let media = ""
+        let depth = ""
+        let poster = ""
+        let raw_fullscreen = false
+        let raw_occluded = false
+        let raw_locked = false
+        let raw_battery = false
+        let user_paused = false
+        let timeout_ms: i32 = -1
+        let running = true
+        let buf = Vec.filled<u8>(2048, 0)
+
+        while running {
+            let n = Ipc.wait_cmd(mut buf, timeout_ms)
+            if n == -2 {
+                running = false
+            } else if n == 0 {
+                if timeout_ms > 0 {
+                    let res = purrallax_core.step(st, .IdleTimeout)
+                    st = res.state
+                    let _ = apply_actions(res.actions, render_bin, media, depth, poster, cfg, mut timeout_ms)
+                    timeout_ms = -1
+                }
+            } else if n > 0 {
+                let .Some(line) = slice_to_str(buf, n.to_u64()) else {
+                    let eb = std.bytes.Bytes.new()
+                    eb.push_str("err invalid utf-8\n")
+                    let _ = Ipc.reply(eb)
+                    continue
+                }
+                let parts = line.split(" ")
+                let cmd = if parts.len() > 0 { parts[0] } else { "" }
+                let reply_msg = "ok\n"
+                let pending_sig: Option<purrallax_core.Signal> = .None
+                let fwd = ""
+
+                if cmd == "quit" {
+                    reply_msg = "bye\n"
+                    running = false
+                } else if cmd == "status" {
+                    reply_msg = format_status(st, cfg, media, depth, Ipc.worker_pid())
+                } else if cmd == "idle" {
+                    pending_sig = .Some(.IdleTimeout)
+                } else if cmd == "pause" {
+                    // Explicit user pause (always sleeps GPU regardless of policies)
+                    user_paused = true
+                    pending_sig = .Some(.OccludedChanged(true))
+                } else if cmd == "resume" {
+                    user_paused = false
+                    let eff = (raw_occluded && cfg.policy_occluded) || user_paused
+                    pending_sig = .Some(.OccludedChanged(eff))
+                } else if cmd == "fullscreen" && parts.len() > 1 {
+                    raw_fullscreen = parse_bool_word(parts[1])
+                    let eff = raw_fullscreen && cfg.policy_fullscreen
+                    pending_sig = .Some(.FullscreenChanged(eff))
+                } else if cmd == "occluded" && parts.len() > 1 {
+                    raw_occluded = parse_bool_word(parts[1])
+                    let eff = (raw_occluded && cfg.policy_occluded) || user_paused
+                    pending_sig = .Some(.OccludedChanged(eff))
+                } else if cmd == "lock" && parts.len() > 1 {
+                    raw_locked = parse_bool_word(parts[1])
+                    let eff = raw_locked && cfg.policy_locked
+                    pending_sig = .Some(.LockedChanged(eff))
+                } else if cmd == "battery" && parts.len() > 1 {
+                    raw_battery = parse_bool_word(parts[1])
+                    let eff = raw_battery && cfg.policy_battery
+                    pending_sig = .Some(.BatterySaverChanged(eff))
+                } else if cmd == "policy" && parts.len() > 2 {
+                    let pkey = parts[1]
+                    let on = parse_bool_word(parts[2])
+                    if pkey == "fullscreen" {
+                        cfg.policy_fullscreen = on
+                        pending_sig = .Some(.FullscreenChanged(raw_fullscreen && on))
+                    } else if pkey == "occluded" || pkey == "covered" {
+                        cfg.policy_occluded = on
+                        let eff = (raw_occluded && on) || user_paused
+                        pending_sig = .Some(.OccludedChanged(eff))
+                    } else if pkey == "battery" {
+                        cfg.policy_battery = on
+                        pending_sig = .Some(.BatterySaverChanged(raw_battery && on))
+                    } else if pkey == "locked" || pkey == "lock" {
+                        cfg.policy_locked = on
+                        pending_sig = .Some(.LockedChanged(raw_locked && on))
+                    }
+                } else if cmd == "config" && parts.len() > 2 {
+                    let ckey = parts[1]
+                    if ckey == "depth" {
+                        cfg.depth_pct = parse_u32_clamped(parts[2], 0, 100, 45)
+                        fwd = "depth ${cfg.depth_pct}\n"
+                    } else if ckey == "speed" {
+                        cfg.speed_pct = parse_u32_clamped(parts[2], 0, 100, 30)
+                        fwd = "speed ${cfg.speed_pct}\n"
+                    } else if ckey == "fps" {
+                        cfg.max_fps = parse_u32_clamped(parts[2], 15, 240, 60)
+                        fwd = "fps ${cfg.max_fps}\n"
+                    } else if ckey == "fit" {
+                        let fv = parts[2]
+                        cfg.fit_mode = if fv == "fit" { 1 } else if fv == "center" { 2 } else { 0 }
+                        fwd = "fit ${cfg.fit_mode}\n"
+                    }
+                    forward_line(fwd)
+                    reply_msg = format_status(st, cfg, media, depth, Ipc.worker_pid())
+                } else if cmd == "pointer" && parts.len() > 2 {
+                    pending_sig = .Some(.PointerMoved)
+                    fwd = "ptr ${parts[1]} ${parts[2]}\n"
+                } else if cmd == "set" && parts.len() > 2 {
+                    let kind_arg = parts[1]
+                    if kind_arg == "static" {
+                        let m = purrallax_core.PackManifest {
+                            id: "cli"
+                            kind: .Static
+                            media_path: parts[2].clone()
+                            depth_path: ""
+                            fit: .Fill
+                            max_fps: cfg.max_fps
+                            parallax_strength: 0.0
+                            allow_audio: false
+                        }
+                        if validate_ok(m) {
+                            media = parts[2].clone()
+                            depth = ""
+                            poster = ""
+                            Ipc.stop_worker()
+                            st.worker = .Stopped
+                            pending_sig = .Some(.WallpaperChanged(.Static))
+                        } else {
+                            reply_msg = "err invalid static manifest\n"
+                        }
+                    } else if kind_arg == "parallax" && parts.len() > 3 {
+                        let m = purrallax_core.PackManifest {
+                            id: "cli"
+                            kind: .Parallax
+                            media_path: parts[2].clone()
+                            depth_path: parts[3].clone()
+                            fit: .Fill
+                            max_fps: cfg.max_fps
+                            parallax_strength: cfg.depth_pct.to_f64() * 0.01
+                            allow_audio: false
+                        }
+                        if validate_ok(m) {
+                            media = parts[2].clone()
+                            depth = parts[3].clone()
+                            poster = ""
+                            Ipc.stop_worker()
+                            st.worker = .Stopped
+                            pending_sig = .Some(.WallpaperChanged(.Parallax))
+                        } else {
+                            reply_msg = "err invalid parallax manifest\n"
+                        }
+                    } else if kind_arg == "video" && parts.len() > 2 {
+                        let m = purrallax_core.PackManifest {
+                            id: "cli"
+                            kind: .Video
+                            media_path: parts[2].clone()
+                            depth_path: ""
+                            fit: .Fill
+                            max_fps: cfg.max_fps
+                            parallax_strength: 0.0
+                            allow_audio: false
+                        }
+                        if validate_ok(m) {
+                            media = parts[2].clone()
+                            depth = ""
+                            poster = if parts.len() > 3 { parts[3].clone() } else { "" }
+                            Ipc.stop_worker()
+                            st.worker = .Stopped
+                            pending_sig = .Some(.WallpaperChanged(.Video))
+                        } else {
+                            reply_msg = "err invalid video manifest\n"
+                        }
+                    } else {
+                        reply_msg = "err usage: set static <ppm> | set parallax <ppm> <pgm> | set video <mp4> [poster.ppm]\n"
+                    }
+                } else {
+                    reply_msg = "err unknown command\n"
+                }
+
+                if pending_sig is .Some(sig) {
+                    let res = purrallax_core.step(st, sig)
+                    st = res.state
+                    let err = apply_actions(res.actions, render_bin, media, depth, poster, cfg, mut timeout_ms)
+                    if !err.is_empty() {
+                        reply_msg = err
+                    }
+                    if !fwd.is_empty() {
+                        forward_line(fwd)
+                    }
+                    if reply_msg == "ok\n" {
+                        reply_msg = format_status(st, cfg, media, depth, Ipc.worker_pid())
+                    }
+                }
+
+                let rb = std.bytes.Bytes.new()
+                rb.push_str(reply_msg)
+                let _ = Ipc.reply(rb)
+            }
+        }
+        0
+    }
+}

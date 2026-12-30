@@ -1,0 +1,10 @@
+Package {
+    name: "purrallax_core_abi"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "purrallax_core", source: .Path { path: "../core" } }
+    ]
+    ffi: Ffi {
+        symbols: ["purr_core_*"]
+    }
+}

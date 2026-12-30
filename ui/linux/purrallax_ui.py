@@ -1,0 +1,2010 @@
+#!/usr/bin/env python3
+"""Purrallax desktop studio (GTK 4 / libadwaita)."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+gi.require_version("GdkPixbuf", "2.0")
+gi.require_version("Pango", "1.0")
+from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
+
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+SYS_LIB_DIR = Path("/usr/lib/purrallax")
+if (SYS_LIB_DIR / "purrallaxd").is_file() and not (REPO_ROOT / "bin" / "purrallaxd").is_file():
+    BIN_DIR = SYS_LIB_DIR
+    DAEMON_CWD = Path.home() / ".local" / "share" / "purrallax"
+else:
+    BIN_DIR = REPO_ROOT / "bin"
+    DAEMON_CWD = REPO_ROOT
+CONFIG_PATH = Path.home() / ".config" / "purrallax" / "config.json"
+AUTOSTART_PATH = Path.home() / ".config" / "autostart" / "purrallax.desktop"
+THUMB_DIR = Path.home() / ".cache" / "purrallax" / "thumbs"
+DEFAULT_WALL_DIR = Path.home() / "Pictures" / "Purrallax"
+DEFAULT_COMMUNITY_URL = "https://raw.githubusercontent.com/rezhox/purrallax-wallpapers/main/index.json"
+
+VIDEO_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".avi"}
+IMAGE_EXTS = {".ppm", ".png", ".jpg", ".jpeg", ".webp"}
+
+ICONS = {
+    "library": '<path d="M4 5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5Z" stroke="currentColor" stroke-width="1.6" fill="none"/><circle cx="9" cy="9" r="1.5" fill="currentColor"/><path d="m20 15-4.5-4.5L7 19" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
+    "community": '<circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.6" fill="none"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18" stroke="currentColor" stroke-width="1.5" fill="none"/>',
+    "settings": '<circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="1.6" fill="none"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" stroke="currentColor" stroke-width="1.4" fill="none"/>',
+    "plus": '<path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" fill="none"/>',
+    "search": '<circle cx="11" cy="11" r="7" stroke="currentColor" stroke-width="1.6" fill="none"/><path d="m20 20-3.5-3.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" fill="none"/>',
+}
+
+CSS = b"""
+window, .purr-canvas {
+    background-color: #131315;
+    color: #e5e1e4;
+    font-family: Inter, "Adwaita Sans", sans-serif;
+    font-size: 13px;
+}
+
+headerbar.purr-header {
+    background-color: #131315;
+    border-bottom: none;
+    box-shadow: none;
+    min-height: 36px;
+}
+
+.purr-sidebar {
+    background-color: #1b1b1d;
+    border-right: 1px solid #2a2a2c;
+}
+
+.purr-inspector {
+    background-color: #1b1b1d;
+    border-left: 1px solid #2a2a2c;
+}
+
+.purr-brand {
+    font-size: 16px;
+    font-weight: 500;
+    color: #e5e1e4;
+    letter-spacing: -0.01em;
+}
+
+.purr-brand-sub {
+    font-size: 11px;
+    color: #8e9193;
+}
+
+.purr-page-title {
+    font-size: 20px;
+    font-weight: 500;
+    color: #e5e1e4;
+    letter-spacing: -0.015em;
+}
+
+.purr-section-title {
+    font-size: 13px;
+    font-weight: 500;
+    color: #c4c7c9;
+}
+
+.purr-muted {
+    font-size: 12px;
+    color: #8e9193;
+}
+
+.purr-item-title {
+    font-size: 13px;
+    font-weight: 500;
+    color: #e5e1e4;
+}
+
+.purr-item-meta {
+    font-size: 12px;
+    color: #8e9193;
+}
+
+button.purr-nav {
+    all: unset;
+    padding: 8px 10px;
+    border-radius: 6px;
+    color: #8e9193;
+    font-size: 13px;
+    font-weight: 400;
+    transition: background-color 150ms cubic-bezier(0.2, 0.8, 0.2, 1), color 150ms cubic-bezier(0.2, 0.8, 0.2, 1), transform 120ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+button.purr-nav:hover {
+    background-color: #242427;
+    color: #e5e1e4;
+}
+
+button.purr-nav:active {
+    transform: scale(0.98);
+}
+
+button.purr-nav.active {
+    background-color: #2a2a2c;
+    color: #ffffff;
+    font-weight: 500;
+}
+
+button.purr-primary {
+    all: unset;
+    background-color: #ffffff;
+    color: #2f3132;
+    border-radius: 6px;
+    padding: 8px 16px;
+    font-size: 13px;
+    font-weight: 500;
+    transition: background-color 140ms cubic-bezier(0.2, 0.8, 0.2, 1), transform 110ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+button.purr-primary:hover {
+    background-color: #e2e2e3;
+}
+
+button.purr-primary:active {
+    background-color: #c6c6c7;
+    transform: scale(0.98);
+}
+
+button.purr-secondary {
+    all: unset;
+    background-color: #201f21;
+    color: #e5e1e4;
+    border: 1px solid #353437;
+    border-radius: 6px;
+    padding: 7px 14px;
+    font-size: 12px;
+    font-weight: 500;
+    transition: background-color 140ms cubic-bezier(0.2, 0.8, 0.2, 1), border-color 140ms ease, transform 110ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+button.purr-secondary:hover {
+    background-color: #2a2a2c;
+    border-color: #444749;
+}
+
+button.purr-secondary:active {
+    background-color: #353437;
+    transform: scale(0.98);
+}
+
+button.purr-add {
+    all: unset;
+    background-color: transparent;
+    color: #c4c7c9;
+    border: 1px solid #353437;
+    border-radius: 6px;
+    padding: 7px 12px;
+    font-size: 13px;
+    font-weight: 500;
+    transition: background-color 140ms cubic-bezier(0.2, 0.8, 0.2, 1), color 140ms ease, border-color 140ms ease, transform 110ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+button.purr-add:hover {
+    background-color: #2a2a2c;
+    color: #ffffff;
+    border-color: #444749;
+}
+
+button.purr-add:active {
+    transform: scale(0.98);
+}
+
+.purr-seg {
+    background-color: #131315;
+    border: 1px solid #2a2a2c;
+    border-radius: 6px;
+    padding: 2px;
+}
+
+button.purr-seg-btn {
+    all: unset;
+    padding: 5px 12px;
+    border-radius: 4px;
+    color: #8e9193;
+    font-size: 12px;
+    font-weight: 500;
+    transition: background-color 150ms cubic-bezier(0.2, 0.8, 0.2, 1), color 150ms ease, transform 100ms ease;
+}
+
+button.purr-seg-btn:hover {
+    color: #e5e1e4;
+}
+
+button.purr-seg-btn:active {
+    transform: scale(0.97);
+}
+
+button.purr-seg-btn.active {
+    background-color: #2a2a2c;
+    color: #ffffff;
+}
+
+entry.purr-input {
+    background-color: #1b1b1d;
+    color: #e5e1e4;
+    border: 1px solid #2a2a2c;
+    border-radius: 6px;
+    padding: 6px 10px;
+    font-size: 13px;
+    box-shadow: none;
+    outline: none;
+    min-height: 20px;
+}
+
+entry.purr-input:focus {
+    border-color: #5d5e60;
+}
+
+.purr-thumb-frame {
+    border-radius: 8px;
+    background-color: #201f21;
+    border: 1px solid #2a2a2c;
+    transition: border-color 140ms ease;
+}
+
+.purr-thumb-frame.hover {
+    border-color: #5d5e60;
+}
+
+.purr-thumb-frame.selected {
+    border: 1px solid #e5e1e4;
+}
+
+.purr-tile-reveal {
+    opacity: 0;
+    transition: opacity 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.purr-tile-reveal.shown {
+    opacity: 1;
+}
+
+.purr-card {
+    background-color: #1b1b1d;
+    border: 1px solid #2a2a2c;
+    border-radius: 8px;
+}
+
+.purr-row-sep {
+    border-bottom: 1px solid #2a2a2c;
+}
+
+.purr-monitor {
+    background-color: #201f21;
+    border: 1px solid #444749;
+    border-radius: 6px;
+    color: #c4c7c9;
+    font-size: 12px;
+    font-weight: 500;
+}
+
+.purr-dropdown {
+    background-color: #131315;
+    color: #e5e1e4;
+    border: 1px solid #2a2a2c;
+    border-radius: 6px;
+    padding: 6px 10px;
+    box-shadow: none;
+}
+
+.purr-dropdown > button {
+    all: unset;
+    padding: 4px 6px;
+    color: #e5e1e4;
+    font-size: 13px;
+}
+
+/* Studio slider */
+scale.purr-slider {
+    padding: 6px 0;
+}
+
+scale.purr-slider trough {
+    background-color: #444749;
+    min-height: 2px;
+    border-radius: 9999px;
+    border: none;
+    box-shadow: none;
+}
+
+scale.purr-slider highlight {
+    background-color: #e5e1e4;
+    min-height: 2px;
+    border-radius: 9999px;
+    border: none;
+}
+
+scale.purr-slider slider {
+    min-width: 12px;
+    min-height: 12px;
+    margin: -5px;
+    border-radius: 9999px;
+    background-color: #ffffff;
+    border: 1px solid #2f3132;
+    box-shadow: none;
+    transition: transform 120ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+scale.purr-slider:hover slider {
+    transform: scale(1.12);
+}
+
+scale.purr-slider:active slider {
+    transform: scale(1.04);
+}
+
+/* Exact monochrome pill switch matching settings.png */
+switch.purr-switch {
+    min-width: 36px;
+    min-height: 20px;
+    border-radius: 9999px;
+    background-color: #353437;
+    border: none;
+    box-shadow: none;
+    padding: 0;
+    transition: background-color 150ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+switch.purr-switch:checked {
+    background-color: #e5e1e4;
+}
+
+switch.purr-switch slider {
+    min-width: 14px;
+    min-height: 14px;
+    margin: 3px;
+    border-radius: 9999px;
+    background-color: #ffffff;
+    border: none;
+    box-shadow: none;
+    transition: background-color 150ms ease, margin 150ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+switch.purr-switch:checked slider {
+    background-color: #131315;
+}
+
+scrollbar slider {
+    background-color: #353437;
+    border-radius: 9999px;
+    min-width: 6px;
+}
+
+scrollbar trough {
+    background-color: transparent;
+}
+"""
+
+
+def svg_icon(name: str, color: str = "#8e9193", size: int = 16) -> Gtk.Image:
+    body = ICONS[name].replace("currentColor", color)
+    svg = f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 24 24">{body}</svg>'
+    loader = GdkPixbuf.PixbufLoader.new_with_type("svg")
+    loader.set_size(size, size)
+    loader.write(svg.encode("utf-8"))
+    loader.close()
+    pb = loader.get_pixbuf()
+    fmt = Gdk.MemoryFormat.R8G8B8A8 if pb.get_has_alpha() else Gdk.MemoryFormat.R8G8B8
+    tex = Gdk.MemoryTexture.new(pb.get_width(), pb.get_height(), fmt, pb.read_pixel_bytes(), pb.get_rowstride())
+    img = Gtk.Image.new_from_paintable(tex)
+    img.set_pixel_size(size)
+    return img
+
+
+def get_thumb_path(media: Path) -> Path | None:
+    ext = media.suffix.lower()
+    if ext in (".png", ".jpg", ".jpeg", ".webp"):
+        return media
+    if ext not in VIDEO_EXTS and ext != ".ppm":
+        return None
+    THUMB_DIR.mkdir(parents=True, exist_ok=True)
+    stat = media.stat()
+    key = hashlib.sha256(f"{media}:{stat.st_size}:{stat.st_mtime_ns}".encode()).hexdigest()[:16]
+    out = THUMB_DIR / f"{key}.jpg"
+    if out.is_file():
+        return out
+    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", str(media)]
+    if ext in VIDEO_EXTS:
+        cmd += ["-ss", "00:00:00.5"]
+    cmd += ["-frames:v", "1", "-vf", "scale=640:400:force_original_aspect_ratio=increase,crop=640:400", str(out)]
+    try:
+        subprocess.run(cmd, timeout=5, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return out if out.is_file() else None
+    except (subprocess.SubprocessError, OSError):
+        return None
+
+
+def get_video_reel(media: Path) -> list[Gdk.Texture]:
+    """Extract a lightweight looping preview reel (260x152 @ 8fps, 24 frames max) with ffmpeg.
+    Zero GStreamer threads, zero GtkGstMediaFileBuiltin crashes, works on 4K HEVC/AV1/MKV/WebM."""
+    THUMB_DIR.mkdir(parents=True, exist_ok=True)
+    stat = media.stat()
+    key = hashlib.sha256(f"{media}:{stat.st_size}:{stat.st_mtime_ns}".encode()).hexdigest()[:16]
+    reel_dir = THUMB_DIR / f"reel_{key}"
+    done_marker = reel_dir / ".done"
+    if not done_marker.is_file():
+        tmp_dir = THUMB_DIR / f"reel_tmp_{key}"
+        if tmp_dir.exists():
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            "ffmpeg", "-y", "-loglevel", "error",
+            "-i", str(media),
+            "-vf", "fps=8,scale=260:152:force_original_aspect_ratio=increase,crop=260:152",
+            "-frames:v", "24",
+            "-q:v", "5",
+            str(tmp_dir / "f_%03d.jpg"),
+        ]
+        try:
+            subprocess.run(cmd, timeout=20, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            (tmp_dir / ".done").write_text("ok", "utf-8")
+            if reel_dir.exists():
+                shutil.rmtree(reel_dir, ignore_errors=True)
+            tmp_dir.rename(reel_dir)
+        except (subprocess.SubprocessError, OSError):
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            return []
+    frames: list[Gdk.Texture] = []
+    for p in sorted(reel_dir.glob("f_*.jpg")):
+        try:
+            frames.append(Gdk.Texture.new_from_filename(str(p)))
+        except Exception:
+            pass
+    return frames
+
+
+def load_cover_texture(path: Path, width: int, height: int) -> Gdk.Texture | None:
+    """Center-crop to EXACT (width, height) so Gtk.Picture never resizes or jumps layouts."""
+    try:
+        pb = GdkPixbuf.Pixbuf.new_from_file(str(path))
+        sw, sh = pb.get_width(), pb.get_height()
+        if sw <= 0 or sh <= 0:
+            return None
+        scale = max(width / sw, height / sh)
+        nw = max(width, int(round(sw * scale)))
+        nh = max(height, int(round(sh * scale)))
+        scaled = pb.scale_simple(nw, nh, GdkPixbuf.InterpType.BILINEAR)
+        if scaled is None:
+            return None
+        ox = max(0, (nw - width) // 2)
+        oy = max(0, (nh - height) // 2)
+        cropped = scaled.new_subpixbuf(ox, oy, width, height)
+        return Gdk.Texture.new_for_pixbuf(cropped)
+    except Exception:
+        return None
+
+
+def make_rounded_picture(path: Path | None, width: int, height: int, fallback_text: str = "") -> Gtk.Frame:
+    frame = Gtk.Frame()
+    frame.add_css_class("purr-thumb-frame")
+    frame.set_size_request(width, height)
+    frame.set_hexpand(False)
+    frame.set_vexpand(False)
+    frame.set_halign(Gtk.Align.START)
+    frame.set_valign(Gtk.Align.START)
+    frame.set_overflow(Gtk.Overflow.HIDDEN)
+    tex = load_cover_texture(path, width, height) if (path and path.is_file()) else None
+    if tex is not None:
+        pic = Gtk.Picture.new_for_paintable(tex)
+        pic.set_size_request(width, height)
+        pic.set_content_fit(Gtk.ContentFit.COVER)
+        pic.set_can_shrink(True)
+        pic.set_hexpand(False)
+        pic.set_vexpand(False)
+        frame.set_child(pic)
+    else:
+        lbl = Gtk.Label(label=fallback_text)
+        lbl.add_css_class("purr-muted")
+        lbl.set_size_request(width, height)
+        frame.set_child(lbl)
+    return frame
+
+
+class SegmentedControl(Gtk.Box):
+    def __init__(self, options: list[str], active: str, on_change) -> None:
+        super().__init__(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        self.add_css_class("purr-seg")
+        self._btns: dict[str, Gtk.Button] = {}
+        self._active = active
+        self._on_change = on_change
+        for opt in options:
+            b = Gtk.Button(label=opt)
+            b.add_css_class("purr-seg-btn")
+            b.set_hexpand(True)
+            b.get_child().set_halign(Gtk.Align.CENTER)
+            if opt == active:
+                b.add_css_class("active")
+            b.connect("clicked", lambda _btn, val=opt: self.set_active(val, notify=True))
+            self.append(b)
+            self._btns[opt] = b
+
+    def set_active(self, value: str, notify: bool = False) -> None:
+        self._active = value
+        for opt, b in self._btns.items():
+            if opt == value:
+                b.add_css_class("active")
+            else:
+                b.remove_css_class("active")
+        if notify:
+            self._on_change(value)
+
+
+def load_config() -> dict:
+    defaults = {
+        "wallpaper_dir": str(DEFAULT_WALL_DIR),
+        "author": os.environ.get("USER", "local"),
+        "fit": "Fill",
+        "arrangement": "Per display",
+        "fps_cap": "60",
+        "pause_fullscreen": True,
+        "pause_covered": True,
+        "pause_battery": True,
+        "pause_locked": True,
+        "static_fallback": True,
+        "autostart": False,
+        "last_media": "",
+        "last_depth": "",
+        "last_kind": "",
+        "depth": 45,
+        "speed": 30,
+    }
+    if CONFIG_PATH.is_file():
+        try:
+            saved = json.loads(CONFIG_PATH.read_text("utf-8"))
+            if isinstance(saved, dict):
+                defaults.update(saved)
+        except (OSError, json.JSONDecodeError):
+            pass
+    return defaults
+
+
+def save_config(cfg: dict) -> None:
+    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    CONFIG_PATH.write_text(json.dumps(cfg, indent=2), "utf-8")
+
+
+def daemon_socket_path() -> str:
+    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    return f"{xdg}/purrallax.sock" if xdg else f"/tmp/purrallax-{os.getuid()}.sock"
+
+
+def _spawn_daemon_detached(daemon_bin: Path, render_bin: Path) -> None:
+    """Start the daemon outside the Studio app scope so closing Studio keeps the wallpaper alive."""
+    DAEMON_CWD.mkdir(parents=True, exist_ok=True)
+    if shutil.which("systemd-run"):
+        cmd = [
+            "systemd-run", "--user", "--quiet", "--collect",
+            f"--unit=purrallaxd-{os.getpid()}",
+            f"--working-directory={DAEMON_CWD}",
+        ]
+        for key in (
+            "WAYLAND_DISPLAY", "DISPLAY", "XDG_RUNTIME_DIR", "XDG_CURRENT_DESKTOP",
+            "XDG_SESSION_TYPE", "XDG_SESSION_DESKTOP", "DBUS_SESSION_BUS_ADDRESS",
+            "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "HOME", "USER",
+            "LANG", "LC_ALL", "PURR_HEADLESS", "PURR_ALLOW_UNANCHORED",
+            "LIBVA_DRIVER_NAME",
+        ):
+            val = os.environ.get(key)
+            if val:
+                cmd.append(f"--setenv={key}={val}")
+        cmd += [str(daemon_bin), str(render_bin)]
+        try:
+            res = subprocess.run(
+                cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, timeout=5.0,
+            )
+            if res.returncode == 0:
+                return
+        except (subprocess.SubprocessError, OSError):
+            pass
+    subprocess.Popen(
+        [str(daemon_bin), str(render_bin)],
+        cwd=str(DAEMON_CWD),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def ensure_daemon_running() -> tuple[bool, str]:
+    sock_path = daemon_socket_path()
+    if os.path.exists(sock_path):
+        ok, _ = send_ipc("status")
+        if ok:
+            return True, ""
+    daemon_bin = BIN_DIR / "purrallaxd"
+    render_bin = BIN_DIR / "purrallax-render"
+    if not daemon_bin.is_file() or not render_bin.is_file():
+        return False, f"Missing daemon binaries in {BIN_DIR}"
+    try:
+        _spawn_daemon_detached(daemon_bin, render_bin)
+    except OSError as exc:
+        return False, f"Could not start purrallaxd: {exc}"
+    for _ in range(25):
+        time.sleep(0.06)
+        if os.path.exists(sock_path):
+            ok, _ = send_ipc("status")
+            if ok:
+                return True, ""
+    return False, "purrallaxd failed to open socket"
+
+
+def send_ipc(cmd: str) -> tuple[bool, str]:
+    sock_path = daemon_socket_path()
+    if not os.path.exists(sock_path):
+        return False, "purrallaxd is not running"
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(2.0)
+            s.connect(sock_path)
+            s.sendall((cmd.strip() + "\n").encode("utf-8"))
+            return True, s.recv(4096).decode("utf-8", errors="replace").strip()
+    except OSError as exc:
+        return False, str(exc)
+
+
+def scan_library(root: Path) -> list[dict]:
+    if not root.is_dir():
+        return []
+    entries: list[dict] = []
+    for path in sorted(root.rglob("*")):
+        if not path.is_file():
+            continue
+        ext = path.suffix.lower()
+        if ext == ".pgm":
+            continue
+        if ext in VIDEO_EXTS:
+            entries.append({"title": path.stem, "kind": "video", "media": path, "depth": None})
+        elif ext in IMAGE_EXTS:
+            depth = path.with_suffix(".pgm")
+            entries.append({
+                "title": path.stem,
+                "kind": "parallax" if depth.is_file() else "static",
+                "media": path,
+                "depth": depth if depth.is_file() else None,
+            })
+    return entries
+
+
+class PurrallaxApp(Adw.Application):
+    def __init__(self) -> None:
+        super().__init__(application_id="dev.purrallax.studio", flags=Gio.ApplicationFlags.FLAGS_NONE)
+        self.cfg = load_config()
+        self.items: list[dict] = []
+        self.selected: dict | None = None
+        self.tile_frames: dict[str, Gtk.Frame] = {}
+        self._insp_tex_cache: dict[str, Gdk.Texture] = {}
+        self._reel_cache: dict[str, list[Gdk.Texture]] = {}
+        self._reel_timer_id: int = 0
+        self._reel_gen: int = 0
+        self._reel_idx: int = 0
+        self._reel_frames: list[Gdk.Texture] = []
+        self.paused: bool = False
+        self.community_filter = "all"
+        self.community_query = ""
+        self.win: Adw.ApplicationWindow | None = None
+        self.toasts: Adw.ToastOverlay | None = None
+
+    def do_activate(self) -> None:
+        Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.FORCE_DARK)
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+        self.win = Adw.ApplicationWindow(application=self, title="Purrallax")
+        self.win.set_default_size(1200, 760)
+        self.win.add_css_class("purr-canvas")
+
+        self.toasts = Adw.ToastOverlay()
+        self.win.set_content(self.toasts)
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        self.toasts.set_child(outer)
+
+        outer.append(self._build_sidebar())
+
+        right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        right.set_hexpand(True)
+        right.set_vexpand(True)
+
+        header = Adw.HeaderBar()
+        header.set_show_title(False)
+        header.add_css_class("purr-header")
+        right.append(header)
+
+        self.stack = Gtk.Stack()
+        self.stack.set_transition_type(
+            Gtk.StackTransitionType.CROSSFADE if self._animations_enabled() else Gtk.StackTransitionType.NONE
+        )
+        self.stack.set_transition_duration(180 if self._animations_enabled() else 0)
+        self.stack.set_hexpand(True)
+        self.stack.set_vexpand(True)
+        right.append(self.stack)
+
+        self.stack.add_named(self._build_library_page(), "library")
+        self.stack.add_named(self._build_community_page(), "community")
+        self.stack.add_named(self._build_settings_page(), "settings")
+
+        outer.append(right)
+
+        self.switch_page("library")
+        self.refresh_library()
+        self.win.present()
+
+    def _animations_enabled(self) -> bool:
+        settings = Gtk.Settings.get_default()
+        return bool(settings.get_property("gtk-enable-animations")) if settings else True
+
+    def _reveal_card(self, widget: Gtk.Widget, index: int) -> None:
+        if not self._animations_enabled():
+            widget.add_css_class("purr-tile-reveal")
+            widget.add_css_class("shown")
+            return
+        widget.add_css_class("purr-tile-reveal")
+        delay = min(index, 6) * 28
+
+        def show() -> bool:
+            widget.add_css_class("shown")
+            return False
+
+        GLib.timeout_add(max(12, delay), show)
+
+    def toast(self, text: str) -> None:
+        if self.toasts:
+            t = Adw.Toast.new(text)
+            t.set_timeout(2)
+            self.toasts.add_toast(t)
+
+    def _build_sidebar(self) -> Gtk.Widget:
+        sb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        sb.set_size_request(216, -1)
+        sb.set_hexpand(False)
+        sb.add_css_class("purr-sidebar")
+
+        # Draggable sidebar header
+        head = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        head.set_margin_top(22)
+        head.set_margin_bottom(22)
+        head.set_margin_start(18)
+        head.set_margin_end(18)
+        b = Gtk.Label(label="Purrallax", xalign=0)
+        b.add_css_class("purr-brand")
+        s = Gtk.Label(label="Wallpaper Studio", xalign=0)
+        s.add_css_class("purr-brand-sub")
+        head.append(b)
+        head.append(s)
+        sb.append(head)
+
+        nav_wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        nav_wrap.set_margin_start(12)
+        nav_wrap.set_margin_end(12)
+        self.nav_btns: dict[str, tuple[Gtk.Button, Gtk.Image, str]] = {}
+        for key, label in [("library", "Library"), ("community", "Community"), ("settings", "Settings")]:
+            btn = Gtk.Button()
+            btn.add_css_class("purr-nav")
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            ico = svg_icon(key, "#8e9193", 16)
+            lbl = Gtk.Label(label=label, xalign=0)
+            row.append(ico)
+            row.append(lbl)
+            btn.set_child(row)
+            btn.connect("clicked", lambda _b, k=key: self.switch_page(k))
+            nav_wrap.append(btn)
+            self.nav_btns[key] = (btn, ico, label)
+        sb.append(nav_wrap)
+
+        sp = Gtk.Box()
+        sp.set_vexpand(True)
+        sb.append(sp)
+
+        add_wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        add_wrap.set_margin_start(12)
+        add_wrap.set_margin_end(12)
+        add_wrap.set_margin_bottom(14)
+        add_btn = Gtk.Button()
+        add_btn.add_css_class("purr-add")
+        arow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        arow.set_halign(Gtk.Align.CENTER)
+        arow.append(svg_icon("plus", "#c4c7c9", 15))
+        arow.append(Gtk.Label(label="Add"))
+        add_btn.set_child(arow)
+        add_btn.connect("clicked", self.on_add_local)
+        add_wrap.append(add_btn)
+        sb.append(add_wrap)
+        return sb
+
+    def switch_page(self, page: str) -> None:
+        self.stack.set_visible_child_name(page)
+        for key, (btn, ico, _lbl) in self.nav_btns.items():
+            row = btn.get_child()
+            if key == page:
+                btn.add_css_class("active")
+                new_ico = svg_icon(key, "#ffffff", 16)
+            else:
+                btn.remove_css_class("active")
+                new_ico = svg_icon(key, "#8e9193", 16)
+            row.remove(ico)
+            row.prepend(new_ico)
+            self.nav_btns[key] = (btn, new_ico, _lbl)
+        if page == "community":
+            self._stop_preview_media()
+            self.refresh_community()
+        elif page == "settings":
+            self._stop_preview_media()
+
+    def _build_library_page(self) -> Gtk.Widget:
+        root = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+
+        center = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        center.set_hexpand(True)
+        center.set_margin_top(6)
+        center.set_margin_bottom(24)
+        center.set_margin_start(28)
+        center.set_margin_end(28)
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        t = Gtk.Label(label="Library", xalign=0)
+        t.add_css_class("purr-page-title")
+        t.set_hexpand(True)
+        self.lib_count = Gtk.Label(label="0 items")
+        self.lib_count.add_css_class("purr-muted")
+        hdr.append(t)
+        hdr.append(self.lib_count)
+        center.append(hdr)
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_vexpand(True)
+        scroll.set_propagate_natural_width(False)
+        scroll.set_propagate_natural_height(False)
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.lib_grid = Gtk.Grid()
+        self.lib_grid.set_row_spacing(18)
+        self.lib_grid.set_column_spacing(16)
+        self.lib_grid.set_column_homogeneous(True)
+        self.lib_grid.set_row_homogeneous(False)
+        self.lib_grid.set_valign(Gtk.Align.START)
+        self.lib_grid.set_halign(Gtk.Align.START)
+        scroll.set_child(self.lib_grid)
+        center.append(scroll)
+
+        self.lib_empty = Gtk.Label(label="No wallpapers yet. Click Add or browse Community.")
+        self.lib_empty.add_css_class("purr-muted")
+        self.lib_empty.set_vexpand(True)
+        center.append(self.lib_empty)
+
+        root.append(center)
+
+        # Right inspector (strictly locked 300px width — never dances on selection)
+        insp = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        insp.set_size_request(300, -1)
+        insp.set_hexpand(False)
+        insp.add_css_class("purr-inspector")
+        insp_in = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        insp_in.set_size_request(260, -1)
+        insp_in.set_hexpand(False)
+        insp_in.set_margin_top(18)
+        insp_in.set_margin_bottom(20)
+        insp_in.set_margin_start(20)
+        insp_in.set_margin_end(20)
+        insp_in.set_vexpand(True)
+
+        # Single persistent preview Picture — zero widget teardown, zero flicker, zero dancing!
+        self.insp_preview_frame = Gtk.Frame()
+        self.insp_preview_frame.add_css_class("purr-thumb-frame")
+        self.insp_preview_frame.set_size_request(260, 152)
+        self.insp_preview_frame.set_hexpand(False)
+        self.insp_preview_frame.set_vexpand(False)
+        self.insp_preview_frame.set_halign(Gtk.Align.CENTER)
+        self.insp_preview_frame.set_valign(Gtk.Align.START)
+        self.insp_preview_frame.set_overflow(Gtk.Overflow.HIDDEN)
+        self.insp_pic = Gtk.Picture()
+        self.insp_pic.set_size_request(260, 152)
+        self.insp_pic.set_content_fit(Gtk.ContentFit.COVER)
+        self.insp_pic.set_can_shrink(True)
+        self.insp_pic.set_hexpand(False)
+        self.insp_pic.set_vexpand(False)
+        self.insp_preview_frame.set_child(self.insp_pic)
+        insp_in.append(self.insp_preview_frame)
+
+        meta = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        meta.set_size_request(260, -1)
+        self.insp_title = Gtk.Label(label="Select a wallpaper", xalign=0)
+        self.insp_title.set_ellipsize(Pango.EllipsizeMode.END)
+        self.insp_title.set_max_width_chars(24)
+        self.insp_title.set_css_classes(["purr-brand"])
+        self.insp_kind = Gtk.Label(label="", xalign=0)
+        self.insp_kind.add_css_class("purr-muted")
+        meta.append(self.insp_title)
+        meta.append(self.insp_kind)
+        insp_in.append(meta)
+
+        self.depth_scale, self.depth_val = self._slider_block("Depth", int(self.cfg["depth"]), "depth")
+        self.speed_scale, self.speed_val = self._slider_block("Speed", int(self.cfg["speed"]), "speed")
+        self.parallax_note = Gtk.Label(
+            label="Depth and Speed apply to Parallax wallpapers.",
+            xalign=0,
+            wrap=True,
+        )
+        self.parallax_note.add_css_class("purr-muted")
+        insp_in.append(self.depth_scale)
+        insp_in.append(self.speed_scale)
+        insp_in.append(self.parallax_note)
+
+        fit_wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        fit_lbl = Gtk.Label(label="Fit", xalign=0)
+        fit_lbl.add_css_class("purr-muted")
+        fit_wrap.append(fit_lbl)
+        fit_wrap.append(SegmentedControl(["Fill", "Fit", "Center"], self.cfg["fit"], self._on_fit))
+        insp_in.append(fit_wrap)
+
+        disp_wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        disp_lbl = Gtk.Label(label="Display", xalign=0)
+        disp_lbl.add_css_class("purr-muted")
+        disp_dd = Gtk.DropDown.new_from_strings(self._monitor_names())
+        disp_dd.add_css_class("purr-dropdown")
+        disp_wrap.append(disp_lbl)
+        disp_wrap.append(disp_dd)
+        insp_in.append(disp_wrap)
+
+        sp = Gtk.Box()
+        sp.set_vexpand(True)
+        insp_in.append(sp)
+
+        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.pause_btn = Gtk.Button(label="Pause")
+        self.pause_btn.add_css_class("purr-secondary")
+        self.pause_btn.set_size_request(86, -1)
+        self.pause_btn.get_child().set_halign(Gtk.Align.CENTER)
+        self.pause_btn.connect("clicked", self.on_toggle_pause)
+        apply_btn = Gtk.Button(label="Apply")
+        apply_btn.add_css_class("purr-primary")
+        apply_btn.set_hexpand(True)
+        apply_btn.get_child().set_halign(Gtk.Align.CENTER)
+        apply_btn.connect("clicked", self.on_apply_selected)
+        btn_row.append(self.pause_btn)
+        btn_row.append(apply_btn)
+        insp_in.append(btn_row)
+
+        insp.append(insp_in)
+        root.append(insp)
+        return root
+
+    def _slider_block(self, label: str, initial: int, cfg_key: str) -> tuple[Gtk.Box, Gtk.Label]:
+        wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        l = Gtk.Label(label=label, xalign=0)
+        l.add_css_class("purr-muted")
+        l.set_hexpand(True)
+        v = Gtk.Label(label=f"{initial}%")
+        v.add_css_class("purr-muted")
+        top.append(l)
+        top.append(v)
+
+        sc = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
+        sc.set_draw_value(False)
+        sc.set_value(initial)
+        sc.add_css_class("purr-slider")
+
+        def changed(s: Gtk.Scale) -> None:
+            iv = int(round(s.get_value()))
+            v.set_label(f"{iv}%")
+            self.cfg[cfg_key] = iv
+            save_config(self.cfg)
+            send_ipc(f"config {cfg_key} {iv}")
+
+        sc.connect("value-changed", changed)
+        wrap.append(top)
+        wrap.append(sc)
+        return wrap, v
+
+    def _monitor_names(self) -> list[str]:
+        names = ["All displays"]
+        dpy = Gdk.Display.get_default()
+        if dpy:
+            mons = dpy.get_monitors()
+            for i in range(mons.get_n_items()):
+                m = mons.get_item(i)
+                g = m.get_geometry()
+                names.append(f"Display {i + 1} — {g.width}×{g.height}")
+        return names
+
+    def _on_fit(self, val: str) -> None:
+        self.cfg["fit"] = val
+        save_config(self.cfg)
+        ok, _ = send_ipc(f"config fit {val.lower()}")
+        if ok:
+            self.toast(f"Fit: {val}")
+
+    def refresh_library(self) -> None:
+        while (ch := self.lib_grid.get_first_child()) is not None:
+            self.lib_grid.remove(ch)
+        self.tile_frames.clear()
+        self.items = scan_library(Path(self.cfg["wallpaper_dir"]))
+        n = len(self.items)
+        self.lib_count.set_label(f"{n} item" + ("" if n == 1 else "s"))
+        self.lib_empty.set_visible(n == 0)
+
+        for idx, it in enumerate(self.items):
+            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            card.set_valign(Gtk.Align.START)
+            card.set_vexpand(False)
+            card.set_halign(Gtk.Align.START)
+            card.set_hexpand(False)
+            card.set_focusable(False)
+            thumb_path = get_thumb_path(it["media"])
+            frame = make_rounded_picture(thumb_path, 196, 122, it["kind"].capitalize())
+            card.append(frame)
+
+            text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            text.set_valign(Gtk.Align.START)
+            t = Gtk.Label(label=it["title"], xalign=0)
+            t.set_ellipsize(Pango.EllipsizeMode.END)
+            t.set_max_width_chars(22)
+            t.add_css_class("purr-item-title")
+            k = Gtk.Label(label=it["kind"].capitalize(), xalign=0)
+            k.add_css_class("purr-item-meta")
+            text.append(t)
+            text.append(k)
+            card.append(text)
+
+            motion = Gtk.EventControllerMotion.new()
+            motion.connect("enter", lambda _m, _x, _y, fr=frame: fr.add_css_class("hover"))
+            motion.connect("leave", lambda _m, fr=frame: fr.remove_css_class("hover"))
+            card.add_controller(motion)
+
+            click = Gtk.GestureClick.new()
+            click.connect("released", lambda _g, _n, _x, _y, item=it: self.select_item(item))
+            card.add_controller(click)
+            card.set_cursor_from_name("pointer")
+
+            self.tile_frames[str(it["media"])] = frame
+            self.lib_grid.attach(card, idx % 3, idx // 3, 1, 1)
+
+        if self.items and not self.selected:
+            self.select_item(self.items[0])
+
+    def _stop_preview_media(self, replace_paintable: Gdk.Paintable | None = None) -> None:
+        self._reel_gen += 1
+        if self._reel_timer_id:
+            GLib.source_remove(self._reel_timer_id)
+            self._reel_timer_id = 0
+        self._reel_frames = []
+        if hasattr(self, "insp_pic") and self.insp_pic is not None and replace_paintable is not None:
+            self.insp_pic.set_paintable(replace_paintable)
+
+    def _start_reel_loop(self, key: str, gen: int, frames: list[Gdk.Texture]) -> bool:
+        self._reel_cache[key] = frames
+        if gen != self._reel_gen or not frames:
+            return False
+        self._reel_frames = frames
+        self._reel_idx = 0
+
+        def tick() -> bool:
+            if gen != self._reel_gen or not self._reel_frames:
+                self._reel_timer_id = 0
+                return False
+            self.insp_pic.set_paintable(self._reel_frames[self._reel_idx])
+            self._reel_idx = (self._reel_idx + 1) % len(self._reel_frames)
+            return True
+
+        self._reel_timer_id = GLib.timeout_add(125, tick)
+        return False
+
+    def select_item(self, item: dict) -> None:
+        self.selected = item
+        key = str(item["media"])
+        for p, fr in self.tile_frames.items():
+            if p == key:
+                fr.add_css_class("selected")
+            else:
+                fr.remove_css_class("selected")
+
+        # Instant cached still texture swap — zero disk stall, zero flicker, zero dancing!
+        tex = self._insp_tex_cache.get(key)
+        if tex is None:
+            thumb = get_thumb_path(item["media"])
+            tex = load_cover_texture(thumb, 260, 152) if thumb else None
+            if tex is not None:
+                self._insp_tex_cache[key] = tex
+        self._stop_preview_media(tex)
+
+        self.insp_title.set_label(item["title"])
+        self.insp_kind.set_label(item["kind"].capitalize())
+        is_parallax = item["kind"] == "parallax"
+        self.depth_scale.set_visible(is_parallax)
+        self.speed_scale.set_visible(is_parallax)
+        self.parallax_note.set_visible(not is_parallax)
+
+        # Crash-free looping video preview reel (ffmpeg frames @ 8fps, zero GStreamer!)
+        if item["kind"] == "video":
+            gen = self._reel_gen
+            cached = self._reel_cache.get(key)
+            if cached:
+                self._start_reel_loop(key, gen, cached)
+            else:
+                media_path = item["media"]
+
+                def extract() -> None:
+                    frames = get_video_reel(media_path)
+                    GLib.idle_add(self._start_reel_loop, key, gen, frames)
+
+                threading.Thread(target=extract, daemon=True).start()
+
+    def _gnome_anchor_state(self) -> str:
+        """Returns 'active', 'disabled', 'error', 'needs_relogin', 'missing', or 'not_gnome'."""
+        if "gnome" not in os.environ.get("XDG_CURRENT_DESKTOP", "").lower():
+            return "not_gnome"
+        if os.environ.get("PURR_ALLOW_UNANCHORED") == "1":
+            return "active"
+        try:
+            out = subprocess.run(
+                ["gnome-extensions", "info", "purrallax-anchor@purrallax.local"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=1.5,
+            ).stdout
+            if ("State: ENABLED" in out) or ("State: ACTIVE" in out):
+                return "active"
+            if "State: ERROR" in out:
+                return "error"
+            if "Enabled: Yes" in out:
+                return "needs_relogin"
+            if "purrallax-anchor@purrallax.local" in out:
+                return "disabled"
+            return "missing"
+        except (subprocess.SubprocessError, OSError):
+            return "missing"
+
+    def _gnome_anchor_active(self) -> bool:
+        return self._gnome_anchor_state() in ("active", "not_gnome")
+
+    def _show_gnome_anchor_dialog(self, state: str) -> None:
+        if state == "disabled":
+            dlg = Adw.AlertDialog(
+                heading="Enable desktop background",
+                body="Enable the bundled Purrallax GNOME extension to render wallpapers behind desktop icons.",
+            )
+            dlg.add_response("close", "Cancel")
+            dlg.add_response("action", "Enable")
+            dlg.set_response_appearance("action", Adw.ResponseAppearance.SUGGESTED)
+            dlg.set_default_response("action")
+
+            def on_resp(_d: Adw.AlertDialog, resp: str) -> None:
+                if resp == "action":
+                    subprocess.run(
+                        ["gnome-extensions", "enable", "purrallax-anchor@purrallax.local"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    )
+                    self.toast("Extension enabled")
+        elif state == "error":
+            dlg = Adw.AlertDialog(
+                heading="Desktop extension failed to load",
+                body=(
+                    "The Purrallax GNOME extension is enabled but reported an error. "
+                    "Install the latest update and log out and back in once to reload it."
+                ),
+            )
+            dlg.add_response("close", "OK")
+            dlg.set_default_response("close")
+
+            def on_resp(_d: Adw.AlertDialog, _resp: str) -> None:
+                pass
+        else:
+            dlg = Adw.AlertDialog(
+                heading="Finish one-time GNOME setup",
+                body=(
+                    "Purrallax's GNOME background extension is installed. "
+                    "Log out and back in once so GNOME Wayland loads it — after that, "
+                    "wallpapers run behind your desktop icons automatically."
+                ),
+            )
+            dlg.add_response("close", "Later")
+            dlg.add_response("action", "Log out now")
+            dlg.set_response_appearance("action", Adw.ResponseAppearance.SUGGESTED)
+            dlg.set_default_response("action")
+
+            def on_resp(_d: Adw.AlertDialog, resp: str) -> None:
+                if resp == "action":
+                    subprocess.Popen(["gnome-session-quit", "--logout"])
+
+        dlg.connect("response", on_resp)
+        dlg.present(self.win)
+
+    def on_toggle_pause(self, _btn: Gtk.Button) -> None:
+        ok_d, err_d = ensure_daemon_running()
+        if not ok_d:
+            self.toast(err_d)
+            return
+        self.paused = not self.paused
+        cmd = "pause" if self.paused else "resume"
+        ok, msg = send_ipc(cmd)
+        if ok:
+            self.pause_btn.set_label("Resume" if self.paused else "Pause")
+            self.toast("Wallpaper paused" if self.paused else "Wallpaper resumed")
+        else:
+            self.paused = not self.paused
+            self.toast(msg)
+
+    def _stage_worker_file(self, src: Path, local_dir: Path, target_ext: str | None) -> str:
+        """Return a daemon-cwd-relative path for src, copying or converting to PPM/PGM as needed."""
+        src_ext = src.suffix.lower()
+        want_ext = target_ext or src_ext
+        safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", src.stem).strip("._") or "media"
+        path_tag = hashlib.sha256(str(src.resolve()).encode()).hexdigest()[:8]
+        dst_name = f"{safe_stem}_{path_tag}{want_ext}"
+        dst = local_dir / dst_name
+        if src_ext == want_ext:
+            try:
+                rel = str(src.resolve().relative_to(DAEMON_CWD.resolve()))
+                if not any(ch.isspace() for ch in rel):
+                    return rel
+            except ValueError:
+                pass
+        if target_ext in (".ppm", ".pgm") and src_ext != target_ext:
+            if not dst.is_file() or dst.stat().st_mtime_ns < src.stat().st_mtime_ns:
+                pix = "rgb24" if target_ext == ".ppm" else "gray"
+                subprocess.run(
+                    ["ffmpeg", "-y", "-loglevel", "error", "-i", str(src),
+                     "-frames:v", "1", "-pix_fmt", pix, str(dst)],
+                    timeout=20, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+            if not dst.is_file():
+                raise OSError(f"could not convert {src.name}")
+        else:
+            if (not dst.is_file() or dst.stat().st_size != src.stat().st_size
+                    or dst.stat().st_mtime_ns < src.stat().st_mtime_ns):
+                tmp = dst.with_name(dst.name + ".tmp")
+                shutil.copy2(src, tmp)
+                tmp.replace(dst)
+        return str(dst.relative_to(DAEMON_CWD))
+
+    def _gsettings_get(self, schema: str, key: str) -> str | None:
+        try:
+            res = subprocess.run(["gsettings", "get", schema, key],
+                                 capture_output=True, text=True, timeout=5)
+            if res.returncode == 0:
+                return res.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return None
+
+    def _gsettings_set(self, schema: str, key: str, value: str) -> None:
+        try:
+            subprocess.run(["gsettings", "set", schema, key, value], timeout=5,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    def _save_original_background(self) -> None:
+        if "orig_background" in self.cfg:
+            return
+        orig = {}
+        for schema, key in (
+            ("org.gnome.desktop.background", "picture-uri"),
+            ("org.gnome.desktop.background", "picture-uri-dark"),
+            ("org.gnome.desktop.screensaver", "picture-uri"),
+        ):
+            val = self._gsettings_get(schema, key)
+            if val is not None:
+                orig[f"{schema}|{key}"] = val
+        if orig:
+            self.cfg["orig_background"] = orig
+            save_config(self.cfg)
+
+    def _restore_original_background(self) -> None:
+        orig = self.cfg.get("orig_background")
+        if not isinstance(orig, dict) or not orig:
+            return
+        for k, val in orig.items():
+            try:
+                schema, key = k.split("|", 1)
+            except ValueError:
+                continue
+            self._gsettings_set(schema, key, val)
+
+    def _set_gnome_background(self, image_path: Path) -> None:
+        try:
+            uri = Gio.File.new_for_path(str(image_path.resolve())).get_uri()
+        except Exception:
+            return
+        self._save_original_background()
+        for schema, key in (
+            ("org.gnome.desktop.background", "picture-uri"),
+            ("org.gnome.desktop.background", "picture-uri-dark"),
+            ("org.gnome.desktop.screensaver", "picture-uri"),
+        ):
+            self._gsettings_set(schema, key, uri)
+        self._gsettings_set("org.gnome.desktop.background", "picture-options", "zoom")
+        self._gsettings_set("org.gnome.desktop.screensaver", "picture-options", "zoom")
+
+    def _video_poster_paths(self, src: Path, local_dir: Path) -> tuple[Path, Path]:
+        safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", src.stem).strip("._") or "media"
+        tag = hashlib.sha256(str(src.resolve()).encode()).hexdigest()[:8]
+        ppm = local_dir / f"{safe_stem}_{tag}_poster.ppm"
+        png = local_dir / f"{safe_stem}_{tag}_poster.png"
+        src_mtime = src.stat().st_mtime_ns if src.exists() else 0
+        if (ppm.is_file() and png.is_file()
+                and ppm.stat().st_mtime_ns >= src_mtime
+                and png.stat().st_mtime_ns >= src_mtime):
+            return ppm, png
+        try:
+            ppm.unlink(missing_ok=True)
+            png.unlink(missing_ok=True)
+        except OSError:
+            pass
+        ok = False
+        for seek in ("1", "0"):
+            cmd = ["ffmpeg", "-y", "-loglevel", "error"]
+            if seek != "0":
+                cmd += ["-ss", seek]
+            cmd += ["-i", str(src), "-frames:v", "1",
+                    "-vf", "scale=1920:1080:force_original_aspect_ratio=decrease"]
+            try:
+                subprocess.run(cmd + ["-pix_fmt", "rgb24", str(ppm)], timeout=40, check=True,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.run(cmd + [str(png)], timeout=40, check=True,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if (ppm.is_file() and png.is_file()
+                        and ppm.stat().st_size > 0 and png.stat().st_size > 0):
+                    ok = True
+                    break
+            except (subprocess.SubprocessError, OSError):
+                continue
+        if not ok:
+            raise OSError(f"could not extract a frame from {src.name}")
+        return ppm, png
+
+    def _image_background_path(self, src: Path, local_dir: Path) -> Path:
+        if src.suffix.lower() in {".png", ".jpg", ".jpeg"}:
+            return src.resolve()
+        safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", src.stem).strip("._") or "media"
+        tag = hashlib.sha256(str(src.resolve()).encode()).hexdigest()[:8]
+        dst = local_dir / f"{safe_stem}_{tag}_bg.png"
+        src_mtime = src.stat().st_mtime_ns if src.exists() else 0
+        if not dst.is_file() or dst.stat().st_mtime_ns < src_mtime:
+            try:
+                subprocess.run(
+                    ["ffmpeg", "-y", "-loglevel", "error", "-i", str(src),
+                     "-frames:v", "1", str(dst)],
+                    timeout=20, check=True,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+            except (subprocess.SubprocessError, OSError):
+                return src.resolve()
+        return dst
+
+    def _refresh_static_fallback(self) -> None:
+        lm = self.cfg.get("last_media", "")
+        if not lm:
+            return
+        src = Path(lm)
+        if not src.is_file():
+            return
+        local_dir = DAEMON_CWD / "active_pack"
+        local_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            if self.cfg.get("last_kind") == "video" or src.suffix.lower() in VIDEO_EXTS:
+                _, bg = self._video_poster_paths(src, local_dir)
+            else:
+                bg = self._image_background_path(src, local_dir)
+            if bg.is_file():
+                self._set_gnome_background(bg)
+        except (subprocess.SubprocessError, OSError):
+            pass
+
+    def _apply_item_headless(self, item: dict) -> tuple[bool, str]:
+        ok_d, err_d = ensure_daemon_running()
+        if not ok_d:
+            return False, err_d
+        send_ipc("resume")
+        media: Path = item["media"]
+        kind = item["kind"]
+        local_dir = DAEMON_CWD / "active_pack"
+        local_dir.mkdir(parents=True, exist_ok=True)
+        bg_path: Path | None = None
+        try:
+            if kind == "video":
+                media_arg = self._stage_worker_file(media, local_dir, None)
+                depth_arg = ""
+                poster_ppm, poster_png = self._video_poster_paths(media, local_dir)
+                poster_arg = str(poster_ppm.relative_to(DAEMON_CWD))
+                bg_path = poster_png
+            else:
+                media_arg = self._stage_worker_file(media, local_dir, ".ppm")
+                depth = item.get("depth")
+                depth_arg = self._stage_worker_file(depth, local_dir, ".pgm") if depth else ""
+                poster_arg = ""
+                bg_path = self._image_background_path(media, local_dir)
+        except (subprocess.SubprocessError, OSError) as exc:
+            return False, f"Could not prepare wallpaper: {exc}"
+
+        if kind == "video":
+            cmd = f"set video {media_arg} {poster_arg}"
+        elif kind == "parallax" and depth_arg:
+            cmd = f"set parallax {media_arg} {depth_arg}"
+        else:
+            kind = "static"
+            cmd = f"set static {media_arg}"
+
+        fps_num = "120" if self.cfg.get("fps_cap") == "Auto" else str(self.cfg.get("fps_cap", "60"))
+        send_ipc(f"config depth {int(self.cfg.get('depth', 45))}")
+        send_ipc(f"config speed {int(self.cfg.get('speed', 30))}")
+        send_ipc(f"config fit {str(self.cfg.get('fit', 'Fill')).lower()}")
+        send_ipc(f"config fps {fps_num}")
+        for ck, pk in [
+            ("pause_fullscreen", "fullscreen"),
+            ("pause_covered", "occluded"),
+            ("pause_battery", "battery"),
+            ("pause_locked", "locked"),
+        ]:
+            send_ipc(f"policy {pk} {'on' if self.cfg.get(ck, True) else 'off'}")
+
+        ok, msg = send_ipc(cmd)
+        if ok and not msg.startswith("err"):
+            self.cfg["last_media"] = str(media)
+            self.cfg["last_depth"] = str(item["depth"]) if item["depth"] else ""
+            self.cfg["last_kind"] = kind
+            save_config(self.cfg)
+            if (self.cfg.get("static_fallback", True)
+                    and bg_path is not None and bg_path.is_file()):
+                self._set_gnome_background(bg_path)
+        return ok, msg
+
+    def on_apply_selected(self, _btn: Gtk.Button) -> None:
+        if not self.selected:
+            self.toast("Select a wallpaper first")
+            return
+        anchor_state = self._gnome_anchor_state()
+        if anchor_state not in ("active", "not_gnome"):
+            self._show_gnome_anchor_dialog(anchor_state)
+            return
+        ok, msg = self._apply_item_headless(self.selected)
+        if ok and not msg.startswith("err"):
+            self.paused = False
+            self.pause_btn.set_label("Pause")
+            self.toast(f"Applied {self.selected['title']}")
+        else:
+            self.toast(msg)
+
+    def on_add_local(self, _btn: Gtk.Button) -> None:
+        dlg = Gtk.FileDialog(title="Add wallpaper")
+
+        def done(d: Gtk.FileDialog, res: Gio.AsyncResult) -> None:
+            try:
+                gf = d.open_finish(res)
+            except GLib.Error:
+                return
+            src = Path(gf.get_path())
+            dst = Path(self.cfg["wallpaper_dir"])
+            dst.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst / src.name)
+            self.refresh_library()
+            self.toast(f"Added {src.name}")
+
+        dlg.open(self.win, None, done)
+
+    def _build_community_page(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
+        box.set_margin_top(6)
+        box.set_margin_bottom(24)
+        box.set_margin_start(28)
+        box.set_margin_end(28)
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        t = Gtk.Label(label="Community", xalign=0)
+        t.add_css_class("purr-page-title")
+        t.set_hexpand(True)
+        hdr.append(t)
+
+        search_entry = Gtk.Entry(placeholder_text="Search wallpapers")
+        search_entry.add_css_class("purr-input")
+        search_entry.set_size_request(210, -1)
+        search_entry.connect("changed", self._on_comm_search)
+        hdr.append(search_entry)
+
+        hdr.append(SegmentedControl(["All", "Parallax", "Video", "Static"], "All", self._on_comm_filter))
+
+        upload = Gtk.Button(label="Upload")
+        upload.add_css_class("purr-primary")
+        upload.connect("clicked", self.on_upload_community)
+        hdr.append(upload)
+        box.append(hdr)
+
+        self.comm_empty = Gtk.Label(label="", xalign=0)
+        self.comm_empty.add_css_class("purr-muted")
+        box.append(self.comm_empty)
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_vexpand(True)
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.comm_flow = Gtk.FlowBox()
+        self.comm_flow.set_selection_mode(Gtk.SelectionMode.NONE)
+        self.comm_flow.set_homogeneous(False)
+        self.comm_flow.set_row_spacing(22)
+        self.comm_flow.set_column_spacing(18)
+        self.comm_flow.set_min_children_per_line(2)
+        self.comm_flow.set_max_children_per_line(3)
+        self.comm_flow.set_valign(Gtk.Align.START)
+        scroll.set_child(self.comm_flow)
+        box.append(scroll)
+        return box
+
+    def _on_comm_search(self, e: Gtk.Entry) -> None:
+        self.community_query = e.get_text().strip()
+        self.refresh_community()
+
+    def _on_comm_filter(self, val: str) -> None:
+        self.community_filter = val.lower()
+        self.refresh_community()
+
+    def _community_url(self) -> str:
+        return (os.environ.get("PURR_COMMUNITY_URL") or DEFAULT_COMMUNITY_URL).rstrip("/")
+
+    def _is_github_feed(self, url: str) -> bool:
+        return url.endswith(".json") or "raw.githubusercontent.com" in url or "cdn.jsdelivr.net" in url
+
+    def _github_submit_url(self, feed_url: str) -> str | None:
+        # raw.githubusercontent.com/<owner>/<repo>/<branch>/index.json
+        p = urllib.parse.urlparse(feed_url)
+        parts = [x for x in p.path.split("/") if x]
+        if p.hostname == "raw.githubusercontent.com" and len(parts) >= 2:
+            return f"https://github.com/{parts[0]}/{parts[1]}/issues/new?template=submit-wallpaper.yml"
+        if p.hostname == "cdn.jsdelivr.net" and len(parts) >= 3 and parts[0] == "gh":
+            repo = parts[2].split("@")[0]
+            return f"https://github.com/{parts[1]}/{repo}/issues/new?template=submit-wallpaper.yml"
+        return None
+
+    def _fetch_thumb_async(self, url: str, frame: Gtk.Frame) -> None:
+        if not url or not url.startswith("https://") and not url.startswith("http://"):
+            return
+        THUMB_DIR.mkdir(parents=True, exist_ok=True)
+        cache = THUMB_DIR / f"rem_{hashlib.sha256(url.encode()).hexdigest()[:16]}.jpg"
+        if cache.is_file():
+            pic = Gtk.Picture.new_for_filename(str(cache))
+            pic.set_content_fit(Gtk.ContentFit.COVER)
+            pic.set_can_shrink(True)
+            pic.set_hexpand(True)
+            pic.set_vexpand(True)
+            frame.set_child(pic)
+            return
+
+        def worker() -> None:
+            try:
+                with urllib.request.urlopen(url, timeout=8.0) as resp:
+                    cache.write_bytes(resp.read())
+                GLib.idle_add(self._set_frame_image, frame, cache)
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _set_frame_image(self, frame: Gtk.Frame, path: Path) -> bool:
+        if path.is_file():
+            pic = Gtk.Picture.new_for_filename(str(path))
+            pic.set_content_fit(Gtk.ContentFit.COVER)
+            pic.set_can_shrink(True)
+            pic.set_hexpand(True)
+            pic.set_vexpand(True)
+            frame.set_child(pic)
+        return False
+
+    def refresh_community(self) -> None:
+        base = self._community_url()
+        is_feed = self._is_github_feed(base)
+        url = base if is_feed else f"{base}/api/wallpapers?{urllib.parse.urlencode({'q': self.community_query, 'kind': self.community_filter})}"
+
+        def worker() -> None:
+            try:
+                with urllib.request.urlopen(url, timeout=5.0) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                items = data.get("wallpapers", [])
+                if is_feed:
+                    q = self.community_query.lower()
+                    k = self.community_filter
+                    items = [
+                        it for it in items
+                        if (k in ("", "all") or it.get("kind") == k)
+                        and (not q or q in it.get("title", "").lower() or q in it.get("author", "").lower())
+                    ]
+                GLib.idle_add(self._render_community, items, None)
+            except Exception:
+                GLib.idle_add(self._render_community, [], f"Community feed unreachable ({base})")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _render_community(self, items: list[dict], err: str | None) -> bool:
+        while (ch := self.comm_flow.get_first_child()) is not None:
+            self.comm_flow.remove(ch)
+        if err:
+            self.comm_empty.set_label(err)
+            return False
+        self.comm_empty.set_label("" if items else "No approved community wallpapers yet.")
+
+        for idx, it in enumerate(items):
+            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+            fr = make_rounded_picture(None, 240, 142, it.get("kind", "static").capitalize())
+            if it.get("thumb_url"):
+                self._fetch_thumb_async(it["thumb_url"], fr)
+            card.append(fr)
+
+            motion = Gtk.EventControllerMotion.new()
+            motion.connect("enter", lambda _m, _x, _y, f=fr: f.add_css_class("hover"))
+            motion.connect("leave", lambda _m, f=fr: f.remove_css_class("hover"))
+            card.add_controller(motion)
+
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            meta = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+            meta.set_hexpand(True)
+            tl = Gtk.Label(label=it.get("title", "Untitled"), xalign=0, ellipsize=3)
+            tl.add_css_class("purr-item-title")
+            ml = Gtk.Label(label=f"@{it.get('author', 'anon')} · {it.get('kind', 'static').capitalize()}", xalign=0)
+            ml.add_css_class("purr-item-meta")
+            meta.append(tl)
+            meta.append(ml)
+            row.append(meta)
+
+            dl = Gtk.Button(label="Download")
+            dl.add_css_class("purr-secondary")
+            dl.set_valign(Gtk.Align.CENTER)
+            dl.connect("clicked", lambda _b, item=it: self.on_download_community(item))
+            row.append(dl)
+
+            card.append(row)
+            self.comm_flow.append(card)
+            self._reveal_card(card, idx)
+        return False
+
+    def on_download_community(self, item: dict) -> None:
+        base = self._community_url()
+        wid = item["id"]
+        fname = item["media_filename"]
+        sha = item.get("media_sha256", "")
+        media_url = item.get("media_url") or f"{base}/api/wallpapers/{wid}/media"
+        depth_url = item.get("depth_url") or (f"{base}/api/wallpapers/{wid}/depth" if item.get("depth_filename") else None)
+        depth_sha = item.get("depth_sha256", "")
+
+        def worker() -> None:
+            try:
+                with urllib.request.urlopen(media_url, timeout=30.0) as resp:
+                    raw = resp.read()
+                if sha and hashlib.sha256(raw).hexdigest() != sha:
+                    raise ValueError("Media SHA-256 mismatch")
+                dst = Path(self.cfg["wallpaper_dir"]) / "community"
+                dst.mkdir(parents=True, exist_ok=True)
+                (dst / fname).write_bytes(raw)
+                if depth_url and item.get("depth_filename"):
+                    with urllib.request.urlopen(depth_url, timeout=20.0) as dr:
+                        draw = dr.read()
+                    if depth_sha and hashlib.sha256(draw).hexdigest() != depth_sha:
+                        raise ValueError("Depth SHA-256 mismatch")
+                    (dst / item["depth_filename"]).write_bytes(draw)
+                GLib.idle_add(self._on_dl_done, f"Downloaded {item.get('title', fname)}")
+            except Exception as exc:
+                GLib.idle_add(self._on_dl_done, f"Download failed: {exc}")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_dl_done(self, msg: str) -> bool:
+        self.toast(msg)
+        self.refresh_library()
+        return False
+
+    def on_upload_community(self, _btn: Gtk.Button) -> None:
+        base = self._community_url()
+        submit_url = self._github_submit_url(base)
+        if submit_url:
+            try:
+                Gio.AppInfo.launch_default_for_uri(submit_url, None)
+                self.toast("Opened GitHub submission form")
+            except GLib.Error as exc:
+                self.toast(f"Could not open browser: {exc}")
+            return
+
+        dlg = Gtk.FileDialog(title="Upload wallpaper")
+
+        def done(d: Gtk.FileDialog, res: Gio.AsyncResult) -> None:
+            try:
+                gf = d.open_finish(res)
+            except GLib.Error:
+                return
+            path = Path(gf.get_path())
+            kind = "video" if path.suffix.lower() in VIDEO_EXTS else "static"
+            base = self._community_url()
+
+            def worker() -> None:
+                try:
+                    payload = {
+                        "title": path.stem[:80],
+                        "author": self.cfg.get("author", "local"),
+                        "kind": kind,
+                        "media_filename": path.name,
+                        "media_b64": base64.b64encode(path.read_bytes()).decode("ascii"),
+                    }
+                    depth = path.with_suffix(".pgm")
+                    if kind == "static" and depth.is_file():
+                        payload["kind"] = "parallax"
+                        payload["depth_filename"] = depth.name
+                        payload["depth_b64"] = base64.b64encode(depth.read_bytes()).decode("ascii")
+                    req = urllib.request.Request(
+                        f"{base}/api/wallpapers",
+                        data=json.dumps(payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=20.0) as resp:
+                        resp.read()
+                    GLib.idle_add(self._on_up_done, f"Uploaded {path.stem}")
+                except Exception as exc:
+                    GLib.idle_add(self._on_up_done, f"Upload failed: {exc}")
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        dlg.open(self.win, None, done)
+
+    def _on_up_done(self, msg: str) -> bool:
+        self.toast(msg)
+        self.refresh_community()
+        return False
+
+    def _build_settings_page(self) -> Gtk.Widget:
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        clamp = Adw.Clamp(maximum_size=640, tightening_threshold=560)
+        scroll.set_child(clamp)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=24)
+        box.set_margin_top(12)
+        box.set_margin_bottom(32)
+        box.set_margin_start(28)
+        box.set_margin_end(28)
+        clamp.set_child(box)
+
+        title = Gtk.Label(label="Settings", xalign=0)
+        title.add_css_class("purr-page-title")
+        box.append(title)
+
+        # Displays card (real Gdk monitors)
+        d_sec = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        dl = Gtk.Label(label="Displays", xalign=0)
+        dl.add_css_class("purr-section-title")
+        d_sec.append(dl)
+
+        d_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        d_card.add_css_class("purr-card")
+
+        diag = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=18)
+        diag.set_halign(Gtk.Align.CENTER)
+        diag.set_margin_top(26)
+        diag.set_margin_bottom(22)
+        dpy = Gdk.Display.get_default()
+        mons = dpy.get_monitors() if dpy else None
+        count = mons.get_n_items() if mons else 0
+        for i in range(max(1, count)):
+            mwrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            rect = Gtk.Box()
+            rect.add_css_class("purr-monitor")
+            rect.set_size_request(148 if i == 0 else 120, 88 if i == 0 else 72)
+            rect.set_valign(Gtk.Align.END)
+            nl = Gtk.Label(label=str(i + 1))
+            nl.set_hexpand(True)
+            nl.set_vexpand(True)
+            rect.append(nl)
+            mwrap.append(rect)
+            if mons and i < count:
+                g = mons.get_item(i).get_geometry()
+                sub = f"Display {i + 1} — {g.width}×{g.height}"
+            else:
+                sub = "Display 1"
+            sl = Gtk.Label(label=sub)
+            sl.add_css_class("purr-muted")
+            mwrap.append(sl)
+            diag.append(mwrap)
+        d_card.append(diag)
+
+        sep = Gtk.Box()
+        sep.add_css_class("purr-row-sep")
+        d_card.append(sep)
+
+        arow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        arow.set_margin_top(12)
+        arow.set_margin_bottom(12)
+        arow.set_margin_start(16)
+        arow.set_margin_end(16)
+        al = Gtk.Label(label="Arrangement mode", xalign=0)
+        al.set_hexpand(True)
+        arow.append(al)
+        arow.append(SegmentedControl(["Per display", "Span", "Duplicate"], self.cfg["arrangement"], self._on_arrangement))
+        d_card.append(arow)
+        d_sec.append(d_card)
+        box.append(d_sec)
+
+        # Playback card
+        p_sec = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        pl = Gtk.Label(label="Playback", xalign=0)
+        pl.add_css_class("purr-section-title")
+        p_sec.append(pl)
+
+        p_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        p_card.add_css_class("purr-card")
+        toggles = [
+            ("autostart", "Start on login"),
+            ("pause_fullscreen", "Pause when fullscreen"),
+            ("pause_covered", "Pause when covered"),
+            ("pause_battery", "Pause on battery saver"),
+            ("pause_locked", "Pause when locked"),
+            ("static_fallback", "Keep static wallpaper underneath"),
+        ]
+        for key, label in toggles:
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            row.set_margin_top(12)
+            row.set_margin_bottom(12)
+            row.set_margin_start(16)
+            row.set_margin_end(16)
+            row.add_css_class("purr-row-sep")
+            lb = Gtk.Label(label=label, xalign=0)
+            lb.set_hexpand(True)
+            sw = Gtk.Switch()
+            sw.add_css_class("purr-switch")
+            sw.set_active(bool(self.cfg.get(key, True)))
+            sw.set_valign(Gtk.Align.CENTER)
+            sw.connect("state-set", lambda _s, state, k=key: self._save_toggle(k, state))
+            row.append(lb)
+            row.append(sw)
+            p_card.append(row)
+
+        frow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        frow.set_margin_top(12)
+        frow.set_margin_bottom(12)
+        frow.set_margin_start(16)
+        frow.set_margin_end(16)
+        fl = Gtk.Label(label="Frame rate cap", xalign=0)
+        fl.set_hexpand(True)
+        frow.append(fl)
+        frow.append(SegmentedControl(["30", "60", "Auto"], self.cfg["fps_cap"], self._on_fps))
+        p_card.append(frow)
+        p_sec.append(p_card)
+        box.append(p_sec)
+
+        # Storage card
+        s_sec = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        sl = Gtk.Label(label="Storage", xalign=0)
+        sl.add_css_class("purr-section-title")
+        s_sec.append(sl)
+
+        s_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        s_card.add_css_class("purr-card")
+
+        wrow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        wrow.set_margin_top(12)
+        wrow.set_margin_bottom(12)
+        wrow.set_margin_start(16)
+        wrow.set_margin_end(16)
+        wm = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        wm.set_hexpand(True)
+        wm.append(Gtk.Label(label="Wallpaper folder", xalign=0))
+        self.folder_lbl = Gtk.Label(label=self.cfg["wallpaper_dir"], xalign=0, ellipsize=3)
+        self.folder_lbl.add_css_class("purr-muted")
+        wm.append(self.folder_lbl)
+        wrow.append(wm)
+        ch_btn = Gtk.Button(label="Change")
+        ch_btn.add_css_class("purr-secondary")
+        ch_btn.set_valign(Gtk.Align.CENTER)
+        ch_btn.connect("clicked", self._on_change_folder)
+        wrow.append(ch_btn)
+        s_card.append(wrow)
+
+        s_sec.append(s_card)
+        box.append(s_sec)
+        return scroll
+
+    def _on_arrangement(self, val: str) -> None:
+        self.cfg["arrangement"] = val
+        save_config(self.cfg)
+
+    def _on_fps(self, val: str) -> None:
+        self.cfg["fps_cap"] = val
+        save_config(self.cfg)
+        fps_num = "120" if val == "Auto" else val
+        ok, _ = send_ipc(f"config fps {fps_num}")
+        if ok:
+            self.toast(f"Frame rate cap: {val}")
+
+    def _sync_autostart(self, enabled: bool) -> None:
+        if enabled:
+            AUTOSTART_PATH.parent.mkdir(parents=True, exist_ok=True)
+            exec_cmd = "/usr/bin/purrallax --restore" if (SYS_LIB_DIR / "purrallaxd").is_file() else f"{REPO_ROOT / 'bin' / 'purrallax-ui'} --restore"
+            AUTOSTART_PATH.write_text(
+                "[Desktop Entry]\n"
+                "Type=Application\n"
+                "Name=Purrallax Wallpaper\n"
+                f"Exec={exec_cmd}\n"
+                "X-GNOME-Autostart-enabled=true\n"
+                "NoDisplay=true\n",
+                "utf-8",
+            )
+        else:
+            AUTOSTART_PATH.unlink(missing_ok=True)
+
+    def _save_toggle(self, key: str, state: bool) -> bool:
+        self.cfg[key] = bool(state)
+        save_config(self.cfg)
+        if key == "autostart":
+            self._sync_autostart(bool(state))
+            self.toast("Enabled start on login" if state else "Disabled start on login")
+            return False
+        if key == "static_fallback":
+            if state:
+                self._refresh_static_fallback()
+            else:
+                self._restore_original_background()
+            self.toast("Static wallpaper fallback on" if state else "Static wallpaper fallback off")
+            return False
+        pk_map = {
+            "pause_fullscreen": "fullscreen",
+            "pause_covered": "occluded",
+            "pause_battery": "battery",
+            "pause_locked": "locked",
+        }
+        if key in pk_map:
+            send_ipc(f"policy {pk_map[key]} {'on' if state else 'off'}")
+        return False
+
+    def _on_change_folder(self, _btn: Gtk.Button) -> None:
+        dlg = Gtk.FileDialog(title="Select wallpaper folder")
+
+        def done(d: Gtk.FileDialog, res: Gio.AsyncResult) -> None:
+            try:
+                gf = d.select_folder_finish(res)
+            except GLib.Error:
+                return
+            p = gf.get_path()
+            self.cfg["wallpaper_dir"] = p
+            save_config(self.cfg)
+            self.folder_lbl.set_label(p)
+            self.refresh_library()
+            self.toast("Updated wallpaper folder")
+
+        dlg.select_folder(self.win, None, done)
+
+
+def main() -> int:
+    import sys
+    if "--restore" in sys.argv[1:]:
+        app = PurrallaxApp()
+        lm = app.cfg.get("last_media", "")
+        if lm and Path(lm).is_file():
+            ld = app.cfg.get("last_depth", "")
+            lk = app.cfg.get("last_kind", "video" if Path(lm).suffix.lower() in VIDEO_EXTS else "static")
+            app._apply_item_headless({
+                "media": Path(lm),
+                "depth": Path(ld) if ld and Path(ld).is_file() else None,
+                "kind": lk,
+            })
+        return 0
+    app = PurrallaxApp()
+    try:
+        return app.run(None)
+    finally:
+        app._stop_preview_media()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

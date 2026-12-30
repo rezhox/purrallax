@@ -1,0 +1,91 @@
+namespace purrallax_core
+
+@derive(Copy, Eq)
+pub struct GovernorConfig {
+    pub min_fps: u32
+    pub max_fps: u32
+    pub high_cpu_pct: u32
+    pub low_cpu_pct: u32
+    pub min_scale_pct: u32
+    pub cooldown_ticks: u32
+}
+
+pub fn default_governor_config(max_fps: u32) -> GovernorConfig {
+    let cap = if max_fps < 15 { 15 } else if max_fps > 240 { 240 } else { max_fps }
+    let floor = if cap < 15 { cap } else { 15 }
+    GovernorConfig {
+        min_fps: floor
+        max_fps: cap
+        high_cpu_pct: 12
+        low_cpu_pct: 4
+        min_scale_pct: 50
+        cooldown_ticks: 2
+    }
+}
+
+@derive(Copy, Eq)
+pub struct GovernorState {
+    pub target_fps: u32
+    pub scale_pct: u32
+    pub high_streak: u32
+    pub low_streak: u32
+}
+
+pub fn initial_governor(cfg: GovernorConfig) -> GovernorState {
+    GovernorState {
+        target_fps: cfg.max_fps
+        scale_pct: 100
+        high_streak: 0
+        low_streak: 0
+    }
+}
+
+pub fn update_governor(cfg: GovernorConfig, prev: GovernorState, cpu_pct: u32) -> GovernorState {
+    let st = GovernorState {
+        target_fps: prev.target_fps
+        scale_pct: prev.scale_pct
+        high_streak: prev.high_streak
+        low_streak: prev.low_streak
+    }
+
+    if cpu_pct >= cfg.high_cpu_pct {
+        st.high_streak += 1
+        st.low_streak = 0
+        if st.high_streak >= cfg.cooldown_ticks {
+            st.high_streak = 0
+            if st.target_fps > cfg.min_fps {
+                let next_fps = if st.target_fps > 15 + cfg.min_fps {
+                    st.target_fps - 15
+                } else {
+                    cfg.min_fps
+                }
+                st.target_fps = next_fps
+            } else if st.scale_pct > cfg.min_scale_pct {
+                let next_scale = if st.scale_pct > 10 + cfg.min_scale_pct {
+                    st.scale_pct - 10
+                } else {
+                    cfg.min_scale_pct
+                }
+                st.scale_pct = next_scale
+            }
+        }
+    } else if cpu_pct <= cfg.low_cpu_pct {
+        st.low_streak += 1
+        st.high_streak = 0
+        if st.low_streak >= cfg.cooldown_ticks {
+            st.low_streak = 0
+            if st.scale_pct < 100 {
+                let next_scale = st.scale_pct + 10
+                st.scale_pct = if next_scale > 100 { 100 } else { next_scale }
+            } else if st.target_fps < cfg.max_fps {
+                let next_fps = st.target_fps + 15
+                st.target_fps = if next_fps > cfg.max_fps { cfg.max_fps } else { next_fps }
+            }
+        }
+    } else {
+        st.high_streak = 0
+        st.low_streak = 0
+    }
+
+    st
+}

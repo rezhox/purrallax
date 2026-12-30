@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1b1b1f"/>
+      <stop offset="100%" stop-color="#0f0f12"/>
+    </linearGradient>
+    <linearGradient id="l_front" x1="0.1" y1="0" x2="0.85" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#dcdce2"/>
+    </linearGradient>
+    <linearGradient id="l_mid" x1="0.1" y1="0" x2="0.85" y2="1">
+      <stop offset="0%" stop-color="#7c7c86"/>
+      <stop offset="100%" stop-color="#585861"/>
+    </linearGradient>
+    <linearGradient id="l_back" x1="0.1" y1="0" x2="0.85" y2="1">
+      <stop offset="0%" stop-color="#3c3c44"/>
+      <stop offset="100%" stop-color="#2a2a30"/>
+    </linearGradient>
+    <filter id="lift" x="-25%" y="-25%" width="150%" height="150%">
+      <feDropShadow dx="-2" dy="10" stdDeviation="12" flood-color="#000000" flood-opacity="0.48"/>
+    </filter>
+    <filter id="lift_back" x="-25%" y="-25%" width="150%" height="150%">
+      <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#000000" flood-opacity="0.42"/>
+    </filter>
+  </defs>
+
+  <!-- Matte obsidian squircle -->
+  <rect x="24" y="24" width="464" height="464" rx="108" fill="url(#bg)" stroke="#2c2c32" stroke-width="2.5"/>
+  <rect x="26" y="26" width="460" height="460" rx="106" fill="none" stroke="#ffffff" stroke-opacity="0.06" stroke-width="2"/>
+
+  <!-- Centered 3-layer parallax mark: total width 188+48=236 (x: 138..374), height 212+40=252 (y: 130..382) -->
+  <!-- Layer 3 (far depth) -->
+  <g transform="translate(186, 130)" filter="url(#lift_back)">
+    <path d="M 0 30 C 0 11, 10 3, 24 12 L 58 34 Q 94 28, 130 34 L 164 12 C 178 3, 188 11, 188 30 L 188 158 C 188 194, 166 212, 134 212 L 54 212 C 22 212, 0 194, 0 158 Z" fill="url(#l_back)" stroke="#ffffff" stroke-opacity="0.06" stroke-width="1.2"/>
+  </g>
+  <!-- Layer 2 (mid depth) -->
+  <g transform="translate(162, 150)" filter="url(#lift)">
+    <path d="M 0 30 C 0 11, 10 3, 24 12 L 58 34 Q 94 28, 130 34 L 164 12 C 178 3, 188 11, 188 30 L 188 158 C 188 194, 166 212, 134 212 L 54 212 C 22 212, 0 194, 0 158 Z" fill="url(#l_mid)" stroke="#ffffff" stroke-opacity="0.14" stroke-width="1.2"/>
+  </g>
+  <!-- Layer 1 (near depth / foreground) -->
+  <g transform="translate(138, 170)" filter="url(#lift)">
+    <path d="M 0 30 C 0 11, 10 3, 24 12 L 58 34 Q 94 28, 130 34 L 164 12 C 178 3, 188 11, 188 30 L 188 158 C 188 194, 166 212, 134 212 L 54 212 C 22 212, 0 194, 0 158 Z" fill="url(#l_front)" stroke="#ffffff" stroke-opacity="0.45" stroke-width="1.5"/>
+  </g>
+</svg>

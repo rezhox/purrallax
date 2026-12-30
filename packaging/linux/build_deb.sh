@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+VER="${1:-0.1.4}"
+ARCH="${2:-amd64}"
+PKG_NAME="purrallax_${VER}_${ARCH}"
+STAGE="$ROOT/dist/$PKG_NAME"
+OUT_DEB="$ROOT/dist/${PKG_NAME}.deb"
+
+rm -rf "$STAGE" "$OUT_DEB"
+mkdir -p \
+  "$STAGE/DEBIAN" \
+  "$STAGE/usr/bin" \
+  "$STAGE/usr/lib/purrallax/ui" \
+  "$STAGE/usr/share/applications" \
+  "$STAGE/usr/share/icons/hicolor/scalable/apps" \
+  "$STAGE/usr/share/gnome-shell/extensions/purrallax-anchor@purrallax.local"
+
+# Core Blood + C runtime binaries
+install -m 0755 "$ROOT/bin/purrallaxd" "$STAGE/usr/lib/purrallax/purrallaxd"
+install -m 0755 "$ROOT/bin/purrallax-render" "$STAGE/usr/lib/purrallax/purrallax-render"
+install -m 0755 "$ROOT/bin/purrallax-video" "$STAGE/usr/lib/purrallax/purrallax-video"
+install -m 0755 "$ROOT/bin/purrctl" "$STAGE/usr/lib/purrallax/purrctl"
+
+# Native libadwaita UI
+install -m 0755 "$ROOT/ui/linux/purrallax_ui.py" "$STAGE/usr/lib/purrallax/ui/purrallax_ui.py"
+
+# /usr/bin launchers
+cat << 'EOF' > "$STAGE/usr/bin/purrallax"
+#!/usr/bin/env bash
+exec python3 /usr/lib/purrallax/ui/purrallax_ui.py "$@"
+EOF
+chmod 0755 "$STAGE/usr/bin/purrallax"
+ln -s /usr/lib/purrallax/purrctl "$STAGE/usr/bin/purrctl"
+
+# Desktop entry + icon
+install -m 0644 "$ROOT/packaging/linux/dev.purrallax.studio.desktop" "$STAGE/usr/share/applications/dev.purrallax.studio.desktop"
+install -m 0644 "$ROOT/packaging/linux/dev.purrallax.studio.svg" "$STAGE/usr/share/icons/hicolor/scalable/apps/dev.purrallax.studio.svg"
+
+# Bundled GNOME Shell Wayland background anchor extension
+install -m 0644 "$ROOT/gnome-ext/metadata.json" "$STAGE/usr/share/gnome-shell/extensions/purrallax-anchor@purrallax.local/metadata.json"
+install -m 0644 "$ROOT/gnome-ext/extension.js" "$STAGE/usr/share/gnome-shell/extensions/purrallax-anchor@purrallax.local/extension.js"
+
+# Debian control metadata
+cat << EOF > "$STAGE/DEBIAN/control"
+Package: purrallax
+Version: ${VER}
+Section: utils
+Priority: optional
+Architecture: ${ARCH}
+Maintainer: rezhox <rezhox@users.noreply.github.com>
+Depends: python3, python3-gi, gir1.2-gtk-4.0, gir1.2-adw-1, gir1.2-gdkpixbuf-2.0, ffmpeg, libglib2.0-bin, libwayland-client0, libwayland-egl1, libegl1, libgles2, libva2, libva-drm2, libavformat62 | libavformat61 | libavformat60, libavcodec62 | libavcodec61 | libavcodec60, libavutil60 | libavutil59 | libavutil58
+Description: Lightweight live wallpaper engine written in Blood
+ Depth-map parallax and zero-EGL VA-API DMA-BUF video wallpapers with a
+ decoupled daemon and bundled GNOME Wayland extension.
+EOF
+
+# Post-install script (updates desktop/icon caches + pre-enables GNOME extension when available)
+cat << 'EOF' > "$STAGE/DEBIAN/postinst"
+#!/bin/sh
+set -e
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database -q /usr/share/applications || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+fi
+if command -v glib-compile-schemas >/dev/null 2>&1 && [ -d /usr/share/glib-2.0/schemas ]; then
+  glib-compile-schemas /usr/share/glib-2.0/schemas || true
+fi
+echo "Purrallax installed. On GNOME Wayland, log out/in once and open Purrallax from your app grid."
+exit 0
+EOF
+chmod 0755 "$STAGE/DEBIAN/postinst"
+
+dpkg-deb --build --root-owner-group "$STAGE" "$OUT_DEB"
+echo "BUILT: $OUT_DEB"
+ls -lh "$OUT_DEB"
+dpkg-deb --info "$OUT_DEB"
+echo "=== CONTENTS ==="
+dpkg-deb --contents "$OUT_DEB"

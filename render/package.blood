@@ -1,0 +1,33 @@
+Package {
+    name: "purrallax_render"
+    version: "0.1.0"
+    entry: "purrallax_render.main"
+    ffi: Ffi {
+        symbols: ["purr_gpu_*"]
+        linux: Link {
+            c_sources: [
+                "wl_egl_shim.c",
+                "vaapi_decode.c",
+                "protocols/xdg-shell-protocol.c",
+                "protocols/wlr-layer-shell-unstable-v1-protocol.c",
+            ]
+            include_dirs: ["protocols"]
+            libs: [
+                "avformat",
+                "avcodec",
+                "avutil",
+                "va-drm",
+                "va",
+                "drm",
+                "wayland-egl",
+                "wayland-client",
+                "m",
+                "EGL",
+                "GLESv2",
+            ]
+        }
+    }
+    deps: [
+        Dep { name: "purrallax_core", source: .Path { path: "../core" } }
+    ]
+}

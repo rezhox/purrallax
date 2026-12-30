@@ -1,0 +1,22 @@
+Package {
+    name: "purrallax_runtime"
+    version: "0.1.0"
+    entry: "purrallax_runtime.main"
+    deps: [
+        Dep { name: "purrallax_core", source: .Path { path: "../core" } }
+    ]
+    ffi: Ffi {
+        symbols: ["purr_ipc_*", "purr_shm_*"]
+        linux: Link {
+            c_sources: [
+                "ipc_shim.c",
+                "wl_shm_shim.c",
+                "protocols/xdg-shell-protocol.c",
+                "protocols/wlr-layer-shell-unstable-v1-protocol.c",
+                "protocols/viewporter-protocol.c",
+            ]
+            include_dirs: ["protocols"]
+            libs: ["wayland-client"]
+        }
+    }
+}

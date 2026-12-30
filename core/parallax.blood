@@ -1,0 +1,106 @@
+namespace purrallax_core
+
+@derive(Copy)
+pub struct ParallaxCamera {
+    pub cur_x: f64
+    pub cur_y: f64
+    pub target_x: f64
+    pub target_y: f64
+}
+
+pub fn new_camera() -> ParallaxCamera {
+    ParallaxCamera { cur_x: 0.0, cur_y: 0.0, target_x: 0.0, target_y: 0.0 }
+}
+
+fn clamp_unit(v: f64) -> f64 {
+    if v < -1.0 { -1.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+fn abs_f64(v: f64) -> f64 {
+    if v < 0.0 { -v } else { v }
+}
+
+pub fn set_target(cam: ParallaxCamera, norm_x: f64, norm_y: f64) -> ParallaxCamera {
+    ParallaxCamera {
+        cur_x: cam.cur_x
+        cur_y: cam.cur_y
+        target_x: clamp_unit(norm_x)
+        target_y: clamp_unit(norm_y)
+    }
+}
+
+pub fn is_settled(cam: ParallaxCamera, epsilon: f64) -> bool {
+    abs_f64(cam.target_x - cam.cur_x) <= epsilon
+        && abs_f64(cam.target_y - cam.cur_y) <= epsilon
+}
+
+pub fn step_camera(cam: ParallaxCamera, dt_sec: f64, responsiveness: f64) -> ParallaxCamera {
+    let alpha_raw = dt_sec * responsiveness
+    let alpha = if alpha_raw < 0.0 { 0.0 } else if alpha_raw > 1.0 { 1.0 } else { alpha_raw }
+    let nx = clamp_unit(cam.cur_x + (cam.target_x - cam.cur_x) * alpha)
+    let ny = clamp_unit(cam.cur_y + (cam.target_y - cam.cur_y) * alpha)
+    let eps = 0.0005
+    if abs_f64(cam.target_x - nx) <= eps && abs_f64(cam.target_y - ny) <= eps {
+        ParallaxCamera {
+            cur_x: cam.target_x
+            cur_y: cam.target_y
+            target_x: cam.target_x
+            target_y: cam.target_y
+        }
+    } else {
+        ParallaxCamera {
+            cur_x: nx
+            cur_y: ny
+            target_x: cam.target_x
+            target_y: cam.target_y
+        }
+    }
+}
+
+@derive(Copy)
+pub struct UvRect {
+    pub scale_x: f64
+    pub scale_y: f64
+    pub offset_x: f64
+    pub offset_y: f64
+}
+
+pub fn compute_uv_rect(
+    fit: FitMode,
+    src_w: f64,
+    src_h: f64,
+    dst_w: f64,
+    dst_h: f64,
+) -> UvRect {
+    if src_w <= 0.0 || src_h <= 0.0 || dst_w <= 0.0 || dst_h <= 0.0 {
+        return UvRect { scale_x: 1.0, scale_y: 1.0, offset_x: 0.0, offset_y: 0.0 }
+    }
+    let src_ar = src_w / src_h
+    let dst_ar = dst_w / dst_h
+    match fit {
+        .Stretch => UvRect { scale_x: 1.0, scale_y: 1.0, offset_x: 0.0, offset_y: 0.0 }
+        .Fill => {
+            if dst_ar > src_ar {
+                let sy = src_ar / dst_ar
+                UvRect { scale_x: 1.0, scale_y: sy, offset_x: 0.0, offset_y: (1.0 - sy) * 0.5 }
+            } else {
+                let sx = dst_ar / src_ar
+                UvRect { scale_x: sx, scale_y: 1.0, offset_x: (1.0 - sx) * 0.5, offset_y: 0.0 }
+            }
+        }
+        .Fit => {
+            if dst_ar > src_ar {
+                let sx = dst_ar / src_ar
+                UvRect { scale_x: sx, scale_y: 1.0, offset_x: (1.0 - sx) * 0.5, offset_y: 0.0 }
+            } else {
+                let sy = src_ar / dst_ar
+                UvRect { scale_x: 1.0, scale_y: sy, offset_x: 0.0, offset_y: (1.0 - sy) * 0.5 }
+            }
+        }
+        .Center => {
+            let sx = dst_w / src_w
+            let sy = dst_h / src_h
+            UvRect { scale_x: sx, scale_y: sy, offset_x: (1.0 - sx) * 0.5, offset_y: (1.0 - sy) * 0.5 }
+        }
+    }
+}

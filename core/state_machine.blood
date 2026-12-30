@@ -1,0 +1,187 @@
+namespace purrallax_core
+
+@derive(Copy, Eq)
+pub enum WorkerMode {
+    Stopped
+    ShmStatic
+    GpuParallax
+    GpuVideo
+}
+
+@derive(Copy, Eq)
+pub enum DecodeTier {
+    HwZeroCopy
+    SwNv12
+    StaticPoster
+}
+
+@derive(Copy, Eq)
+pub enum Signal {
+    WallpaperChanged(WallKind)
+    PointerMoved
+    IdleTimeout
+    FullscreenChanged(bool)
+    OccludedChanged(bool)
+    LockedChanged(bool)
+    BatterySaverChanged(bool)
+    OutputCountChanged(u64)
+    HwDecodeFailed
+    SwDecodeFailed
+}
+
+@derive(Copy, Eq)
+pub enum Action {
+    StopGpuWorker
+    UploadShmStatic
+    StartGpuParallax
+    StartGpuVideo(DecodeTier)
+    RequestFrame
+    ScheduleIdleSleep
+    CancelIdleSleep
+}
+
+@derive(Copy, Eq)
+pub struct EngineState {
+    pub kind: WallKind
+    pub worker: WorkerMode
+    pub decode_tier: DecodeTier
+    pub fullscreen: bool
+    pub occluded: bool
+    pub locked: bool
+    pub battery_saver: bool
+    pub outputs: u64
+    pub idle: bool
+}
+
+pub fn initial_state() -> EngineState {
+    EngineState {
+        kind: .Static
+        worker: .Stopped
+        decode_tier: .HwZeroCopy
+        fullscreen: false
+        occluded: false
+        locked: false
+        battery_saver: false
+        outputs: 1
+        idle: true
+    }
+}
+
+pub fn must_sleep_gpu(s: EngineState) -> bool {
+    if s.outputs == 0 || s.fullscreen || s.occluded || s.locked || s.battery_saver {
+        return true
+    }
+    match s.kind {
+        .Static => true
+        .Parallax => s.idle
+        .Video => false
+        .Shader => false
+    }
+}
+
+pub fn is_gpu_active(w: WorkerMode) -> bool {
+    match w {
+        .Stopped => false
+        .ShmStatic => false
+        .GpuParallax => true
+        .GpuVideo => true
+    }
+}
+
+pub fn desired_worker(s: EngineState) -> WorkerMode {
+    if s.outputs == 0 || s.locked {
+        return .Stopped
+    }
+    if s.fullscreen || s.occluded || s.battery_saver {
+        return .ShmStatic
+    }
+    match s.kind {
+        .Static => .ShmStatic
+        .Parallax => if s.idle { .ShmStatic } else { .GpuParallax }
+        .Video => if s.decode_tier == .StaticPoster { .ShmStatic } else { .GpuVideo }
+        .Shader => .GpuParallax
+    }
+}
+
+pub struct StepResult {
+    pub state: EngineState
+    pub actions: Vec<Action>
+}
+
+pub fn step(prev: EngineState, sig: Signal) -> StepResult {
+    let s = EngineState {
+        kind: prev.kind
+        worker: prev.worker
+        decode_tier: prev.decode_tier
+        fullscreen: prev.fullscreen
+        occluded: prev.occluded
+        locked: prev.locked
+        battery_saver: prev.battery_saver
+        outputs: prev.outputs
+        idle: prev.idle
+    }
+    let actions: Vec<Action> = []
+
+    match sig {
+        .WallpaperChanged(k) => {
+            s.kind = k
+            s.decode_tier = .HwZeroCopy
+            s.idle = (k == .Static)
+        }
+        .PointerMoved => {
+            if s.idle {
+                s.idle = false
+            }
+            if s.kind == .Parallax && !must_sleep_gpu(s) {
+                actions.push(.ScheduleIdleSleep)
+                actions.push(.RequestFrame)
+            }
+        }
+        .IdleTimeout => {
+            if s.kind == .Parallax {
+                s.idle = true
+            }
+        }
+        .FullscreenChanged(v) => { s.fullscreen = v }
+        .OccludedChanged(v) => { s.occluded = v }
+        .LockedChanged(v) => { s.locked = v }
+        .BatterySaverChanged(v) => { s.battery_saver = v }
+        .OutputCountChanged(n) => { s.outputs = n }
+        .HwDecodeFailed => {
+            if s.decode_tier == .HwZeroCopy {
+                s.decode_tier = .SwNv12
+            }
+        }
+        .SwDecodeFailed => {
+            s.decode_tier = .StaticPoster
+        }
+    }
+
+    let next_worker = desired_worker(s)
+    if next_worker != prev.worker {
+        if is_gpu_active(prev.worker) && !is_gpu_active(next_worker) {
+            actions.push(.CancelIdleSleep)
+            actions.push(.StopGpuWorker)
+        }
+        match next_worker {
+            .Stopped => {}
+            .ShmStatic => {
+                actions.push(.UploadShmStatic)
+            }
+            .GpuParallax => {
+                actions.push(.StartGpuParallax)
+                actions.push(.ScheduleIdleSleep)
+                actions.push(.RequestFrame)
+            }
+            .GpuVideo => {
+                actions.push(.StartGpuVideo(s.decode_tier))
+            }
+        }
+    } else if next_worker == .GpuVideo && prev.decode_tier != s.decode_tier {
+        actions.push(.StopGpuWorker)
+        actions.push(.StartGpuVideo(s.decode_tier))
+    }
+
+    s.worker = next_worker
+    StepResult { state: s, actions: actions }
+}

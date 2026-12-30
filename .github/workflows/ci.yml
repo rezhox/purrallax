@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            clang pkg-config wayland-protocols \
+            libwayland-dev libegl-dev libgles-dev \
+            libva-dev libdrm-dev \
+            libavformat-dev libavcodec-dev libavutil-dev \
+            python3
+
+      - name: Install Blood 0.0.27
+        run: |
+          mkdir -p "$HOME/.blood/bin" /tmp/blood
+          curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.27/blood-0.0.27-linux-x86_64.tar.gz \
+            | tar -xz -C /tmp/blood --strip-components=1
+          echo "/tmp/blood" >> "$GITHUB_PATH"
+
+      - name: Check, test, and lint
+        run: |
+          blood --version
+          blood check
+          blood test
+          blood lint || true
+          python3 -m py_compile ui/linux/purrallax_ui.py
+          node --input-type=module --check < gnome-ext/extension.js

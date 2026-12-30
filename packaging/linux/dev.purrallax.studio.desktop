@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Purrallax
+Comment=Ultra-lightweight depth parallax and zero-copy video wallpaper engine
+Exec=/usr/bin/purrallax
+Icon=dev.purrallax.studio
+Categories=Utility;DesktopSettings;GTK;
+Terminal=false
+StartupWMClass=dev.purrallax.studio
