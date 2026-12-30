@@ -23,8 +23,12 @@ class PurrallaxWallpaperService : WallpaperService() {
         private var decodeThread: Thread? = null
         private var coreState = PurrCoreBridge.initEngine()
 
-        // TODO: load selected content URI from SharedPreferences written by picker Activity.
-        private val videoUri: Uri? = null
+        private fun selectedVideoUri(): Uri? {
+            val raw = getSharedPreferences("purrallax", MODE_PRIVATE)
+                .getString("video_uri", null)
+                ?.takeIf { it.isNotBlank() } ?: return null
+            return Uri.parse(raw)
+        }
 
         override fun onVisibilityChanged(visible: Boolean) {
             // Signal core state machine: occluded = !visible
@@ -46,8 +50,17 @@ class PurrallaxWallpaperService : WallpaperService() {
             super.onSurfaceDestroyed(holder)
         }
 
+        override fun onDestroy() {
+            stopPlayback()
+            if (coreState != 0L) {
+                PurrCoreBridge.releaseEngine(coreState)
+                coreState = 0L
+            }
+            super.onDestroy()
+        }
+
         private fun startPlaybackIfReady() {
-            val uri = videoUri ?: return
+            val uri = selectedVideoUri() ?: return
             val surface = surfaceHolder?.surface ?: return
             if (!surface.isValid || running.getAndSet(true)) return
 

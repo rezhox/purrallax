@@ -16,3 +16,5 @@ __pycache__/
 .blood/
 target/
 build/
+.gradle/
+local.properties

@@ -4,8 +4,9 @@ Native `WallpaperService` using `MediaExtractor` + `MediaCodec` decoded directly
 
 Releases `MediaCodec` in `onVisibilityChanged(false)` and `onSurfaceDestroyed()`.
 
-## Build native libraries
+## Build APK
 
 ```bash
 blood build core_abi --release --target android-arm64 --emit cdylib -o android/app/src/main/jniLibs/arm64-v8a/libpurrallax_core.so
+cd android && gradle assembleRelease
 ```
