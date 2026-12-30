@@ -70,6 +70,7 @@ typedef struct {
     RECT rc_screen;
     int covered;
     int is_primary;
+    int shown;
 } PurrSurface;
 
 static HINSTANCE g_inst = NULL;
@@ -276,6 +277,12 @@ static int is_autostart_enabled(void) {
         if (RegQueryValueExW(key, L"Purrallax", NULL, &type, (BYTE *)val, &sz) == ERROR_SUCCESS && type == REG_SZ) on = 1;
         RegCloseKey(key);
     }
+    if (on && RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run", 0, KEY_QUERY_VALUE, &key) == ERROR_SUCCESS) {
+        BYTE st[16] = {0}; DWORD sz = sizeof(st), type = 0;
+        if (RegQueryValueExW(key, L"Purrallax", NULL, &type, st, &sz) == ERROR_SUCCESS && sz >= 1 && (st[0] & 0x01))
+            on = 0; /* Disabled via Task Manager -> Startup apps */
+        RegCloseKey(key);
+    }
     return on;
 }
 
@@ -288,6 +295,11 @@ static void set_autostart_enabled(int on) {
             _snwprintf_s(cmd, ARRAYSIZE(cmd), _TRUNCATE, L"\"%s\" --tray-only", exe);
             RegSetValueExW(key, L"Purrallax", 0, REG_SZ, (const BYTE *)cmd, (DWORD)((wcslen(cmd) + 1) * sizeof(wchar_t)));
         } else RegDeleteValueW(key, L"Purrallax");
+        RegCloseKey(key);
+    }
+    if (on && RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run", 0, KEY_SET_VALUE, &key) == ERROR_SUCCESS) {
+        /* Clear any disabled StartupApproved flag so Windows actually runs it on login. */
+        RegDeleteValueW(key, L"Purrallax");
         RegCloseKey(key);
     }
 }
@@ -652,6 +664,7 @@ static void present_current(void) {
         GetSystemMetrics(SM_YVIRTUALSCREEN) + GetSystemMetrics(SM_CYVIRTUALSCREEN)
     };
     int use_span = (g_arrangement_idx == 1 && g_display_idx < 0 && g_mon_count > 1);
+    int did_vsync = 0;
     for (int i = 0; i < g_mon_count; i++) {
         PurrSurface *s = &g_mons[i];
         /* Per-monitor occlusion culling: skip rendering covered monitors! */
@@ -660,35 +673,45 @@ static void present_current(void) {
         RECT cr; GetClientRect(s->hwnd, &cr);
         draw_quad_to_rtv(s->rtv, (float)(cr.right - cr.left), (float)(cr.bottom - cr.top),
                          g_mode, use_span, virt, s->rc_screen);
-        IDXGISwapChain_Present(s->swap, 1, 0);
+        /* VSync only on the first visible monitor to avoid multi-monitor double-VBlank stalls. */
+        IDXGISwapChain_Present(s->swap, did_vsync ? 0 : 1, 0);
+        did_vsync = 1;
+        /* Reveal host window only after the first real frame is presented so an
+           uninitialized black swapchain is never flashed over the desktop! */
+        if (!s->shown) { ShowWindow(s->hwnd, SW_SHOWNA); s->shown = 1; }
         g_present_calls++;
     }
     if (g_preview_active) update_preview_shm();
     else if (g_prev_tex) release_preview_rt();
 }
 
-static void pace_frame(LONGLONG ts) {
+/* Returns 1 if the frame should be rendered & presented, 0 to skip (when capping
+   e.g. a 60 fps video to 30/24 fps — saves 3D/DWM GPU usage while keeping 1.0x speed!). */
+static int pace_frame(LONGLONG ts) {
     LARGE_INTEGER qpc; QueryPerformanceCounter(&qpc);
     double now = ((double)qpc.QuadPart - g_qpc_start) / g_qpc_freq;
+    double rel = now;
     if (ts >= 0) {
         double t = (double)ts / 10000000.0;
-        if (g_base_ts < 0.0) { g_base_ts = t; g_qpc_start = (double)qpc.QuadPart; now = 0.0; }
-        double rel = t - g_base_ts;
-        if (rel > now) {
-            double wait = (rel - now) * 1000.0;
-            if (wait > 0.0 && wait < 1000.0) Sleep((DWORD)(wait > 1.0 ? wait : 1.0));
-            QueryPerformanceCounter(&qpc);
-            now = ((double)qpc.QuadPart - g_qpc_start) / g_qpc_freq;
+        if (g_base_ts < 0.0 || t < g_base_ts - 0.5) {
+            g_base_ts = t; g_qpc_start = (double)qpc.QuadPart; now = 0.0;
         }
+        rel = t - g_base_ts;
     }
     int eff_fps = (g_cap_fps <= 0) ? get_auto_fps() : g_cap_fps;
     double interval = 1.0 / (double)(eff_fps > 0 ? eff_fps : 60);
-    if (g_last_present >= 0.0 && now - g_last_present < interval) {
-        double wait = (interval - (now - g_last_present)) * 1000.0;
-        if (wait > 0.0 && wait < 1000.0) Sleep((DWORD)(wait > 1.0 ? wait : 1.0));
+    /* Check the FPS cap against the target presentation time FIRST so dropped
+       frames never sleep (keeps exact 1.0x speed with zero wasted timer jitter). */
+    if (g_has_frame && g_last_present >= 0.0 && (rel - g_last_present) < interval * 0.92)
+        return 0;
+    if (rel > now) {
+        double wait = (rel - now) * 1000.0;
+        if (wait > 1.0 && wait < 1000.0) Sleep((DWORD)wait);
+        QueryPerformanceCounter(&qpc);
+        now = ((double)qpc.QuadPart - g_qpc_start) / g_qpc_freq;
     }
-    QueryPerformanceCounter(&qpc);
-    g_last_present = ((double)qpc.QuadPart - g_qpc_start) / g_qpc_freq;
+    g_last_present = rel > now ? rel : now;
+    return 1;
 }
 
 /* ------------------------------------------------------------------ MF */
@@ -984,11 +1007,13 @@ static BOOL CALLBACK enum_monitors_cb(HMONITOR mon, HDC hdc, LPRECT rc, LPARAM l
     MapWindowPoints(NULL, g_desktop, (POINT *)&r, 2);
     int w = r.right - r.left, h = r.bottom - r.top;
     if (w <= 0 || h <= 0) return TRUE;
+    /* Create hidden (no WS_VISIBLE / SWP_SHOWWINDOW) so an uninitialized black
+       FLIP_DISCARD swapchain is never flashed over the desktop before frame 1. */
     HWND hwnd = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, L"PurrallaxWinHost", L"Purrallax",
-                                WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, r.left, r.top, w, h, g_desktop, NULL, g_inst, NULL);
+                                WS_CHILD | WS_CLIPSIBLINGS, r.left, r.top, w, h, g_desktop, NULL, g_inst, NULL);
     if (!hwnd) return TRUE;
     if (g_raised_desktop && g_defview)
-        SetWindowPos(hwnd, g_defview, r.left, r.top, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        SetWindowPos(hwnd, g_defview, r.left, r.top, w, h, SWP_NOACTIVATE);
     else if (g_desktop == FindWindowW(L"Progman", NULL))
         SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     DragAcceptFiles(hwnd, TRUE);
@@ -1294,6 +1319,7 @@ static int set_video(const wchar_t *path, int persist) {
         }
     }
     g_reader = r; g_reader_suspended = 0; g_resume_ts = 0; g_has_frame = 0;
+    reset_pacing();
     wcscpy_s(g_video, ARRAYSIZE(g_video), path);
     wcscpy_s(g_active_play_path, ARRAYSIZE(g_active_play_path), play_path);
     InterlockedExchange(&g_paused, 0);
@@ -1613,7 +1639,21 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show) {
     blood_thread_enter();
     purr_core_engine_init(&g_core);
 
-    if (init_d3d() != 0 || create_desktop_windows() != 0) goto cleanup;
+    /* At Windows login, Explorer/Progman/WorkerW or DXGI may not be ready yet.
+       Retry cleanly instead of silently exiting! */
+    int ready = 0;
+    int max_tries = g_tray_only ? 30 : 4;
+    for (int try_i = 0; try_i < max_tries && !g_stop; try_i++) {
+        if (!g_dev && init_d3d() != 0) {
+            MSG m; while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) { if (m.message == WM_QUIT) g_stop = 1; TranslateMessage(&m); DispatchMessageW(&m); }
+            Sleep(500);
+            continue;
+        }
+        if (create_desktop_windows() == 0) { ready = 1; break; }
+        MSG m; while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) { if (m.message == WM_QUIT) g_stop = 1; TranslateMessage(&m); DispatchMessageW(&m); }
+        Sleep(500);
+    }
+    if (!ready) goto cleanup;
 
     if (argn >= 1 && select_on_start) cmd_select_video();
     else if (argn >= 1) {
@@ -1661,6 +1701,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show) {
                 IMFSourceReader *r = open_video_reader(ro);
                 if (r) {
                     g_reader = r; g_reader_suspended = 0; g_resume_ts = 0; g_has_frame = 0;
+    reset_pacing();
                     wcscpy_s(g_active_play_path, ARRAYSIZE(g_active_play_path), ro);
                     purr_log(L"purrallax-win: switched to 1080p cache %s\n", ro);
                 }
@@ -1768,8 +1809,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show) {
                         D3D11_TEXTURE2D_DESC td; ID3D11Texture2D_GetDesc(tex, &td);
                         UINT bw = td.Width, bh = td.Height;
                         if (td.Format == DXGI_FORMAT_NV12) { bw &= ~1u; bh &= ~1u; }
-                        pace_frame(ts);
-                        if (ensure_tex_fmt(bw, bh, td.Format) == 0) {
+                        if (!pace_frame(ts)) {
+                            presented = 1; /* Intentionally dropped frame for FPS cap */
+                        } else if (ensure_tex_fmt(bw, bh, td.Format) == 0) {
                             D3D11_BOX box = { 0, 0, 0, bw, bh, 1 };
                             ID3D11DeviceContext_CopySubresourceRegion(g_ctx, (ID3D11Resource *)g_upload, 0, 0, 0, 0, (ID3D11Resource *)tex, sub, &box);
                             int first = !g_has_frame; g_has_frame = 1;
@@ -1787,8 +1829,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show) {
                         LONG st = g_stride ? g_stride : (LONG)(g_vid_w * 4);
                         UINT pitch = (UINT)(st < 0 ? -st : st);
                         if (g_vid_w && g_vid_h && pitch >= g_vid_w * 4 && cl >= pitch * g_vid_h) {
-                            pace_frame(ts);
-                            if (ensure_tex_fmt(g_vid_w, g_vid_h, DXGI_FORMAT_B8G8R8A8_UNORM) == 0) {
+                            if (pace_frame(ts) && ensure_tex_fmt(g_vid_w, g_vid_h, DXGI_FORMAT_B8G8R8A8_UNORM) == 0) {
                                 ID3D11DeviceContext_UpdateSubresource(g_ctx, (ID3D11Resource *)g_upload, 0, NULL, data, pitch, 0);
                                 g_has_frame = 1;
                                 present_current();
