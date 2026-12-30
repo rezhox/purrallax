@@ -151,6 +151,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install LLVM/Clang
+        shell: pwsh
+        run: |
+          # Blood 0.0.27 invokes clang.exe to lower IR; windows-latest does not
+          # put LLVM on PATH by default.
+          choco install llvm -y --no-progress
+          echo "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & "C:\Program Files\LLVM\bin\clang.exe" --version
+
       - name: Install Blood 0.0.27
         shell: pwsh
         run: |
@@ -168,26 +177,11 @@ jobs:
         env:
           VER: ${{ needs.version.outputs.ver }}
         run: |
-          New-Item -ItemType Directory -Force -Path dist\windows-x86_64 | Out-Null
-          blood build purrallax_core_abi --release --target windows-x64 --emit cdylib `
-            --emit-header dist\windows-x86_64\purrallax_core.h `
-            -o dist\windows-x86_64\purrallax_core.dll
-          Copy-Item windows\purrallax_win.c,LICENSE,README.md dist\windows-x86_64\
-          if (Test-Path dist\windows-x86_64\purrallax_core.lib) {
-            cl /O2 /W3 windows\purrallax_win.c /Idist\windows-x86_64 dist\windows-x86_64\purrallax_core.lib `
-              d3d11.lib dxgi.lib dxguid.lib mfplat.lib mfreadwrite.lib mfuuid.lib ole32.lib shell32.lib user32.lib `
-              /Fe:dist\windows-x86_64\purrallax-win.exe
-          }
-          if (-not (Test-Path dist\windows-x86_64\purrallax-win.exe)) {
-            throw "purrallax-win.exe failed to build"
-          }
-          Copy-Item assets\icon.ico dist\windows-x86_64\
-          Compress-Archive -Path dist\windows-x86_64\* -DestinationPath "dist\purrallax-$env:VER-windows-x86_64.zip" -Force
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) {
             choco install innosetup -y --no-progress | Out-Null
           }
-          & $iscc "/DAppVersion=$env:VER" packaging\windows\purrallax.iss
+          ./scripts/build_windows.ps1 -Version $env:VER
 
       - uses: actions/upload-artifact@v4
         with:

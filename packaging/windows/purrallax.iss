@@ -29,6 +29,7 @@ Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription
 
 [Files]
 Source: "..\..\dist\windows-x86_64\purrallax-win.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\dist\windows-x86_64\purrallax-studio.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\dist\windows-x86_64\purrallax_core.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\dist\windows-x86_64\purrallax_core.h"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\assets\icon.ico"; DestDir: "{app}"; Flags: ignoreversion
@@ -40,4 +41,4 @@ Name: "{group}\Purrallax"; Filename: "{app}\purrallax-win.exe"; IconFilename: "{
 Name: "{autodesktop}\Purrallax"; Filename: "{app}\purrallax-win.exe"; IconFilename: "{app}\icon.ico"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\purrallax-win.exe"; Description: "Check Purrallax desktop host"; Flags: nowait postinstall skipifsilent unchecked
+Filename: "{app}\purrallax-win.exe"; Description: "Launch Purrallax live wallpaper"; Flags: nowait postinstall skipifsilent

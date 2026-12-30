@@ -195,6 +195,31 @@ button.purr-secondary:active {
     transform: scale(0.98);
 }
 
+button.purr-secondary:disabled {
+    background-color: #131315;
+    color: #8e9193;
+    border-color: #2a2a2c;
+    opacity: 0.72;
+}
+
+button.purr-danger {
+    all: unset;
+    background-color: transparent;
+    color: #8e9193;
+    border: 1px solid #353437;
+    border-radius: 5px;
+    padding: 3px 10px;
+    font-size: 12px;
+    font-weight: 500;
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+button.purr-danger:hover {
+    background-color: #3b2326;
+    border-color: #b45c63;
+    color: #ffa6ab;
+}
+
 button.purr-add {
     all: unset;
     background-color: transparent;
@@ -693,6 +718,7 @@ def load_config() -> dict:
         "pause_battery": True,
         "pause_locked": True,
         "static_fallback": True,
+        "downscale_1080p": False,
         "autostart": False,
         "last_media": "",
         "last_depth": "",
@@ -1073,8 +1099,9 @@ class PurrallaxApp(Adw.Application):
         self.lib_grid.set_column_spacing(16)
         self.lib_grid.set_column_homogeneous(True)
         self.lib_grid.set_row_homogeneous(False)
+        self.lib_grid.set_hexpand(True)
         self.lib_grid.set_valign(Gtk.Align.START)
-        self.lib_grid.set_halign(Gtk.Align.START)
+        self.lib_grid.set_halign(Gtk.Align.FILL)
         scroll.set_child(self.lib_grid)
         center.append(scroll)
 
@@ -1119,13 +1146,22 @@ class PurrallaxApp(Adw.Application):
 
         meta = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         meta.set_size_request(260, -1)
+        title_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self.insp_title = Gtk.Label(label="Select a wallpaper", xalign=0)
         self.insp_title.set_ellipsize(Pango.EllipsizeMode.END)
-        self.insp_title.set_max_width_chars(24)
+        self.insp_title.set_max_width_chars(20)
+        self.insp_title.set_hexpand(True)
         self.insp_title.set_css_classes(["purr-brand"])
+        self.remove_btn = Gtk.Button(label="Remove")
+        self.remove_btn.add_css_class("purr-danger")
+        self.remove_btn.set_valign(Gtk.Align.CENTER)
+        self.remove_btn.set_sensitive(False)
+        self.remove_btn.connect("clicked", self.on_remove_selected)
+        title_row.append(self.insp_title)
+        title_row.append(self.remove_btn)
         self.insp_kind = Gtk.Label(label="", xalign=0)
         self.insp_kind.add_css_class("purr-muted")
-        meta.append(self.insp_title)
+        meta.append(title_row)
         meta.append(self.insp_kind)
         insp_in.append(meta)
 
@@ -1267,18 +1303,32 @@ class PurrallaxApp(Adw.Application):
             card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
             card.set_valign(Gtk.Align.START)
             card.set_vexpand(False)
-            card.set_halign(Gtk.Align.START)
-            card.set_hexpand(False)
+            card.set_halign(Gtk.Align.FILL)
+            card.set_hexpand(True)
             card.set_focusable(False)
             thumb_path = get_thumb_path(it["media"])
-            frame = make_rounded_picture(thumb_path, 196, 122, it["kind"].capitalize())
-            card.append(frame)
+            aspect = Gtk.AspectFrame(xalign=0.5, yalign=0.5, ratio=1.6, obey_child=False)
+            aspect.set_hexpand(True)
+            aspect.set_halign(Gtk.Align.FILL)
+            frame = Gtk.Frame()
+            frame.add_css_class("purr-thumb-frame")
+            frame.set_overflow(Gtk.Overflow.HIDDEN)
+            frame.set_hexpand(True)
+            frame.set_vexpand(True)
+            tex = load_cover_texture(thumb_path, 480, 300) if (thumb_path and thumb_path.is_file()) else None
+            if tex is not None:
+                frame.set_child(self._make_cover_pic(tex))
+            else:
+                lbl = Gtk.Label(label=it["kind"].capitalize())
+                lbl.add_css_class("purr-muted")
+                frame.set_child(lbl)
+            aspect.set_child(frame)
+            card.append(aspect)
 
             text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
             text.set_valign(Gtk.Align.START)
             t = Gtk.Label(label=it["title"], xalign=0)
             t.set_ellipsize(Pango.EllipsizeMode.END)
-            t.set_max_width_chars(22)
             t.add_css_class("purr-item-title")
             k = Gtk.Label(label=it["kind"].capitalize(), xalign=0)
             k.add_css_class("purr-item-meta")
@@ -1349,6 +1399,8 @@ class PurrallaxApp(Adw.Application):
 
         self.insp_title.set_label(item["title"])
         self.insp_kind.set_label(item["kind"].capitalize())
+        if hasattr(self, "remove_btn"):
+            self.remove_btn.set_sensitive(True)
         is_parallax = item["kind"] == "parallax"
         self.depth_scale.set_visible(is_parallax)
         self.speed_scale.set_visible(is_parallax)
@@ -1463,9 +1515,60 @@ class PurrallaxApp(Adw.Application):
             self.paused = not self.paused
             self.toast(msg)
 
+    def _max_monitor_height(self) -> int:
+        dpy = Gdk.Display.get_default()
+        best = 0
+        if dpy:
+            mons = dpy.get_monitors()
+            for i in range(mons.get_n_items()):
+                g = mons.get_item(i).get_geometry()
+                if g.height > best:
+                    best = g.height
+        return best
+
+    def _maybe_downscale_1080p(self, src: Path, local_dir: Path) -> Path:
+        if not self.cfg.get("downscale_1080p", False):
+            return src
+        mh = self._max_monitor_height()
+        if mh <= 0 or mh > 1200:
+            return src
+        try:
+            probe = subprocess.run(
+                ["ffprobe", "-v", "error", "-select_streams", "v:0",
+                 "-show_entries", "stream=width", "-of", "csv=p=0", str(src)],
+                capture_output=True, text=True, timeout=5,
+            )
+            vw = int(probe.stdout.strip()) if probe.returncode == 0 and probe.stdout.strip().isdigit() else 0
+        except (subprocess.SubprocessError, OSError, ValueError):
+            vw = 0
+        if vw <= 2000:
+            return src
+        safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", src.stem).strip("._") or "media"
+        tag = hashlib.sha256(str(src.resolve()).encode()).hexdigest()[:8]
+        out = local_dir / f"{safe_stem}_{tag}_1080p_v2.mp4"
+        if out.is_file() and out.stat().st_mtime_ns >= src.stat().st_mtime_ns:
+            return out
+        tmp = out.with_name(out.name + ".tmp.mp4")
+        try:
+            subprocess.run(
+                ["ffmpeg", "-y", "-loglevel", "error", "-i", str(src),
+                 "-vf", "scale='min(1920,iw)':-2", "-c:v", "libx264",
+                 "-preset", "medium", "-crf", "17", "-pix_fmt", "yuv420p",
+                 "-an", str(tmp)],
+                timeout=180, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            tmp.replace(out)
+            return out
+        except (subprocess.SubprocessError, OSError):
+            tmp.unlink(missing_ok=True)
+            return src
+
     def _stage_worker_file(self, src: Path, local_dir: Path, target_ext: str | None) -> str:
         """Return a daemon-cwd-relative path for src, copying or converting to PPM/PGM as needed."""
         src_ext = src.suffix.lower()
+        if target_ext is None and src_ext in VIDEO_EXTS:
+            src = self._maybe_downscale_1080p(src, local_dir)
+            src_ext = src.suffix.lower()
         want_ext = target_ext or src_ext
         safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", src.stem).strip("._") or "media"
         path_tag = hashlib.sha256(str(src.resolve()).encode()).hexdigest()[:8]
@@ -1708,6 +1811,55 @@ class PurrallaxApp(Adw.Application):
             self.toast(f"Applied {self.selected['title']}")
         else:
             self.toast(msg)
+
+    def on_remove_selected(self, _btn: Gtk.Button) -> None:
+        if not self.selected:
+            return
+        item = self.selected
+        dlg = Adw.AlertDialog(
+            heading=f"Remove \"{item['title']}\"?",
+            body="This deletes the wallpaper file from your library folder on disk.",
+        )
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("remove", "Remove")
+        dlg.set_response_appearance("remove", Adw.ResponseAppearance.DESTRUCTIVE)
+        dlg.set_default_response("cancel")
+
+        def on_resp(_d: Adw.AlertDialog, resp: str) -> None:
+            if resp != "remove":
+                return
+            self._stop_preview_media()
+            media: Path = item["media"]
+            try:
+                if self.cfg.get("last_media") == str(media):
+                    send_ipc("pause")
+                    self.cfg["last_media"] = ""
+                    self.cfg["last_depth"] = ""
+                    save_config(self.cfg)
+                media.unlink(missing_ok=True)
+                depth = item.get("depth")
+                if depth is not None:
+                    Path(depth).unlink(missing_ok=True)
+                self.selected = None
+                self.insp_title.set_label("Select a wallpaper")
+                self.insp_kind.set_label("")
+                self.remove_btn.set_sensitive(False)
+                self.refresh_library()
+                if self._comm_items_raw:
+                    self._apply_community_view()
+                self.toast(f"Removed {item['title']}")
+            except OSError as exc:
+                self.toast(f"Could not remove: {exc}")
+
+        dlg.connect("response", on_resp)
+        dlg.present(self.win)
+
+    def _is_comm_downloaded(self, item: dict) -> bool:
+        fname = item.get("media_filename") or ""
+        if not fname:
+            return False
+        root = Path(self.cfg["wallpaper_dir"])
+        return (root / "community" / fname).is_file() or (root / fname).is_file()
 
     def on_add_local(self, _btn: Gtk.Button) -> None:
         dlg = Gtk.FileDialog(title="Add wallpaper")
@@ -2156,10 +2308,12 @@ class PurrallaxApp(Adw.Application):
             up_btn.connect("clicked", lambda _b, item=it: self._on_upvote_community(item))
             row.append(up_btn)
 
-            dl = Gtk.Button(label="Download")
+            is_dl = self._is_comm_downloaded(it)
+            dl = Gtk.Button(label="Downloaded" if is_dl else "Download")
             dl.add_css_class("purr-secondary")
             dl.set_valign(Gtk.Align.CENTER)
-            dl.connect("clicked", lambda _b, item=it: self.on_download_community(item))
+            dl.set_sensitive(not is_dl)
+            dl.connect("clicked", lambda b, item=it: self.on_download_community(item, b))
             row.append(dl)
 
             card.append(row)
@@ -2167,7 +2321,9 @@ class PurrallaxApp(Adw.Application):
             self._reveal_card(card, idx)
         return False
 
-    def on_download_community(self, item: dict) -> None:
+    def on_download_community(self, item: dict, btn: Gtk.Button | None = None) -> None:
+        if self._is_comm_downloaded(item):
+            return
         base = self._community_url()
         wid = item["id"]
         fname = item["media_filename"]
@@ -2175,15 +2331,38 @@ class PurrallaxApp(Adw.Application):
         media_url = item.get("media_url") or f"{base}/api/wallpapers/{wid}/media"
         depth_url = item.get("depth_url") or (f"{base}/api/wallpapers/{wid}/depth" if item.get("depth_filename") else None)
         depth_sha = item.get("depth_sha256", "")
+        if btn is not None:
+            btn.set_sensitive(False)
+            btn.set_label("0%")
+
+        def _set_pct(pct: int) -> bool:
+            if btn is not None:
+                btn.set_label(f"{pct}%")
+            return False
 
         def worker() -> None:
             try:
-                with urllib.request.urlopen(media_url, timeout=30.0) as resp:
-                    raw = resp.read()
-                if sha and hashlib.sha256(raw).hexdigest() != sha:
-                    raise ValueError("Media SHA-256 mismatch")
                 dst = Path(self.cfg["wallpaper_dir"]) / "community"
                 dst.mkdir(parents=True, exist_ok=True)
+                chunks: list[bytes] = []
+                got = 0
+                last_pct = -1
+                with urllib.request.urlopen(media_url, timeout=60.0) as resp:
+                    total = int(resp.headers.get("Content-Length") or 0)
+                    while True:
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                        got += len(chunk)
+                        if total > 0:
+                            pct = min(100, int(got * 100 / total))
+                            if pct != last_pct and (pct == 100 or pct - last_pct >= 2):
+                                last_pct = pct
+                                GLib.idle_add(_set_pct, pct)
+                raw = b"".join(chunks)
+                if sha and hashlib.sha256(raw).hexdigest() != sha:
+                    raise ValueError("Media SHA-256 mismatch")
                 (dst / fname).write_bytes(raw)
                 if depth_url and item.get("depth_filename"):
                     with urllib.request.urlopen(depth_url, timeout=20.0) as dr:
@@ -2191,15 +2370,17 @@ class PurrallaxApp(Adw.Application):
                     if depth_sha and hashlib.sha256(draw).hexdigest() != depth_sha:
                         raise ValueError("Depth SHA-256 mismatch")
                     (dst / item["depth_filename"]).write_bytes(draw)
-                GLib.idle_add(self._on_dl_done, f"Downloaded {item.get('title', fname)}")
+                GLib.idle_add(self._on_dl_done, f"Downloaded {item.get('title', fname)}", True)
             except Exception as exc:
-                GLib.idle_add(self._on_dl_done, f"Download failed: {exc}")
+                GLib.idle_add(self._on_dl_done, f"Download failed: {exc}", False)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_dl_done(self, msg: str) -> bool:
+    def _on_dl_done(self, msg: str, ok: bool = True) -> bool:
         self.toast(msg)
         self.refresh_library()
+        if self._comm_items_raw:
+            self._apply_community_view()
         return False
 
     def on_upload_community(self, _btn: Gtk.Button) -> None:
@@ -2346,6 +2527,7 @@ class PurrallaxApp(Adw.Application):
             ("pause_battery", "Pause on battery saver"),
             ("pause_locked", "Pause when locked"),
             ("static_fallback", "Keep static wallpaper underneath"),
+            ("downscale_1080p", "Optimize 4K video for 1080p (saves RAM)"),
         ]
         for key, label in toggles:
             row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
@@ -2458,6 +2640,11 @@ class PurrallaxApp(Adw.Application):
             else:
                 self._restore_original_background()
             self.toast("Static wallpaper fallback on" if state else "Static wallpaper fallback off")
+            return False
+        if key == "downscale_1080p":
+            self.toast("1080p optimization enabled" if state else "1080p optimization disabled")
+            if self.selected and self.selected.get("kind") == "video":
+                self._apply_item_headless(self.selected)
             return False
         pk_map = {
             "pause_fullscreen": "fullscreen",
