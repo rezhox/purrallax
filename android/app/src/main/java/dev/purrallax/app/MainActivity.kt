@@ -154,23 +154,69 @@ class MainActivity : Activity() {
         val listBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         content.addView(listBox)
 
+        val dm = resources.displayMetrics
+        val upvoted = prefs.getStringSet("upvoted_ids", emptySet())?.toMutableSet() ?: mutableSetOf()
+
         io.execute {
             try {
-                val items = community.list()
+                val all = community.list()
+                val items = all
+                    .filter { it.isCompatibleWith(dm.widthPixels, dm.heightPixels) }
+                    .sortedByDescending { it.upvotes + if (upvoted.contains(it.id)) 1 else 0 }
                 runOnUiThread {
                     if (currentTab != "community") return@runOnUiThread
-                    status.text = if (items.isEmpty()) "No community wallpapers uploaded yet." else ""
+                    status.text = when {
+                        all.isEmpty() -> "No community wallpapers uploaded yet."
+                        items.isEmpty() -> "No wallpapers compatible with this screen orientation yet."
+                        else -> ""
+                    }
                     for (item in items) {
-                        val row = cardRow("${item.title}\n@${item.author} · ${item.kind}", "Download") {
-                            status.text = "Downloading ${item.title}…"
-                            io.execute {
-                                try {
-                                    community.download(item, File(filesDir, "community"))
-                                    runOnUiThread { status.text = "Downloaded ${item.title} to Library." }
-                                } catch (e: Exception) {
-                                    runOnUiThread { status.text = "Download failed: ${e.message}" }
+                        val res = item.resLabel()
+                        val meta = "@${item.author} · ${item.kind}" + if (res.isNotEmpty()) " · $res" else ""
+                        val votes = item.upvotes + if (upvoted.contains(item.id)) 1 else 0
+                        val row = LinearLayout(this).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            gravity = Gravity.CENTER_VERTICAL
+                            background = rounded(SURFACE, 8, BORDER)
+                            setPadding(dp(14), dp(12), dp(14), dp(12))
+                            layoutParams = LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                            ).apply { bottomMargin = dp(10) }
+
+                            addView(TextView(this@MainActivity).apply {
+                                text = "${item.title}\n$meta"
+                                setTextColor(FG)
+                                textSize = 14f
+                                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                            })
+                            addView(Button(this@MainActivity).apply {
+                                text = "▲ $votes"
+                                isAllCaps = false
+                                setTextColor(if (upvoted.contains(item.id)) FG else MUTED)
+                                background = rounded(if (upvoted.contains(item.id)) BORDER else CONTROL, 6, BORDER)
+                                setOnClickListener {
+                                    if (!upvoted.add(item.id)) upvoted.remove(item.id)
+                                    prefs.edit().putStringSet("upvoted_ids", upvoted.toSet()).apply()
+                                    switchTab("community")
                                 }
-                            }
+                            })
+                            addView(Button(this@MainActivity).apply {
+                                text = "Download"
+                                isAllCaps = false
+                                setTextColor(FG)
+                                background = rounded(CONTROL, 6, BORDER)
+                                setOnClickListener {
+                                    status.text = "Downloading ${item.title}…"
+                                    io.execute {
+                                        try {
+                                            community.download(item, File(filesDir, "community"))
+                                            runOnUiThread { status.text = "Downloaded ${item.title} to Library." }
+                                        } catch (e: Exception) {
+                                            runOnUiThread { status.text = "Download failed: ${e.message}" }
+                                        }
+                                    }
+                                }
+                            })
                         }
                         listBox.addView(row)
                     }

@@ -6,6 +6,11 @@ struct CommunityWallpaper: Identifiable, Decodable {
     let title: String
     let author: String
     let kind: String
+    let width: Int?
+    let height: Int?
+    let fps: Int?
+    let aspect: String?
+    let upvotes: Int?
     let media_filename: String
     let media_url: String?
     let media_sha256: String
@@ -13,6 +18,12 @@ struct CommunityWallpaper: Identifiable, Decodable {
     let depth_url: String?
     let depth_sha256: String?
     let thumb_url: String?
+
+    func isCompatible(width screenW: Double, height screenH: Double) -> Bool {
+        guard let asp = aspect, asp != "square", screenW > 0, screenH > 0 else { return true }
+        let dev = (screenW / screenH) >= 1.15 ? "landscape" : ((screenW / screenH) <= 0.87 ? "portrait" : "square")
+        return dev == "square" || asp == dev
+    }
 }
 
 struct CommunityListResponse: Decodable {

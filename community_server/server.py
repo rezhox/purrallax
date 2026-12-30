@@ -159,6 +159,31 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
+        parts = [p for p in parsed.path.split("/") if p]
+        if len(parts) == 4 and parts[0] == "api" and parts[1] == "wallpapers" and parts[3] == "upvote" and ID_RE.match(parts[2]):
+            wid = parts[2]
+            delta = 1
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if 0 < length <= 1024:
+                    obj = json.loads(self.rfile.read(length).decode("utf-8"))
+                    delta = -1 if int(obj.get("delta", 1)) < 0 else 1
+            except Exception:
+                delta = 1
+            with _lock:
+                items = _load_index()
+                found = None
+                for it in items:
+                    if it.get("id") == wid:
+                        it["upvotes"] = max(0, int(it.get("upvotes", 0)) + delta)
+                        found = it
+                        break
+                if found is None:
+                    self._send_json(404, {"error": "not found"})
+                    return
+                _save_index(items)
+            self._send_json(200, {"id": wid, "upvotes": found["upvotes"]})
+            return
         if parsed.path.rstrip("/") != "/api/wallpapers":
             self._send_json(404, {"error": "not found"})
             return
@@ -234,6 +259,7 @@ class Handler(BaseHTTPRequestHandler):
             "media_sha256": _sha256(media_bytes),
             "depth_filename": None,
             "depth_sha256": None,
+            "upvotes": 0,
             "created_at": int(time.time()),
         }
         if depth_filename and depth_bytes:

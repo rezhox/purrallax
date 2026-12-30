@@ -213,6 +213,29 @@ button.purr-add:active {
     padding: 2px;
 }
 
+button.purr-upvote {
+    all: unset;
+    padding: 5px 10px;
+    border-radius: 6px;
+    border: 1px solid #2a2a2c;
+    background-color: transparent;
+    color: #b4b7ba;
+    font-size: 12px;
+    font-weight: 500;
+    transition: border-color 140ms ease, color 140ms ease, background-color 140ms ease;
+}
+
+button.purr-upvote:hover {
+    border-color: #5d5e60;
+    color: #ffffff;
+}
+
+button.purr-upvote.active {
+    border-color: #e5e1e4;
+    background-color: #2a2a2c;
+    color: #ffffff;
+}
+
 button.purr-seg-btn {
     all: unset;
     padding: 5px 12px;
@@ -486,7 +509,8 @@ def load_cover_texture(path: Path, width: int, height: int) -> Gdk.Texture | Non
         ox = max(0, (nw - width) // 2)
         oy = max(0, (nh - height) // 2)
         cropped = scaled.new_subpixbuf(ox, oy, width, height)
-        return Gdk.Texture.new_for_pixbuf(cropped)
+        fmt = Gdk.MemoryFormat.R8G8B8A8 if cropped.get_has_alpha() else Gdk.MemoryFormat.R8G8B8
+        return Gdk.MemoryTexture.new(cropped.get_width(), cropped.get_height(), fmt, cropped.read_pixel_bytes(), cropped.get_rowstride())
     except Exception:
         return None
 
@@ -564,6 +588,7 @@ def load_config() -> dict:
         "last_kind": "",
         "depth": 45,
         "speed": 30,
+        "upvoted_ids": [],
     }
     if CONFIG_PATH.is_file():
         try:
@@ -700,6 +725,9 @@ class PurrallaxApp(Adw.Application):
         self.paused: bool = False
         self.community_filter = "all"
         self.community_query = ""
+        self.community_compat = "compatible"
+        self._comm_items_raw: list[dict] = []
+        self._comm_tex_cache: dict[str, Gdk.Texture] = {}
         self.win: Adw.ApplicationWindow | None = None
         self.toasts: Adw.ToastOverlay | None = None
 
@@ -1508,7 +1536,7 @@ class PurrallaxApp(Adw.Application):
         box.set_margin_start(28)
         box.set_margin_end(28)
 
-        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         t = Gtk.Label(label="Community", xalign=0)
         t.add_css_class("purr-page-title")
         t.set_hexpand(True)
@@ -1516,11 +1544,12 @@ class PurrallaxApp(Adw.Application):
 
         search_entry = Gtk.Entry(placeholder_text="Search wallpapers")
         search_entry.add_css_class("purr-input")
-        search_entry.set_size_request(210, -1)
+        search_entry.set_size_request(190, -1)
         search_entry.connect("changed", self._on_comm_search)
         hdr.append(search_entry)
 
         hdr.append(SegmentedControl(["All", "Parallax", "Video", "Static"], "All", self._on_comm_filter))
+        hdr.append(SegmentedControl(["Compatible", "All sizes"], "Compatible", self._on_comm_compat))
 
         upload = Gtk.Button(label="Upload")
         upload.add_css_class("purr-primary")
@@ -1534,26 +1563,122 @@ class PurrallaxApp(Adw.Application):
 
         scroll = Gtk.ScrolledWindow()
         scroll.set_vexpand(True)
+        scroll.set_hexpand(True)
         scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        self.comm_flow = Gtk.FlowBox()
-        self.comm_flow.set_selection_mode(Gtk.SelectionMode.NONE)
-        self.comm_flow.set_homogeneous(False)
-        self.comm_flow.set_row_spacing(22)
-        self.comm_flow.set_column_spacing(18)
-        self.comm_flow.set_min_children_per_line(2)
-        self.comm_flow.set_max_children_per_line(3)
-        self.comm_flow.set_valign(Gtk.Align.START)
-        scroll.set_child(self.comm_flow)
+        self.comm_grid = Gtk.Grid()
+        self.comm_grid.set_column_homogeneous(True)
+        self.comm_grid.set_row_homogeneous(False)
+        self.comm_grid.set_column_spacing(18)
+        self.comm_grid.set_row_spacing(22)
+        self.comm_grid.set_hexpand(True)
+        self.comm_grid.set_valign(Gtk.Align.START)
+        scroll.set_child(self.comm_grid)
         box.append(scroll)
         return box
 
     def _on_comm_search(self, e: Gtk.Entry) -> None:
         self.community_query = e.get_text().strip()
-        self.refresh_community()
+        self._apply_community_view()
 
     def _on_comm_filter(self, val: str) -> None:
         self.community_filter = val.lower()
-        self.refresh_community()
+        self._apply_community_view()
+
+    def _on_comm_compat(self, val: str) -> None:
+        self.community_compat = "compatible" if val == "Compatible" else "all"
+        self._apply_community_view()
+
+    def _device_aspect(self) -> str:
+        disp = Gdk.Display.get_default()
+        if disp:
+            mons = disp.get_monitors()
+            if mons and mons.get_n_items() > 0:
+                geo = mons.get_item(0).get_geometry()
+                if geo.width > 0 and geo.height > 0:
+                    ratio = geo.width / geo.height
+                    if ratio >= 1.15:
+                        return "landscape"
+                    if ratio <= 0.87:
+                        return "portrait"
+                    return "square"
+        return "landscape"
+
+    def _is_compatible(self, item: dict) -> bool:
+        asp = item.get("aspect")
+        if not asp:
+            w, h = item.get("width") or 0, item.get("height") or 0
+            if w and h:
+                r = w / h
+                asp = "landscape" if r >= 1.15 else ("portrait" if r <= 0.87 else "square")
+            else:
+                return True
+        dev = self._device_aspect()
+        if asp == "square" or dev == "square":
+            return True
+        return asp == dev
+
+    def _res_label(self, item: dict) -> str:
+        w, h = item.get("width") or 0, item.get("height") or 0
+        fps = item.get("fps") or 0
+        parts = []
+        if max(w, h) >= 3800:
+            parts.append("4K")
+        elif max(w, h) >= 2500:
+            parts.append("1440p")
+        elif max(w, h) >= 1900:
+            parts.append("1080p")
+        elif w and h:
+            parts.append(f"{w}x{h}")
+        if fps and item.get("kind") == "video":
+            parts.append(f"{fps} fps")
+        return " · ".join(parts)
+
+    def _upvoted_set(self) -> set[str]:
+        raw = self.cfg.get("upvoted_ids", [])
+        return set(raw) if isinstance(raw, list) else set()
+
+    def _item_votes(self, item: dict) -> int:
+        base = int(item.get("upvotes") or 0)
+        wid = str(item.get("id", ""))
+        if self._is_github_feed(self._community_url()) and wid in self._upvoted_set():
+            return base + 1
+        return base
+
+    def _on_upvote_community(self, item: dict) -> None:
+        wid = str(item.get("id", ""))
+        if not wid:
+            return
+        up = self._upvoted_set()
+        adding = wid not in up
+        if adding:
+            up.add(wid)
+        else:
+            up.discard(wid)
+        self.cfg["upvoted_ids"] = sorted(up)
+        save_config(self.cfg)
+
+        base = self._community_url()
+        if not self._is_github_feed(base):
+            delta = 1 if adding else -1
+            item["upvotes"] = max(0, int(item.get("upvotes") or 0) + delta)
+
+            def worker() -> None:
+                try:
+                    req = urllib.request.Request(
+                        f"{base}/api/wallpapers/{wid}/upvote",
+                        data=json.dumps({"delta": delta}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=5.0) as resp:
+                        res = json.loads(resp.read().decode("utf-8"))
+                        item["upvotes"] = int(res.get("upvotes", item["upvotes"]))
+                        GLib.idle_add(self._apply_community_view)
+                except Exception:
+                    pass
+
+            threading.Thread(target=worker, daemon=True).start()
+        self._apply_community_view()
 
     def _community_url(self) -> str:
         return (os.environ.get("PURR_COMMUNITY_URL") or DEFAULT_COMMUNITY_URL).rstrip("/")
@@ -1572,94 +1697,151 @@ class PurrallaxApp(Adw.Application):
             return f"https://github.com/{parts[1]}/{repo}/issues/new?template=submit-wallpaper.yml"
         return None
 
+    def _make_cover_pic(self, tex: Gdk.Texture) -> Gtk.Picture:
+        pic = Gtk.Picture.new_for_paintable(tex)
+        pic.set_content_fit(Gtk.ContentFit.COVER)
+        pic.set_can_shrink(True)
+        pic.set_hexpand(True)
+        pic.set_vexpand(True)
+        return pic
+
     def _fetch_thumb_async(self, url: str, frame: Gtk.Frame) -> None:
-        if not url or not url.startswith("https://") and not url.startswith("http://"):
+        if not url or (not url.startswith("https://") and not url.startswith("http://")):
+            return
+        cached_tex = self._comm_tex_cache.get(url)
+        if cached_tex is not None:
+            frame.set_child(self._make_cover_pic(cached_tex))
             return
         THUMB_DIR.mkdir(parents=True, exist_ok=True)
         cache = THUMB_DIR / f"rem_{hashlib.sha256(url.encode()).hexdigest()[:16]}.jpg"
         if cache.is_file():
-            pic = Gtk.Picture.new_for_filename(str(cache))
-            pic.set_content_fit(Gtk.ContentFit.COVER)
-            pic.set_can_shrink(True)
-            pic.set_hexpand(True)
-            pic.set_vexpand(True)
-            frame.set_child(pic)
-            return
+            tex = load_cover_texture(cache, 480, 300)
+            if tex is not None:
+                self._comm_tex_cache[url] = tex
+                frame.set_child(self._make_cover_pic(tex))
+                return
 
         def worker() -> None:
             try:
                 with urllib.request.urlopen(url, timeout=8.0) as resp:
                     cache.write_bytes(resp.read())
-                GLib.idle_add(self._set_frame_image, frame, cache)
+                tex = load_cover_texture(cache, 480, 300)
+                if tex is not None:
+                    self._comm_tex_cache[url] = tex
+                    GLib.idle_add(self._set_frame_tex, frame, tex)
             except Exception:
                 pass
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _set_frame_image(self, frame: Gtk.Frame, path: Path) -> bool:
-        if path.is_file():
-            pic = Gtk.Picture.new_for_filename(str(path))
-            pic.set_content_fit(Gtk.ContentFit.COVER)
-            pic.set_can_shrink(True)
-            pic.set_hexpand(True)
-            pic.set_vexpand(True)
-            frame.set_child(pic)
+    def _set_frame_tex(self, frame: Gtk.Frame, tex: Gdk.Texture) -> bool:
+        frame.set_child(self._make_cover_pic(tex))
         return False
 
     def refresh_community(self) -> None:
         base = self._community_url()
         is_feed = self._is_github_feed(base)
-        url = base if is_feed else f"{base}/api/wallpapers?{urllib.parse.urlencode({'q': self.community_query, 'kind': self.community_filter})}"
+        url = base if is_feed else f"{base}/api/wallpapers"
 
         def worker() -> None:
             try:
                 with urllib.request.urlopen(url, timeout=5.0) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
                 items = data.get("wallpapers", [])
-                if is_feed:
-                    q = self.community_query.lower()
-                    k = self.community_filter
-                    items = [
-                        it for it in items
-                        if (k in ("", "all") or it.get("kind") == k)
-                        and (not q or q in it.get("title", "").lower() or q in it.get("author", "").lower())
-                    ]
-                GLib.idle_add(self._render_community, items, None)
+                GLib.idle_add(self._set_community_items, items, None)
             except Exception:
-                GLib.idle_add(self._render_community, [], f"Community feed unreachable ({base})")
+                GLib.idle_add(self._set_community_items, [], f"Community feed unreachable ({base})")
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _set_community_items(self, items: list[dict], err: str | None) -> bool:
+        self._comm_items_raw = items
+        if err:
+            while (ch := self.comm_grid.get_first_child()) is not None:
+                self.comm_grid.remove(ch)
+            self.comm_empty.set_label(err)
+            return False
+        self._apply_community_view()
+        return False
+
+    def _apply_community_view(self) -> bool:
+        q = self.community_query.lower()
+        k = self.community_filter
+        items = [
+            it for it in self._comm_items_raw
+            if (k in ("", "all") or it.get("kind") == k)
+            and (not q or q in it.get("title", "").lower() or q in it.get("author", "").lower())
+            and (self.community_compat == "all" or self._is_compatible(it))
+        ]
+        items.sort(key=lambda it: (self._item_votes(it), int(it.get("created_at") or 0)), reverse=True)
+        return self._render_community(items, None)
+
     def _render_community(self, items: list[dict], err: str | None) -> bool:
-        while (ch := self.comm_flow.get_first_child()) is not None:
-            self.comm_flow.remove(ch)
+        while (ch := self.comm_grid.get_first_child()) is not None:
+            self.comm_grid.remove(ch)
         if err:
             self.comm_empty.set_label(err)
             return False
-        self.comm_empty.set_label("" if items else "No approved community wallpapers yet.")
+        if not items:
+            self.comm_empty.set_label(
+                "No wallpapers match this display orientation."
+                if self._comm_items_raw and self.community_compat == "compatible"
+                else "No approved community wallpapers yet."
+            )
+            return False
+        self.comm_empty.set_label("")
 
+        cols = 3
+        upvoted = self._upvoted_set()
         for idx, it in enumerate(items):
             card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-            fr = make_rounded_picture(None, 240, 142, it.get("kind", "static").capitalize())
+            card.set_hexpand(True)
+            card.set_halign(Gtk.Align.FILL)
+
+            aspect = Gtk.AspectFrame(xalign=0.5, yalign=0.5, ratio=1.6, obey_child=False)
+            aspect.set_hexpand(True)
+            aspect.set_halign(Gtk.Align.FILL)
+            fr = Gtk.Frame()
+            fr.add_css_class("purr-thumb-frame")
+            fr.set_overflow(Gtk.Overflow.HIDDEN)
+            fr.set_hexpand(True)
+            fr.set_vexpand(True)
+            lbl = Gtk.Label(label=it.get("kind", "static").capitalize())
+            lbl.add_css_class("purr-muted")
+            fr.set_child(lbl)
+            aspect.set_child(fr)
             if it.get("thumb_url"):
                 self._fetch_thumb_async(it["thumb_url"], fr)
-            card.append(fr)
+            card.append(aspect)
 
             motion = Gtk.EventControllerMotion.new()
             motion.connect("enter", lambda _m, _x, _y, f=fr: f.add_css_class("hover"))
             motion.connect("leave", lambda _m, f=fr: f.remove_css_class("hover"))
             card.add_controller(motion)
 
-            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             meta = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
             meta.set_hexpand(True)
-            tl = Gtk.Label(label=it.get("title", "Untitled"), xalign=0, ellipsize=3)
+            tl = Gtk.Label(label=it.get("title", "Untitled"), xalign=0, ellipsize=Pango.EllipsizeMode.END)
             tl.add_css_class("purr-item-title")
-            ml = Gtk.Label(label=f"@{it.get('author', 'anon')} · {it.get('kind', 'static').capitalize()}", xalign=0)
+            res = self._res_label(it)
+            info = f"@{it.get('author', 'anon')} · {it.get('kind', 'static').capitalize()}"
+            if res:
+                info += f" · {res}"
+            ml = Gtk.Label(label=info, xalign=0, ellipsize=Pango.EllipsizeMode.END)
             ml.add_css_class("purr-item-meta")
             meta.append(tl)
             meta.append(ml)
             row.append(meta)
+
+            votes = self._item_votes(it)
+            up_btn = Gtk.Button(label=f"▲ {votes}")
+            up_btn.add_css_class("purr-upvote")
+            if str(it.get("id", "")) in upvoted:
+                up_btn.add_css_class("active")
+            up_btn.set_valign(Gtk.Align.CENTER)
+            up_btn.connect("clicked", lambda _b, item=it: self._on_upvote_community(item))
+            row.append(up_btn)
 
             dl = Gtk.Button(label="Download")
             dl.add_css_class("purr-secondary")
@@ -1668,7 +1850,7 @@ class PurrallaxApp(Adw.Application):
             row.append(dl)
 
             card.append(row)
-            self.comm_flow.append(card)
+            self.comm_grid.attach(card, idx % cols, idx // cols, 1, 1)
             self._reveal_card(card, idx)
         return False
 
@@ -1878,7 +2060,7 @@ class PurrallaxApp(Adw.Application):
         fl = Gtk.Label(label="Frame rate cap", xalign=0)
         fl.set_hexpand(True)
         frow.append(fl)
-        frow.append(SegmentedControl(["30", "60", "Auto"], self.cfg["fps_cap"], self._on_fps))
+        frow.append(SegmentedControl(["24", "30", "60", "Auto"], self.cfg["fps_cap"], self._on_fps))
         p_card.append(frow)
         p_sec.append(p_card)
         box.append(p_sec)

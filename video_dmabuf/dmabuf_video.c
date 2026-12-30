@@ -9,12 +9,14 @@
 #include <libavutil/hwcontext_vaapi.h>
 #include <libavutil/pixfmt.h>
 #include <libdrm/drm_fourcc.h>
+#include <malloc.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <va/va.h>
 #include <va/va_drmcommon.h>
@@ -24,7 +26,7 @@
 // Decodes H.264/HEVC/AV1 via VA-API (iHD) -> DRM PRIME 2 DMA-BUF (NV12) ->
 // zwp_linux_dmabuf_v1 wl_buffer -> handed DIRECTLY to the Wayland compositor.
 
-#define RING_SIZE 4
+#define RING_SIZE 3
 
 typedef struct {
     struct wl_buffer *wl_buf;
@@ -65,7 +67,23 @@ static uint64_t g_frames = 0;
 static int g_nv12_seen = 0;
 static int g_frame_cb_pending = 0;
 static int32_t g_live_fps = 0;
+static int32_t g_cap_fps = 60;
+static double g_src_fps = 30.0;
+static int64_t g_next_due_ns = 0;
 static volatile sig_atomic_t g_stop = 0;
+
+static int64_t mono_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+
+static int64_t frame_interval_ns(void) {
+    double cap = (g_live_fps >= 1 && g_live_fps <= 240) ? (double)g_live_fps : (double)g_cap_fps;
+    if (cap < 1.0) cap = 30.0;
+    double eff = (g_src_fps > 0.5 && g_src_fps < cap) ? g_src_fps : cap;
+    return (int64_t)(1000000000.0 / eff);
+}
 
 static void on_sig(int s) { (void)s; g_stop = 1; }
 
@@ -167,7 +185,7 @@ static const struct wl_registry_listener g_reg_l = { .global = on_global, .globa
 
 static void release_slot(BufferSlot *slot) {
     if (slot->wl_buf) { wl_buffer_destroy(slot->wl_buf); slot->wl_buf = NULL; }
-    if (slot->frame) { av_frame_free(&slot->frame); }
+    if (slot->frame) { av_frame_unref(slot->frame); }
     for (int i = 0; i < slot->num_fds; i++) {
         if (slot->fds[i] >= 0) { close(slot->fds[i]); slot->fds[i] = -1; }
     }
@@ -224,6 +242,15 @@ int32_t purr_dmabuf_init(const char *video_path) {
     g_stream_idx = av_find_best_stream(g_fmt, AVMEDIA_TYPE_VIDEO, -1, -1, &codec, 0);
     if (g_stream_idx < 0 || !codec) return -6;
 
+    AVStream *st = g_fmt->streams[g_stream_idx];
+    double fps = 0.0;
+    if (st->avg_frame_rate.num > 0 && st->avg_frame_rate.den > 0)
+        fps = av_q2d(st->avg_frame_rate);
+    else if (st->r_frame_rate.num > 0 && st->r_frame_rate.den > 0)
+        fps = av_q2d(st->r_frame_rate);
+    g_src_fps = (fps >= 1.0 && fps <= 240.0) ? fps : 30.0;
+    g_next_due_ns = 0;
+
     int found_va = 0;
     for (int i = 0;; i++) {
         const AVCodecHWConfig *cfg = avcodec_get_hw_config(codec, i);
@@ -239,7 +266,9 @@ int32_t purr_dmabuf_init(const char *video_path) {
 
     g_dec = avcodec_alloc_context3(codec);
     if (!g_dec) return -8;
-    if (avcodec_parameters_to_context(g_dec, g_fmt->streams[g_stream_idx]->codecpar) < 0) return -9;
+    if (avcodec_parameters_to_context(g_dec, st->codecpar) < 0) return -9;
+    g_dec->thread_count = 1;
+    // Keep extra_hw_frames=0 (FFmpeg VA-API default) so HEVC DPB never starves.
     if (av_hwdevice_ctx_create(&g_hw_dev, AV_HWDEVICE_TYPE_VAAPI, "/dev/dri/renderD128", NULL, 0) < 0) return -10;
     g_dec->hw_device_ctx = av_buffer_ref(g_hw_dev);
     g_dec->get_format = get_vaapi_fmt;
@@ -248,6 +277,11 @@ int32_t purr_dmabuf_init(const char *video_path) {
     g_pkt = av_packet_alloc();
     g_tmp_frame = av_frame_alloc();
     if (!g_pkt || !g_tmp_frame) return -12;
+    for (int i = 0; i < RING_SIZE; i++) {
+        g_ring[i].frame = av_frame_alloc();
+        if (!g_ring[i].frame) return -12;
+    }
+    malloc_trim(0);
 
     g_surf = wl_compositor_create_surface(g_comp);
     // Click-through: wallpaper must never intercept mouse/keyboard input.
@@ -295,7 +329,10 @@ static BufferSlot *find_free_slot(void) {
 int32_t purr_dmabuf_present_next(void) {
     if (g_stop) return -2;
     wl_display_dispatch_pending(g_wl);
-    if (g_frame_cb_pending) return 0; // wait for compositor vblank callback (zero wasted wakeups)
+    if (g_frame_cb_pending) return 0; // wait for compositor vblank callback
+
+    int64_t now = mono_ns();
+    if (g_next_due_ns > 0 && now < g_next_due_ns) return 0; // honor native FPS / FPS cap
 
     BufferSlot *slot = find_free_slot();
     if (!slot) {
@@ -380,8 +417,8 @@ int32_t purr_dmabuf_present_next(void) {
     }
 
     slot->wl_buf = wb;
-    slot->frame = av_frame_clone(g_tmp_frame);
-    av_frame_unref(g_tmp_frame);
+    av_frame_unref(slot->frame);
+    av_frame_move_ref(slot->frame, g_tmp_frame);
     slot->num_fds = (int)(desc.num_objects < 4 ? desc.num_objects : 4);
     for (int i = 0; i < slot->num_fds; i++) slot->fds[i] = desc.objects[i].fd;
     slot->in_use = 1;
@@ -399,11 +436,37 @@ int32_t purr_dmabuf_present_next(void) {
     wl_surface_commit(g_surf);
     wl_display_flush(g_wl);
     g_frames++;
+
+    int64_t iv = frame_interval_ns();
+    int64_t after = mono_ns();
+    if (g_next_due_ns == 0 || (after - g_next_due_ns) > (iv * 2)) {
+        g_next_due_ns = after + iv;
+    } else {
+        g_next_due_ns += iv;
+    }
     return 0;
 }
 
 int32_t purr_dmabuf_wait(int32_t timeout_ms) {
     if (g_stop) return -2;
+    if (timeout_ms > 0) {
+        int32_t cap = (int32_t)(1000 / timeout_ms);
+        if (cap >= 1 && cap <= 240 && g_live_fps == 0) g_cap_fps = cap;
+    }
+    int32_t wait_ms = timeout_ms > 0 ? timeout_ms : 33;
+    if (g_frame_cb_pending) {
+        // Wait for compositor vblank callback instead of busy-spinning.
+        if (wait_ms < 8) wait_ms = 16;
+    } else if (g_next_due_ns > 0) {
+        int64_t rem_ns = g_next_due_ns - mono_ns();
+        if (rem_ns <= 0) {
+            wait_ms = 1;
+        } else {
+            int64_t rem_ms = (rem_ns + 999999LL) / 1000000LL;
+            if (rem_ms > 2000) rem_ms = 2000;
+            wait_ms = (int32_t)rem_ms;
+        }
+    }
     struct pollfd pfds[2];
     pfds[0].fd = STDIN_FILENO;
     pfds[0].events = POLLIN;
@@ -412,20 +475,27 @@ int32_t purr_dmabuf_wait(int32_t timeout_ms) {
     pfds[1].events = POLLIN;
     pfds[1].revents = 0;
 
-    int pr = poll(pfds, 2, timeout_ms);
+    int pr = poll(pfds, 2, wait_ms);
     if (g_stop) return -2;
     if (pr <= 0) return 0;
     if (pfds[1].revents & POLLIN) wl_display_dispatch(g_wl);
     if (pfds[0].revents & POLLHUP) return -2;
     if (pfds[0].revents & POLLIN) {
-        char buf[64];
+        char buf[256];
         ssize_t n = read(STDIN_FILENO, buf, sizeof(buf) - 1);
         if (n <= 0) return -2;
         buf[n] = '\0';
-        if (strncmp(buf, "quit", 4) == 0) return -2;
-        if (strncmp(buf, "fps ", 4) == 0) {
-            int f = atoi(buf + 4);
-            if (f >= 15 && f <= 240) g_live_fps = f;
+        char *save = NULL;
+        for (char *line = strtok_r(buf, "\r\n", &save); line; line = strtok_r(NULL, "\r\n", &save)) {
+            if (strncmp(line, "quit", 4) == 0) return -2;
+            if (strncmp(line, "fps ", 4) == 0) {
+                int f = atoi(line + 4);
+                if (f >= 15 && f <= 240) {
+                    g_live_fps = f;
+                    g_cap_fps = f;
+                    g_next_due_ns = mono_ns();
+                }
+            }
         }
     }
     return 0;
@@ -436,7 +506,10 @@ int32_t purr_dmabuf_live_fps(void) { return g_live_fps; }
 uint64_t purr_dmabuf_frames(void) { return g_frames; }
 
 void purr_dmabuf_shutdown(void) {
-    for (int i = 0; i < RING_SIZE; i++) release_slot(&g_ring[i]);
+    for (int i = 0; i < RING_SIZE; i++) {
+        release_slot(&g_ring[i]);
+        if (g_ring[i].frame) av_frame_free(&g_ring[i].frame);
+    }
     if (g_tmp_frame) av_frame_free(&g_tmp_frame);
     if (g_pkt) av_packet_free(&g_pkt);
     if (g_dec) avcodec_free_context(&g_dec);

@@ -14,6 +14,11 @@ data class CommunityWallpaper(
     val title: String,
     val author: String,
     val kind: String,
+    val width: Int,
+    val height: Int,
+    val fps: Int,
+    val aspect: String,
+    val upvotes: Int,
     val mediaFilename: String,
     val mediaUrl: String?,
     val mediaSha256: String,
@@ -21,7 +26,32 @@ data class CommunityWallpaper(
     val depthUrl: String?,
     val depthSha256: String?,
     val thumbUrl: String?,
-)
+) {
+    fun isCompatibleWith(screenW: Int, screenH: Int): Boolean {
+        if (aspect == "square" || screenW <= 0 || screenH <= 0) return true
+        val dev = when {
+            screenW.toFloat() / screenH >= 1.15f -> "landscape"
+            screenW.toFloat() / screenH <= 0.87f -> "portrait"
+            else -> "square"
+        }
+        return dev == "square" || aspect == dev
+    }
+
+    fun resLabel(): String {
+        val m = maxOf(width, height)
+        val res = when {
+            m >= 3800 -> "4K"
+            m >= 2500 -> "1440p"
+            m >= 1900 -> "1080p"
+            width > 0 && height > 0 -> "${width}x${height}"
+            else -> ""
+        }
+        return listOfNotNull(
+            res.ifEmpty { null },
+            if (kind == "video" && fps > 0) "$fps fps" else null,
+        ).joinToString(" · ")
+    }
+}
 
 /**
  * Real Community Wallpapers HTTP client supporting BOTH:
@@ -56,6 +86,11 @@ class CommunityClient(private val baseUrlProvider: () -> String) {
                     title = o.getString("title"),
                     author = o.optString("author", "anon"),
                     kind = o.optString("kind", "static"),
+                    width = o.optInt("width", 0),
+                    height = o.optInt("height", 0),
+                    fps = o.optInt("fps", 0),
+                    aspect = o.optString("aspect", "landscape"),
+                    upvotes = o.optInt("upvotes", 0),
                     mediaFilename = o.getString("media_filename"),
                     mediaUrl = if (o.isNull("media_url")) null else o.optString("media_url").ifBlank { null },
                     mediaSha256 = o.optString("media_sha256", ""),
@@ -67,7 +102,7 @@ class CommunityClient(private val baseUrlProvider: () -> String) {
             }.filter {
                 (kind == "all" || it.kind == kind) &&
                     (qLow.isEmpty() || it.title.lowercase().contains(qLow) || it.author.lowercase().contains(qLow))
-            }
+            }.sortedByDescending { it.upvotes }
         } finally {
             conn.disconnect()
         }
@@ -98,6 +133,11 @@ class CommunityClient(private val baseUrlProvider: () -> String) {
                 title = o.getString("title"),
                 author = o.optString("author", author),
                 kind = o.optString("kind", kind),
+                width = o.optInt("width", 0),
+                height = o.optInt("height", 0),
+                fps = o.optInt("fps", 0),
+                aspect = o.optString("aspect", "landscape"),
+                upvotes = o.optInt("upvotes", 0),
                 mediaFilename = o.getString("media_filename"),
                 mediaUrl = if (o.isNull("media_url")) null else o.optString("media_url").ifBlank { null },
                 mediaSha256 = o.optString("media_sha256", ""),

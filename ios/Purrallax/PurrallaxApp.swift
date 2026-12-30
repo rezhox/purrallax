@@ -17,6 +17,7 @@ struct RootView: View {
     private let communityURL = "https://raw.githubusercontent.com/rezhox/purrallax-wallpapers/main/index.json"
     @AppStorage("pause_battery") private var pauseBattery = true
     @State private var communityItems: [CommunityWallpaper] = []
+    @State private var upvotedIDs: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "upvoted_ids") ?? [])
     @State private var statusText = ""
 
     var body: some View {
@@ -51,13 +52,19 @@ struct RootView: View {
             if !statusText.isEmpty {
                 Text(statusText).font(.footnote).foregroundStyle(.secondary)
             }
-            ForEach(communityItems) { item in
+            ForEach(communityItems.sorted { (($0.upvotes ?? 0) + (upvotedIDs.contains($0.id) ? 1 : 0)) > (($1.upvotes ?? 0) + (upvotedIDs.contains($1.id) ? 1 : 0)) }) { item in
                 HStack {
                     VStack(alignment: .leading) {
                         Text(item.title)
                         Text("@\(item.author) · \(item.kind)").font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
+                    let votes = (item.upvotes ?? 0) + (upvotedIDs.contains(item.id) ? 1 : 0)
+                    Button("▲ \(votes)") {
+                        if upvotedIDs.contains(item.id) { upvotedIDs.remove(item.id) } else { upvotedIDs.insert(item.id) }
+                        UserDefaults.standard.set(Array(upvotedIDs), forKey: "upvoted_ids")
+                    }
+                    .buttonStyle(.borderless)
                     Button("Download") {
                         Task {
                             let client = CommunityClient(baseURL: communityURL)
@@ -76,8 +83,12 @@ struct RootView: View {
         .task {
             let client = CommunityClient(baseURL: communityURL)
             do {
-                communityItems = try await client.fetchList()
-                statusText = communityItems.isEmpty ? "No community wallpapers uploaded yet." : ""
+                let bounds = UIScreen.main.bounds
+                let all = try await client.fetchList()
+                communityItems = all.filter { $0.isCompatible(width: bounds.width, height: bounds.height) }
+                statusText = all.isEmpty
+                    ? "No community wallpapers uploaded yet."
+                    : (communityItems.isEmpty ? "No wallpapers compatible with this screen orientation yet." : "")
             } catch {
                 statusText = "Server unreachable: \(error.localizedDescription)"
             }
