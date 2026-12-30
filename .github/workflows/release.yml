@@ -178,12 +178,23 @@ jobs:
               d3d11.lib dxgi.lib dxguid.lib mfplat.lib mfreadwrite.lib mfuuid.lib ole32.lib shell32.lib user32.lib `
               /Fe:dist\windows-x86_64\purrallax-win.exe
           }
+          if (-not (Test-Path dist\windows-x86_64\purrallax-win.exe)) {
+            throw "purrallax-win.exe failed to build"
+          }
+          Copy-Item assets\icon.ico dist\windows-x86_64\
           Compress-Archive -Path dist\windows-x86_64\* -DestinationPath "dist\purrallax-$env:VER-windows-x86_64.zip" -Force
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress | Out-Null
+          }
+          & $iscc "/DAppVersion=$env:VER" packaging\windows\purrallax.iss
 
       - uses: actions/upload-artifact@v4
         with:
           name: windows-x86_64
-          path: dist/purrallax-*-windows-x86_64.zip
+          path: |
+            dist/purrallax-*-windows-x86_64.zip
+            dist/purrallax-*-windows-setup.exe
 
   macos-ios:
     needs: version
