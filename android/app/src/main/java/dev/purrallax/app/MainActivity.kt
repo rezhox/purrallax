@@ -118,7 +118,8 @@ class MainActivity : Activity() {
             isFillViewport = true
             isVerticalScrollBarEnabled = false
             clipToPadding = false
-            overScrollMode = View.OVER_SCROLL_ALWAYS
+            // Disable Android 12+ GPU EdgeEffect stretch (desyncs RenderEffect blur); use real translationY spring instead
+            overScrollMode = View.OVER_SCROLL_NEVER
         }
         content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -270,9 +271,55 @@ class MainActivity : Activity() {
             headerBlur.refresh()
             pillBlur.refresh()
         }
-        scroll.setOnTouchListener { _, ev ->
-            if (ev.action == MotionEvent.ACTION_MOVE || ev.action == MotionEvent.ACTION_UP) {
-                animateBlurFor(420L)
+        var overDragActive = false
+        var overDragStartY = 0f
+        scroll.setOnTouchListener { s, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    content.animate().cancel()
+                    overDragActive = false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    animateBlurFor(420L)
+                    val atTop = !s.canScrollVertically(-1)
+                    val atBottom = !s.canScrollVertically(1)
+                    if (!overDragActive && (atTop || atBottom)) {
+                        overDragActive = true
+                        overDragStartY = ev.rawY
+                    }
+                    if (overDragActive) {
+                        val dy = ev.rawY - overDragStartY
+                        val pullingTop = atTop && dy > 0f
+                        val pullingBottom = atBottom && dy < 0f
+                        if (pullingTop || pullingBottom) {
+                            val maxPull = dp(90).toFloat()
+                            val ty = (dy * 0.30f).coerceIn(-maxPull, maxPull)
+                            content.translationY = ty
+                            headerBlur.refresh()
+                            pillBlur.refresh()
+                        } else if (content.translationY != 0f) {
+                            content.translationY = 0f
+                            overDragActive = false
+                        }
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    overDragActive = false
+                    if (content.translationY != 0f) {
+                        content.animate()
+                            .translationY(0f)
+                            .setDuration(320L)
+                            .setInterpolator(PathInterpolator(0.22f, 1.12f, 0.36f, 1f))
+                            .setUpdateListener {
+                                headerBlur.refresh()
+                                pillBlur.refresh()
+                            }
+                            .start()
+                        animateBlurFor(360L)
+                    } else {
+                        animateBlurFor(420L)
+                    }
+                }
             }
             false
         }
@@ -2110,8 +2157,10 @@ class MainActivity : Activity() {
                 val child = (source as? ViewGroup)?.getChildAt(0) ?: source
                 source.getLocationInWindow(srcLoc)
                 getLocationInWindow(myLoc)
-                val dx = (srcLoc[0] - myLoc[0]).toFloat() - source.scrollX + if (child !== source) child.left else 0
-                val dy = (srcLoc[1] - myLoc[1]).toFloat() - source.scrollY + if (child !== source) child.top else 0
+                val cx = if (child !== source) child.left + child.translationX else 0f
+                val cy = if (child !== source) child.top + child.translationY else 0f
+                val dx = (srcLoc[0] - myLoc[0]).toFloat() - source.scrollX + cx
+                val dy = (srcLoc[1] - myLoc[1]).toFloat() - source.scrollY + cy
                 c.save()
                 c.drawColor(BG)
                 c.scale(scale, scale)
