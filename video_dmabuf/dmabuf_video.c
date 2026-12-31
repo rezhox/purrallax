@@ -1,14 +1,18 @@
+#define _GNU_SOURCE
 #include "protocols/linux-dmabuf-v1-client-protocol.h"
 #include "protocols/viewporter-client-protocol.h"
 #include "protocols/wlr-layer-shell-unstable-v1-client-protocol.h"
 #include "protocols/xdg-shell-client-protocol.h"
 
+#include <dirent.h>
+#include <fcntl.h>
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_vaapi.h>
 #include <libavutil/pixfmt.h>
 #include <libdrm/drm_fourcc.h>
+#include <libswscale/swscale.h>
 #include <malloc.h>
 #include <poll.h>
 #include <signal.h>
@@ -16,15 +20,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 #include <va/va.h>
 #include <va/va_drmcommon.h>
 #include <wayland-client.h>
 
-// ZERO-EGL / ZERO-GLES / ZERO-MESA / ZERO-libLLVM Wayland video renderer.
-// Decodes H.264/HEVC/AV1 ONCE via VA-API (iHD) -> DRM PRIME 2 DMA-BUF (NV12) ->
-// fans out zwp_linux_dmabuf_v1 wl_buffers across 1 or more monitor surfaces.
+// Wayland video renderer: prefers zero-EGL VA-API (auto-probing /dev/dri/renderD*)
+// -> DRM PRIME 2 DMA-BUF (NV12), and falls back cleanly to multi-threaded FFmpeg
+// software decode + SWS_BICUBIC -> wl_shm (XRGB8888) when VA-API is unavailable.
 
 #define RING_SIZE 3
 #define MAX_OUTPUTS 8
@@ -65,9 +70,19 @@ typedef struct {
 static struct wl_display *g_wl = NULL;
 static struct wl_compositor *g_comp = NULL;
 static struct zwp_linux_dmabuf_v1 *g_dmabuf = NULL;
+static struct wl_shm *g_shm = NULL;
 static struct wp_viewporter *g_viewporter = NULL;
 static struct zwlr_layer_shell_v1 *g_layer_shell = NULL;
 static struct xdg_wm_base *g_xdg_base = NULL;
+
+static int g_use_shm = 0;
+static struct SwsContext *g_sws = NULL;
+static int g_sws_w = 0, g_sws_h = 0, g_sws_fmt = -1;
+static int g_shm_fd = -1;
+static uint8_t *g_shm_ptr = NULL;
+static size_t g_shm_size = 0;
+static struct wl_shm_pool *g_shm_pool = NULL;
+static struct wl_buffer *g_shm_buf = NULL;
 
 static OutInfo g_outs[MAX_OUTPUTS];
 static int g_num_outs = 0;
@@ -90,7 +105,7 @@ static int g_surface_kind = 0; // 1=layer_shell, 2=xdg_toplevel
 static uint64_t g_frames = 0;
 static int g_nv12_seen = 0;
 static int32_t g_live_fps = 0;
-static int32_t g_cap_fps = 60;
+static int32_t g_cap_fps = 0; // 0 = uncapped native source FPS
 static double g_src_fps = 30.0;
 static int64_t g_next_due_ns = 0;
 static volatile sig_atomic_t g_stop = 0;
@@ -132,9 +147,11 @@ static int64_t mono_ns(void) {
 }
 
 static int64_t frame_interval_ns(void) {
-    double cap = (g_live_fps >= 1 && g_live_fps <= 240) ? (double)g_live_fps : (double)g_cap_fps;
-    if (cap < 1.0) cap = 30.0;
-    double eff = (g_src_fps > 0.5 && g_src_fps < cap) ? g_src_fps : cap;
+    double cap = (g_live_fps >= 1 && g_live_fps <= 240)
+        ? (double)g_live_fps
+        : ((g_cap_fps >= 1 && g_cap_fps <= 240) ? (double)g_cap_fps : 0.0);
+    double src = (g_src_fps >= 1.0 && g_src_fps <= 240.0) ? g_src_fps : 30.0;
+    double eff = (cap > 0.0 && cap < src) ? cap : src;
     return (int64_t)(1000000000.0 / eff);
 }
 
@@ -224,6 +241,8 @@ static void on_global(void *d, struct wl_registry *reg, uint32_t name, const cha
         g_dmabuf = (struct zwp_linux_dmabuf_v1 *)wl_registry_bind(reg, name, &zwp_linux_dmabuf_v1_interface, bv);
         if (bv < 4) zwp_linux_dmabuf_v1_add_listener(g_dmabuf, &g_dmabuf_l, NULL);
         else g_nv12_seen = 1;
+    } else if (strcmp(iface, wl_shm_interface.name) == 0) {
+        g_shm = (struct wl_shm *)wl_registry_bind(reg, name, &wl_shm_interface, 1);
     } else if (strcmp(iface, zwlr_layer_shell_v1_interface.name) == 0) {
         g_layer_shell = (struct zwlr_layer_shell_v1 *)wl_registry_bind(reg, name, &zwlr_layer_shell_v1_interface, 1);
     } else if (strcmp(iface, xdg_wm_base_interface.name) == 0) {
@@ -333,9 +352,96 @@ static void create_target(int idx, struct wl_output *target_out, int32_t dst_w, 
     wl_surface_commit(t->surf);
 }
 
+static int try_open_vaapi(const AVCodec *codec, AVStream *st) {
+    int found_va = 0;
+    for (int i = 0;; i++) {
+        const AVCodecHWConfig *cfg = avcodec_get_hw_config(codec, i);
+        if (!cfg) break;
+        if ((cfg->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) &&
+            cfg->device_type == AV_HWDEVICE_TYPE_VAAPI) {
+            g_hw_pix_fmt = cfg->pix_fmt;
+            found_va = 1;
+            break;
+        }
+    }
+    if (!found_va || !g_dmabuf || !g_nv12_seen) return -1;
+
+    // Auto-probe /dev/dri/renderD* (with PURR_DRM_DEVICE override)
+    const char *env_dev = getenv("PURR_DRM_DEVICE");
+    if (env_dev && *env_dev) {
+        if (av_hwdevice_ctx_create(&g_hw_dev, AV_HWDEVICE_TYPE_VAAPI, env_dev, NULL, 0) < 0) return -1;
+    } else {
+        int opened = 0;
+        for (int n = 128; n < 144; n++) {
+            char dev[64];
+            snprintf(dev, sizeof(dev), "/dev/dri/renderD%d", n);
+            if (access(dev, R_OK | W_OK) != 0) continue;
+            if (av_hwdevice_ctx_create(&g_hw_dev, AV_HWDEVICE_TYPE_VAAPI, dev, NULL, 0) == 0) {
+                opened = 1;
+                break;
+            }
+        }
+        if (!opened) return -1;
+    }
+
+    g_dec = avcodec_alloc_context3(codec);
+    if (!g_dec) { av_buffer_unref(&g_hw_dev); return -1; }
+    if (avcodec_parameters_to_context(g_dec, st->codecpar) < 0) {
+        avcodec_free_context(&g_dec);
+        av_buffer_unref(&g_hw_dev);
+        return -1;
+    }
+    g_dec->thread_count = 1;
+    g_dec->hw_device_ctx = av_buffer_ref(g_hw_dev);
+    g_dec->get_format = get_vaapi_fmt;
+    if (avcodec_open2(g_dec, codec, NULL) < 0) {
+        avcodec_free_context(&g_dec);
+        av_buffer_unref(&g_hw_dev);
+        return -1;
+    }
+    return 0;
+}
+
+static int open_sw_decoder(const AVCodec *codec, AVStream *st) {
+    if (!g_shm) return -1;
+    g_dec = avcodec_alloc_context3(codec);
+    if (!g_dec) return -1;
+    if (avcodec_parameters_to_context(g_dec, st->codecpar) < 0) {
+        avcodec_free_context(&g_dec);
+        return -1;
+    }
+    // Auto multi-threaded full-quality decode for software fallback
+    g_dec->thread_count = 0;
+    if (avcodec_open2(g_dec, codec, NULL) < 0) {
+        avcodec_free_context(&g_dec);
+        return -1;
+    }
+    g_use_shm = 1;
+    return 0;
+}
+
+static int ensure_shm_buffer(int w, int h) {
+    size_t stride = (size_t)w * 4;
+    size_t need = stride * (size_t)h;
+    if (g_shm_buf && g_shm_size == need) return 0;
+    if (g_shm_buf) { wl_buffer_destroy(g_shm_buf); g_shm_buf = NULL; }
+    if (g_shm_pool) { wl_shm_pool_destroy(g_shm_pool); g_shm_pool = NULL; }
+    if (g_shm_ptr && g_shm_ptr != MAP_FAILED) { munmap(g_shm_ptr, g_shm_size); g_shm_ptr = NULL; }
+    if (g_shm_fd >= 0) { close(g_shm_fd); g_shm_fd = -1; }
+    g_shm_fd = memfd_create("purrallax-vid-shm", MFD_CLOEXEC);
+    if (g_shm_fd < 0) return -1;
+    if (ftruncate(g_shm_fd, (off_t)need) < 0) { close(g_shm_fd); g_shm_fd = -1; return -1; }
+    g_shm_ptr = (uint8_t *)mmap(NULL, need, PROT_READ | PROT_WRITE, MAP_SHARED, g_shm_fd, 0);
+    if (g_shm_ptr == MAP_FAILED) { g_shm_ptr = NULL; close(g_shm_fd); g_shm_fd = -1; return -1; }
+    g_shm_size = need;
+    g_shm_pool = wl_shm_create_pool(g_shm, g_shm_fd, (int32_t)need);
+    g_shm_buf = wl_shm_pool_create_buffer(g_shm_pool, 0, w, h, (int32_t)stride, WL_SHM_FORMAT_XRGB8888);
+    return g_shm_buf ? 0 : -1;
+}
+
 int32_t purr_dmabuf_init(const char *video_path) {
-    signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
+    signal(SIGINT, on_sig);
     read_display_conf();
     memset(g_ring, 0, sizeof(g_ring));
     for (int i = 0; i < RING_SIZE; i++) {
@@ -354,8 +460,7 @@ int32_t purr_dmabuf_init(const char *video_path) {
     wl_display_roundtrip(g_wl);
     wl_registry_destroy(reg);
 
-    if (!g_comp || !g_dmabuf || (!g_layer_shell && !g_xdg_base)) return -2;
-    if (!g_nv12_seen) return -3;
+    if (!g_comp || (!g_dmabuf && !g_shm) || (!g_layer_shell && !g_xdg_base)) return -2;
 
     if (avformat_open_input(&g_fmt, video_path, NULL, NULL) < 0) return -4;
     if (avformat_find_stream_info(g_fmt, NULL) < 0) return -5;
@@ -373,27 +478,10 @@ int32_t purr_dmabuf_init(const char *video_path) {
     g_src_fps = (fps >= 1.0 && fps <= 240.0) ? fps : 30.0;
     g_next_due_ns = 0;
 
-    int found_va = 0;
-    for (int i = 0;; i++) {
-        const AVCodecHWConfig *cfg = avcodec_get_hw_config(codec, i);
-        if (!cfg) break;
-        if ((cfg->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) &&
-            cfg->device_type == AV_HWDEVICE_TYPE_VAAPI) {
-            g_hw_pix_fmt = cfg->pix_fmt;
-            found_va = 1;
-            break;
-        }
+    g_use_shm = 0;
+    if (try_open_vaapi(codec, st) != 0) {
+        if (open_sw_decoder(codec, st) != 0) return -10;
     }
-    if (!found_va) return -7;
-
-    g_dec = avcodec_alloc_context3(codec);
-    if (!g_dec) return -8;
-    if (avcodec_parameters_to_context(g_dec, st->codecpar) < 0) return -9;
-    g_dec->thread_count = 1;
-    if (av_hwdevice_ctx_create(&g_hw_dev, AV_HWDEVICE_TYPE_VAAPI, "/dev/dri/renderD128", NULL, 0) < 0) return -10;
-    g_dec->hw_device_ctx = av_buffer_ref(g_hw_dev);
-    g_dec->get_format = get_vaapi_fmt;
-    if (avcodec_open2(g_dec, codec, NULL) < 0) return -11;
 
     g_pkt = av_packet_alloc();
     g_tmp_frame = av_frame_alloc();
@@ -495,7 +583,51 @@ int32_t purr_dmabuf_present_next(void) {
         }
         av_packet_unref(g_pkt);
     }
-    if (!got || g_tmp_frame->format != AV_PIX_FMT_VAAPI) return -3;
+    if (!got) return -3;
+
+    if (g_use_shm) {
+        int fw = g_tmp_frame->width;
+        int fh = g_tmp_frame->height;
+        if (fw <= 0 || fh <= 0 || ensure_shm_buffer(fw, fh) != 0) {
+            av_frame_unref(g_tmp_frame);
+            return -4;
+        }
+        if (!g_sws || g_sws_w != fw || g_sws_h != fh || g_sws_fmt != g_tmp_frame->format) {
+            if (g_sws) sws_freeContext(g_sws);
+            g_sws = sws_getContext(fw, fh, (enum AVPixelFormat)g_tmp_frame->format,
+                                   fw, fh, AV_PIX_FMT_BGRA, SWS_BICUBIC, NULL, NULL, NULL);
+            g_sws_w = fw; g_sws_h = fh; g_sws_fmt = g_tmp_frame->format;
+        }
+        if (!g_sws) { av_frame_unref(g_tmp_frame); return -4; }
+        uint8_t *dst_data[4] = { g_shm_ptr, NULL, NULL, NULL };
+        int dst_lines[4] = { fw * 4, 0, 0, 0 };
+        sws_scale(g_sws, (const uint8_t *const *)g_tmp_frame->data, g_tmp_frame->linesize,
+                  0, fh, dst_data, dst_lines);
+        av_frame_unref(g_tmp_frame);
+
+        for (int ti = 0; ti < g_num_targets; ti++) {
+            TargetSurf *t = &g_targets[ti];
+            wl_surface_attach(t->surf, g_shm_buf, 0, 0);
+            apply_viewport(t);
+            wl_surface_damage_buffer(t->surf, 0, 0, fw, fh);
+            if (!t->frame_cb_pending) {
+                struct wl_callback *cb = wl_surface_frame(t->surf);
+                wl_callback_add_listener(cb, &g_frame_l, t);
+                t->frame_cb_pending = 1;
+            }
+            wl_surface_commit(t->surf);
+        }
+        wl_display_flush(g_wl);
+        g_frames++;
+
+        int64_t iv = frame_interval_ns();
+        int64_t after = mono_ns();
+        if (g_next_due_ns == 0 || (after - g_next_due_ns) > (iv * 2)) g_next_due_ns = after + iv;
+        else g_next_due_ns += iv;
+        return 0;
+    }
+
+    if (g_tmp_frame->format != AV_PIX_FMT_VAAPI) return -3;
 
     AVHWDeviceContext *hwctx = (AVHWDeviceContext *)g_hw_dev->data;
     AVVAAPIDeviceContext *vactx = (AVVAAPIDeviceContext *)hwctx->hwctx;
@@ -639,7 +771,11 @@ int32_t purr_dmabuf_wait(int32_t timeout_ms) {
             if (strncmp(line, "quit", 4) == 0) return -2;
             if (strncmp(line, "fps ", 4) == 0) {
                 int f = atoi(line + 4);
-                if (f >= 15 && f <= 240) {
+                if (f == 0) {
+                    g_live_fps = 0;
+                    g_cap_fps = 0;
+                    g_next_due_ns = mono_ns();
+                } else if (f >= 15 && f <= 240) {
                     g_live_fps = f;
                     g_cap_fps = f;
                     g_next_due_ns = mono_ns();
@@ -680,7 +816,13 @@ void purr_dmabuf_shutdown(void) {
     g_num_outs = 0;
     if (g_layer_shell) { zwlr_layer_shell_v1_destroy(g_layer_shell); g_layer_shell = NULL; }
     if (g_xdg_base) { xdg_wm_base_destroy(g_xdg_base); g_xdg_base = NULL; }
+    if (g_sws) { sws_freeContext(g_sws); g_sws = NULL; }
+    if (g_shm_buf) { wl_buffer_destroy(g_shm_buf); g_shm_buf = NULL; }
+    if (g_shm_pool) { wl_shm_pool_destroy(g_shm_pool); g_shm_pool = NULL; }
+    if (g_shm_ptr && g_shm_ptr != MAP_FAILED) { munmap(g_shm_ptr, g_shm_size); g_shm_ptr = NULL; }
+    if (g_shm_fd >= 0) { close(g_shm_fd); g_shm_fd = -1; }
     if (g_dmabuf) { zwp_linux_dmabuf_v1_destroy(g_dmabuf); g_dmabuf = NULL; }
+    if (g_shm) { wl_shm_destroy(g_shm); g_shm = NULL; }
     if (g_comp) { wl_compositor_destroy(g_comp); g_comp = NULL; }
     if (g_wl) { wl_display_disconnect(g_wl); g_wl = NULL; }
 }

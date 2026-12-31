@@ -38,7 +38,7 @@ fn default_cfg() -> RuntimeCfg {
     RuntimeCfg {
         depth_pct: 45
         speed_pct: 30
-        max_fps: 60
+        max_fps: 0
         fit_mode: 0
         policy_fullscreen: true
         policy_occluded: true
@@ -305,7 +305,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError
                         cfg.speed_pct = parse_u32_clamped(parts[2], 0, 100, 30)
                         fwd = "speed ${cfg.speed_pct}\n"
                     } else if ckey == "fps" {
-                        cfg.max_fps = parse_u32_clamped(parts[2], 15, 240, 60)
+                        let raw_fps = std.num.parse_u64(parts[2]) catch {
+                            std.Malformed => 0
+                            std.Overflow => 0
+                        }
+                        cfg.max_fps = if raw_fps == 0 { 0 } else if raw_fps > 240 { 240 } else { raw_fps.to_u32() }
                         fwd = "fps ${cfg.max_fps}\n"
                     } else if ckey == "fit" {
                         let fv = parts[2]

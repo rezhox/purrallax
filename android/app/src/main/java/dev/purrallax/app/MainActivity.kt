@@ -1527,7 +1527,7 @@ class MainActivity : Activity() {
                 typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
                 setPadding(0, 0, 0, dp(10))
             })
-            val cur = prefs.getString("fps_cap", "24") ?: "24"
+            val cur = prefs.getString("fps_cap", "Auto") ?: "Auto"
             addView(segmented(listOf("24" to "24", "30" to "30", "60" to "60", "Auto" to "Auto"), cur) {
                 prefs.edit().putString("fps_cap", it).apply()
             })

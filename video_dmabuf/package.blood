@@ -17,6 +17,7 @@ Package {
                 "avformat",
                 "avcodec",
                 "avutil",
+                "swscale",
                 "va-drm",
                 "va",
                 "drm",

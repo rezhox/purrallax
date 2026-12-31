@@ -236,12 +236,15 @@ class PurrallaxWallpaperService : WallpaperService() {
                 var renderedFirst = false
                 while (singleFrameOnly || running.get()) {
                     if (!singleFrameOnly && renderedFirst && shouldPauseForBattery()) break
-                    val fpsCapStr = prefs.getString("fps_cap", "24") ?: "24"
-                    val baseCap = if (fpsCapStr == "Auto") 120 else (fpsCapStr.toIntOrNull() ?: 24)
+                    val fpsCapStr = prefs.getString("fps_cap", "Auto") ?: "Auto"
+                    val baseCap = if (fpsCapStr == "Auto") 0 else (fpsCapStr.toIntOrNull() ?: 0)
                     val ecoMode = prefs.getBoolean("eco_mode", false)
-                    val fpsCap = if (ecoMode) minOf(baseCap, 15) else baseCap
-                    val minFrameNs = 1_000_000_000L / fpsCap.coerceIn(12, 240)
-                    val outWaitUs = if (fpsCap <= 30) 25_000L else 6_000L
+                    val fpsCap = when {
+                        ecoMode && (baseCap == 0 || baseCap > 15) -> 15
+                        else -> baseCap
+                    }
+                    val minFrameNs = if (fpsCap <= 0) 0L else 1_000_000_000L / fpsCap.coerceIn(12, 240)
+                    val outWaitUs = if (fpsCap in 1..30) 25_000L else 6_000L
 
                     if (!inputEos) {
                         val inIdx = codec.dequeueInputBuffer(0L)

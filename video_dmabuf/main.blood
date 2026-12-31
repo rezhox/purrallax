@@ -18,13 +18,13 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError
     let path = args[0]
     let max_fps = if args.len() > 1 {
         std.num.parse_u64(args[1]) catch {
-            std.Malformed => 30
-            std.Overflow => 30
+            std.Malformed => 0
+            std.Overflow => 0
         }
     } else {
-        30
+        0
     }
-    let frame_ms: i32 = if max_fps == 0 { 33 } else { (1000 / max_fps).to_i32() }
+    let frame_ms: i32 = if max_fps == 0 { 0 } else { (1000 / max_fps).to_i32() }
 
     provide { Dmabuf } {
         let sk = provide { std.mem.Arena } {

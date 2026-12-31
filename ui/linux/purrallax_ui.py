@@ -789,7 +789,7 @@ def load_config() -> dict:
         "fit": "Fill",
         "arrangement": "Per display",
         "display_idx": -1,
-        "fps_cap": "60",
+        "fps_cap": "Auto",
         "pause_fullscreen": True,
         "pause_covered": True,
         "pause_battery": True,
@@ -1568,7 +1568,7 @@ class PurrallaxApp(Adw.Application):
         local_dir = DAEMON_CWD / "active_pack"
         local_dir.mkdir(parents=True, exist_ok=True)
         play_path = self._maybe_downscale_1080p(media, local_dir) if kind == "video" else media
-        fps_num = "60" if self.cfg.get("fps_cap") == "Auto" else str(self.cfg.get("fps_cap", "60"))
+        fps_num = "0" if self.cfg.get("fps_cap") == "Auto" else str(self.cfg.get("fps_cap", "0"))
         fit_val = str(self.cfg.get("fit", "Fill")).lower()
         disp_idx = int(self.cfg.get("display_idx", -1))
         arr = self._arrange_key()
@@ -1957,7 +1957,7 @@ class PurrallaxApp(Adw.Application):
             kind = "static"
             cmd = f"set static {media_arg}"
 
-        fps_num = "120" if self.cfg.get("fps_cap") == "Auto" else str(self.cfg.get("fps_cap", "60"))
+        fps_num = "0" if self.cfg.get("fps_cap") == "Auto" else str(self.cfg.get("fps_cap", "0"))
         send_ipc(f"config depth {int(self.cfg.get('depth', 45))}")
         send_ipc(f"config speed {int(self.cfg.get('speed', 30))}")
         send_ipc(f"config fit {str(self.cfg.get('fit', 'Fill')).lower()}")
@@ -2842,7 +2842,7 @@ class PurrallaxApp(Adw.Application):
     def _on_fps(self, val: str) -> None:
         self.cfg["fps_cap"] = val
         save_config(self.cfg)
-        fps_num = "120" if val == "Auto" else val
+        fps_num = "0" if val == "Auto" else val
         ok, _ = send_ipc(f"config fps {fps_num}")
         if ok:
             self.toast(f"Frame rate cap: {val}")

@@ -296,7 +296,7 @@ int main(int argc, char **argv) {
     }
     const char *path = argv[1];
     int fit_mode = 0;       /* 0=fill, 1=fit, 2=center */
-    int cap_fps = 60;
+    int cap_fps = 0;
     int display_idx = -1;
     int span = 0;
 
@@ -396,7 +396,7 @@ int main(int argc, char **argv) {
 
     double tb = av_q2d(st->time_base);
     double base_pts = -1.0, base_wall = 0.0, last_render = -1.0;
-    double interval = (cap_fps > 0) ? (1.0 / (double)cap_fps) : (1.0 / 60.0);
+    double interval = (cap_fps > 0) ? (1.0 / (double)cap_fps) : 0.0;
 
     while (!g_stop) {
         while (XPending(dpy)) {
