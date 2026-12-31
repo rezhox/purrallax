@@ -142,7 +142,7 @@ static volatile LONG g_stop = 0;
 static volatile LONG g_reattach = 0;
 static int g_rebuilding = 0;
 static int g_tray_only = 0;
-static int g_cap_fps = 60;
+static int g_cap_fps = 0; /* 0 = uncapped native FPS */
 static int g_mode = 0;            /* 0 cover, 1 contain, 2 center */
 static int g_display_idx = -1;
 static int g_arrangement_idx = 0; /* 0 per display, 1 span, 2 duplicate */
@@ -223,8 +223,8 @@ static void load_config(void) {
     GetPrivateProfileStringW(PURR_CFG_SECTION, L"video", L"", g_video, ARRAYSIZE(g_video), g_cfg_path);
     GetPrivateProfileStringW(PURR_CFG_SECTION, L"library", g_library, g_library, ARRAYSIZE(g_library), g_cfg_path);
     GetPrivateProfileStringW(PURR_CFG_SECTION, L"orig_wallpaper", L"", g_orig_wallpaper, ARRAYSIZE(g_orig_wallpaper), g_cfg_path);
-    g_cap_fps = GetPrivateProfileIntW(PURR_CFG_SECTION, L"fps", 60, g_cfg_path);
-    if (g_cap_fps < 0 || g_cap_fps > 240) g_cap_fps = 60;
+    g_cap_fps = GetPrivateProfileIntW(PURR_CFG_SECTION, L"fps", 0, g_cfg_path);
+    if (g_cap_fps < 0 || g_cap_fps > 240) g_cap_fps = 0;
     g_mode = GetPrivateProfileIntW(PURR_CFG_SECTION, L"mode", 0, g_cfg_path);
     if (g_mode < 0 || g_mode > 2) g_mode = 0;
     g_display_idx = GetPrivateProfileIntW(PURR_CFG_SECTION, L"display_idx", -1, g_cfg_path);

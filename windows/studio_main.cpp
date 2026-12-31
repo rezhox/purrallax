@@ -32,7 +32,7 @@ static wchar_t g_exe_dir[MAX_PATH] = {};
 static wchar_t g_cfg_path[MAX_PATH] = {};
 static wchar_t g_active_media[MAX_PATH * 4] = {};
 static wchar_t g_library_dir[MAX_PATH * 4] = {};
-static int g_paused = 0, g_fit = 0, g_display = -1, g_arrange = 0, g_fps = 60;
+static int g_paused = 0, g_fit = 0, g_display = -1, g_arrange = 0, g_fps = 0;
 static int g_autostart = 0, g_pfs = 1, g_pcov = 1, g_pbat = 1, g_plock = 0, g_sfb = 1, g_ds1080 = 0;
 static int g_depth = 45, g_speed = 30;
 static int g_preview_sent = -1;

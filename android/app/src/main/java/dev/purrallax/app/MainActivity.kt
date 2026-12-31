@@ -100,6 +100,7 @@ class MainActivity : Activity() {
     private var selectedFile: File? = null
     private var heroVideoView: VideoView? = null
     private var pendingApplyUri: String? = null
+    private var prevAppliedUri: String? = null
     private var awaitingPickerResult = false
 
     private var commKind = "all"
@@ -169,7 +170,10 @@ class MainActivity : Activity() {
                 background = rounded(Color.parseColor("#1FFFFFFF"), 999)
                 setPadding(dp(14), dp(7), dp(14), dp(7))
                 attachPressScale(this)
-                setOnClickListener { openVideoPicker() }
+                setOnClickListener {
+                    if (currentTab == "community") openCommunityUpload()
+                    else openVideoPicker()
+                }
             }
             addView(headerAddBtn)
         }
@@ -402,6 +406,15 @@ class MainActivity : Activity() {
         switchTab("library")
     }
 
+    private fun openCommunityUpload() {
+        val url = "https://github.com/rezhox/purrallax-wallpapers/issues/new?template=submit-wallpaper.yml"
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        } catch (_: Exception) {
+            Toast.makeText(this, "No browser available to open GitHub", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     private fun openVideoPicker() {
         startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
@@ -500,9 +513,9 @@ class MainActivity : Activity() {
         super.onResume()
         val fromPicker = awaitingPickerResult
         awaitingPickerResult = false
-        syncAppliedStatus(showToast = fromPicker)
+        syncAppliedStatus(showToast = fromPicker, fromCancel = false)
         // Re-check shortly after return: some OEM skins commit wallpaperInfo asynchronously
-        ui.postDelayed({ syncAppliedStatus(showToast = false) }, 350L)
+        ui.postDelayed({ syncAppliedStatus(showToast = false, fromCancel = false) }, 350L)
         if (currentTab == "library") {
             heroVideoView?.let { v ->
                 try { v.start() } catch (_: Exception) {}
@@ -526,31 +539,47 @@ class MainActivity : Activity() {
     private var lastKnownActive: Boolean? = null
     private var lastKnownAppliedUri: String? = null
 
-    private fun syncAppliedStatus(showToast: Boolean) {
+    private fun syncAppliedStatus(showToast: Boolean, fromCancel: Boolean = false) {
         val active = isPurrallaxActive()
         val pending = pendingApplyUri
         var changed = false
         if (active) {
-            val chosen = pending?.takeIf { it.isNotBlank() }
-                ?: prefs.getString("applied_uri", null)?.takeIf { it.isNotBlank() }
-                ?: prefs.getString("video_uri", null)?.takeIf { it.isNotBlank() }
-            if (!chosen.isNullOrBlank() && prefs.getString("applied_uri", null) != chosen) {
-                prefs.edit().putString("applied_uri", chosen).putString("video_uri", chosen).apply()
-                changed = true
-            }
-            if (!pending.isNullOrBlank()) {
+            if (!pending.isNullOrBlank() && fromCancel) {
+                // User cancelled while switching to a different wallpaper — restore previous video_uri
+                val restore = prevAppliedUri
+                if (!restore.isNullOrBlank()) {
+                    prefs.edit().putString("video_uri", restore).putString("applied_uri", restore).apply()
+                }
                 pendingApplyUri = null
-                if (showToast) Toast.makeText(this, "Wallpaper applied", Toast.LENGTH_SHORT).show()
+                prevAppliedUri = null
+                if (showToast) Toast.makeText(this, "Cancelled — kept previous wallpaper", Toast.LENGTH_SHORT).show()
                 changed = true
+            } else {
+                val chosen = pending?.takeIf { it.isNotBlank() }
+                    ?: prefs.getString("applied_uri", null)?.takeIf { it.isNotBlank() }
+                    ?: prefs.getString("video_uri", null)?.takeIf { it.isNotBlank() }
+                if (!chosen.isNullOrBlank() && prefs.getString("applied_uri", null) != chosen) {
+                    prefs.edit().putString("applied_uri", chosen).putString("video_uri", chosen).apply()
+                    changed = true
+                }
+                if (!pending.isNullOrBlank()) {
+                    pendingApplyUri = null
+                    prevAppliedUri = null
+                    if (showToast) Toast.makeText(this, "Wallpaper applied", Toast.LENGTH_SHORT).show()
+                    changed = true
+                }
             }
         } else {
             if (!prefs.getString("applied_uri", null).isNullOrBlank()) {
                 prefs.edit().remove("applied_uri").apply()
                 changed = true
             }
-            if (!pending.isNullOrBlank() && showToast) {
+            if (!pending.isNullOrBlank() && (showToast || fromCancel)) {
+                val restore = prevAppliedUri
+                if (!restore.isNullOrBlank()) prefs.edit().putString("video_uri", restore).apply()
                 pendingApplyUri = null
-                Toast.makeText(this, "Not applied — live wallpaper was not set", Toast.LENGTH_SHORT).show()
+                prevAppliedUri = null
+                if (showToast) Toast.makeText(this, "Not applied — live wallpaper was not set", Toast.LENGTH_SHORT).show()
                 changed = true
             }
         }
@@ -587,7 +616,17 @@ class MainActivity : Activity() {
             "community" -> "Community"
             else -> "Settings"
         }
-        headerAddBtn.visibility = if (tab == "library") View.VISIBLE else View.GONE
+        when (tab) {
+            "library" -> {
+                headerAddBtn.text = "+ Add"
+                headerAddBtn.visibility = View.VISIBLE
+            }
+            "community" -> {
+                headerAddBtn.text = "Upload"
+                headerAddBtn.visibility = View.VISIBLE
+            }
+            else -> headerAddBtn.visibility = View.GONE
+        }
         for ((k, pair) in navItems) {
             val active = k == tab
             val (_, iconLabel) = pair
@@ -897,7 +936,7 @@ class MainActivity : Activity() {
         return h > w * 1.15f
     }
 
-    private fun thumbMaxDim(): Int = if (prefs.getBoolean("low_memory_mode", true)) 384 else 640
+    private fun thumbMaxDim(): Int = if (prefs.getBoolean("low_memory_mode", false)) 384 else 640
 
     private fun decodeSampledBytes(bytes: ByteArray, maxDim: Int): Bitmap? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -908,7 +947,7 @@ class MainActivity : Activity() {
         }
         val opts = BitmapFactory.Options().apply {
             inSampleSize = sample
-            inPreferredConfig = if (prefs.getBoolean("low_memory_mode", true)) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888
+            inPreferredConfig = if (prefs.getBoolean("low_memory_mode", false)) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888
         }
         return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
     }
@@ -922,7 +961,7 @@ class MainActivity : Activity() {
         }
         val opts = BitmapFactory.Options().apply {
             inSampleSize = sample
-            inPreferredConfig = if (prefs.getBoolean("low_memory_mode", true)) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888
+            inPreferredConfig = if (prefs.getBoolean("low_memory_mode", false)) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888
         }
         return BitmapFactory.decodeFile(path, opts)
     }
@@ -952,15 +991,12 @@ class MainActivity : Activity() {
     }
 
     private fun applyWallpaperUri(uri: String) {
-        prefs.edit().putString("video_uri", uri).apply()
-        if (isPurrallaxActive()) {
-            prefs.edit().putString("applied_uri", uri).apply()
-            Toast.makeText(this, "Wallpaper applied", Toast.LENGTH_SHORT).show()
-            renderLibrary()
-            return
-        }
+        // Always open the system Live Wallpaper Picker so the user can preview & confirm
+        // before replacing an already active wallpaper.
+        prevAppliedUri = prefs.getString("applied_uri", null)
         pendingApplyUri = uri
         awaitingPickerResult = true
+        prefs.edit().putString("video_uri", uri).apply()
         try {
             startActivityForResult(
                 Intent(WallpaperManager.ACTION_CHANGE_LIVE_WALLPAPER).apply {
@@ -972,8 +1008,11 @@ class MainActivity : Activity() {
                 REQ_SET_WALLPAPER,
             )
         } catch (_: Exception) {
+            val restore = prevAppliedUri
+            if (!restore.isNullOrBlank()) prefs.edit().putString("video_uri", restore).apply()
             awaitingPickerResult = false
             pendingApplyUri = null
+            prevAppliedUri = null
             Toast.makeText(this, "Live wallpaper picker unavailable", Toast.LENGTH_SHORT).show()
         }
     }
@@ -1513,7 +1552,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             background = rounded(SURFACE, 16)
         }
-        card.addView(toggleRow("Pause on battery saver", "pause_battery", true))
+        card.addView(toggleRow("Pause on battery saver", "pause_battery", false))
         card.addView(divider())
         card.addView(toggleRow("Eco frame skip (15 fps cap)", "eco_mode", false))
         card.addView(divider())
@@ -1540,7 +1579,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             background = rounded(SURFACE, 16)
         }
-        perfCard.addView(toggleRow("Low-memory mode", "low_memory_mode", true))
+        perfCard.addView(toggleRow("Low-memory mode", "low_memory_mode", false))
         content.addView(perfCard)
 
         content.addView(sectionLabel("STORAGE"))
@@ -1588,7 +1627,8 @@ class MainActivity : Activity() {
             importLocalVideoToLibrary(uri)
         } else if (requestCode == REQ_SET_WALLPAPER) {
             awaitingPickerResult = false
-            syncAppliedStatus(showToast = true)
+            val cancelled = (resultCode == RESULT_CANCELED)
+            syncAppliedStatus(showToast = true, fromCancel = cancelled)
         }
     }
 
@@ -1651,7 +1691,7 @@ class MainActivity : Activity() {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (prefs.getBoolean("low_memory_mode", true) &&
+        if (prefs.getBoolean("low_memory_mode", false) &&
             (level >= TRIM_MEMORY_UI_HIDDEN || level >= TRIM_MEMORY_RUNNING_LOW)
         ) {
             thumbCache.evictAll()

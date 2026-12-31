@@ -78,7 +78,7 @@ class PurrallaxWallpaperService : WallpaperService() {
         private fun shouldPauseForBattery(): Boolean {
             // Never freeze the Live Wallpaper Picker preview — always play live in preview!
             if (isPreview) return false
-            return prefs.getBoolean("pause_battery", true) &&
+            return prefs.getBoolean("pause_battery", false) &&
                 powerManager.isPowerSaveMode &&
                 !isCharging()
         }
