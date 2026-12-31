@@ -1137,6 +1137,8 @@ class PurrallaxApp(Adw.Application):
         self._comm_hover_idx: int = 0
         self._comm_hover_frames: list[Gdk.Texture] = []
         self._comm_hover_pic: Gtk.Picture | None = None
+        self._switches: dict[str, Gtk.Switch] = {}
+        self._busy_1080p = False
         self.win: Adw.ApplicationWindow | None = None
         self.toasts: Adw.ToastOverlay | None = None
 
@@ -1189,6 +1191,27 @@ class PurrallaxApp(Adw.Application):
 
         outer.append(right)
 
+        # Compact non-blocking background-task pill (e.g. 4K -> 1080p transcode)
+        self.busy_pill = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.busy_pill.add_css_class("purr-card")
+        self.busy_pill.set_halign(Gtk.Align.CENTER)
+        self.busy_pill.set_valign(Gtk.Align.END)
+        self.busy_pill.set_margin_bottom(24)
+        self.busy_pill.set_can_target(False)
+        busy_in = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        busy_in.set_margin_top(10)
+        busy_in.set_margin_bottom(10)
+        busy_in.set_margin_start(14)
+        busy_in.set_margin_end(16)
+        self.busy_loader = PurrallaxLogoLoader(size=22, animate=True)
+        self.busy_label = Gtk.Label(label="Processing…")
+        self.busy_label.add_css_class("purr-item-title")
+        busy_in.append(self.busy_loader)
+        busy_in.append(self.busy_label)
+        self.busy_pill.append(busy_in)
+        self.busy_pill.set_visible(False)
+        overlay.add_overlay(self.busy_pill)
+
         # Brief animated logo splash on app launch (fades out cleanly once Library loads)
         self.launch_splash = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         self.launch_splash.add_css_class("purr-splash")
@@ -1231,8 +1254,65 @@ class PurrallaxApp(Adw.Application):
 
         GLib.timeout_add(280, finish_launch)
 
+    def _set_busy_status(self, active: bool, text: str = "Processing…") -> None:
+        if not hasattr(self, "busy_pill"):
+            return
+        self.busy_label.set_label(text)
+        self.busy_pill.set_visible(active)
+        if active:
+            self.busy_loader.start()
+        else:
+            self.busy_loader.stop()
+
+    def _active_wallpaper_item(self) -> dict | None:
+        lm = self.cfg.get("last_media", "")
+        if lm:
+            mp = Path(lm)
+            if mp.is_file():
+                ld = self.cfg.get("last_depth", "")
+                lk = self.cfg.get("last_kind") or ("video" if mp.suffix.lower() in VIDEO_EXTS else "static")
+                return {
+                    "title": mp.stem,
+                    "media": mp,
+                    "depth": Path(ld) if ld and Path(ld).is_file() else None,
+                    "kind": lk,
+                }
+        return None
+
+    def _reapply_active_async(self, label: str, done_toast: str) -> None:
+        item = self._active_wallpaper_item()
+        if not item:
+            return
+        if self._busy_1080p:
+            return
+        self._busy_1080p = True
+        sw = self._switches.get("downscale_1080p")
+        if sw is not None:
+            sw.set_sensitive(False)
+        self._set_busy_status(True, label)
+
+        def worker() -> None:
+            ok, msg = self._apply_item_headless(item)
+
+            def finish() -> bool:
+                self._busy_1080p = False
+                if sw is not None:
+                    sw.set_sensitive(True)
+                self._set_busy_status(False)
+                if ok and not msg.startswith("err"):
+                    self.toast(done_toast)
+                elif msg:
+                    self.toast(msg)
+                return False
+
+            GLib.idle_add(finish)
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def _on_window_close(self, _win: Adw.ApplicationWindow) -> bool:
         self._preview.shutdown()
+        if hasattr(self, "busy_loader"):
+            self.busy_loader.stop()
         if hasattr(self, "launch_loader"):
             self.launch_loader.stop()
         if hasattr(self, "comm_loader"):
@@ -2984,6 +3064,7 @@ class PurrallaxApp(Adw.Application):
             sw.set_active(bool(self.cfg.get(key, True)))
             sw.set_valign(Gtk.Align.CENTER)
             sw.connect("state-set", lambda _s, state, k=key: self._save_toggle(k, state))
+            self._switches[key] = sw
             row.append(lb)
             row.append(sw)
             p_card.append(row)
@@ -3078,9 +3159,10 @@ class PurrallaxApp(Adw.Application):
         opt = "spanned" if (self._arrange_key() == "span" and int(self.cfg.get("display_idx", -1)) < 0) else "zoom"
         self._gsettings_set("org.gnome.desktop.background", "picture-options", opt)
         self._gsettings_set("org.gnome.desktop.screensaver", "picture-options", opt)
-        if self.selected:
-            self._apply_item_headless(self.selected)
-        self.toast(f"Arrangement: {val}")
+        if self._active_wallpaper_item():
+            self._reapply_active_async("Updating display arrangement…", f"Arrangement: {val}")
+        else:
+            self.toast(f"Arrangement: {val}")
 
     def _on_fps(self, val: str) -> None:
         self.cfg["fps_cap"] = val
@@ -3121,9 +3203,13 @@ class PurrallaxApp(Adw.Application):
             self.toast("Static wallpaper fallback on" if state else "Static wallpaper fallback off")
             return False
         if key == "downscale_1080p":
-            self.toast("1080p optimization enabled" if state else "1080p optimization disabled")
-            if self.selected and self.selected.get("kind") == "video":
-                self._apply_item_headless(self.selected)
+            active = self._active_wallpaper_item()
+            if active and active.get("kind") == "video":
+                label = "Optimizing active wallpaper to 1080p…" if state else "Switching back to original 4K video…"
+                done = "Applied optimized 1080p wallpaper" if state else "Restored original video"
+                self._reapply_active_async(label, done)
+            else:
+                self.toast("1080p optimization enabled" if state else "1080p optimization disabled")
             return False
         if key in ("translucent_bars", "dynamic_blur"):
             self._push_bars_ipc()

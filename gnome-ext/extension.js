@@ -96,10 +96,35 @@ export default class PurrallaxAnchorExtension extends Extension {
         this._createdId = global.display.connect('window-created', (_d, win) => {
             this._maybeAnchor(win);
         });
+        this._mapBeforeId = global.window_manager.connect('map', (_wm, actor) => {
+            const win = actor?.get_meta_window?.() ?? actor?.meta_window;
+            if (win && this._isWorker(win)) {
+                try {
+                    Main.wm.skipNextEffect(actor);
+                } catch (_e) {}
+                try {
+                    actor.opacity = 0;
+                    actor.set_reactive(false);
+                } catch (_e) {}
+                this._maybeAnchor(win);
+            }
+        });
+        this._destroyBeforeId = global.window_manager.connect('destroy', (_wm, actor) => {
+            const win = actor?.get_meta_window?.() ?? actor?.meta_window;
+            if (win && this._isWorker(win)) {
+                try {
+                    Main.wm.skipNextEffect(actor);
+                } catch (_e) {}
+            }
+        });
         this._mapId = global.window_manager.connect_after('map', (_wm, actor) => {
             const win = actor?.get_meta_window?.() ?? actor?.meta_window;
-            if (win)
+            if (win && this._isWorker(win)) {
+                try {
+                    Main.wm.skipNextEffect(actor);
+                } catch (_e) {}
                 this._maybeAnchor(win);
+            }
         });
         this._monitorsId = Main.layoutManager.connect('monitors-changed', () => {
             for (const win of this._entries.keys())
@@ -657,11 +682,11 @@ export default class PurrallaxAnchorExtension extends Extension {
             return null;
         };
 
-        const pushDockTarget = (content, contentParent, bg) => {
-            if (!content || !contentParent || !bg || seen.has(bg))
+        const pushDockTarget = (anchorChild, layerParent, bg, containerForRedirect = null) => {
+            if (!anchorChild || !layerParent || !bg || seen.has(bg))
                 return;
             seen.add(bg);
-            dockTargets.push({ content, contentParent, bg });
+            dockTargets.push({ anchorChild, layerParent, bg, containerForRedirect });
         };
 
         try {
@@ -675,15 +700,11 @@ export default class PurrallaxAnchorExtension extends Extension {
                     const slider = child._slider;
                     const cp = slider?.get_child?.();
                     const dash = cp?.get_children?.()?.find(c => c.get_name?.() === 'dash');
-                    if (dash && cp && dash._background) {
-                        pushDockTarget(dash, cp, dash._background);
-                    } else {
-                        const bg = findDashBg(child, 0);
-                        const bgParent = bg?.get_parent?.();
-                        const outer = bgParent?.get_parent?.();
-                        if (bg && bgParent && outer)
-                            pushDockTarget(bgParent, outer, bg);
-                    }
+                    const bg = dash?._background ?? findDashBg(child, 0);
+                    // Anchor directly inside Main.uiGroup below dashtodockContainer so
+                    // St.BoxLayout never pushes the blur pill sideways from the icons.
+                    if (bg)
+                        pushDockTarget(child, Main.uiGroup, bg, cp ?? null);
                 }
             }
         } catch (_e) {}
@@ -691,7 +712,7 @@ export default class PurrallaxAnchorExtension extends Extension {
         try {
             const ovDash = Main.overview?.dash;
             if (ovDash?._background && ovDash.get_parent?.())
-                pushDockTarget(ovDash, ovDash.get_parent(), ovDash._background);
+                pushDockTarget(ovDash, ovDash.get_parent(), ovDash._background, null);
         } catch (_e) {}
 
         return { panels, panelBoxes, dockTargets };
@@ -707,8 +728,8 @@ export default class PurrallaxAnchorExtension extends Extension {
                 } catch (_e) {}
             }
             try {
-                if (rec.savedRedirect !== null && rec.parent)
-                    rec.parent.offscreen_redirect = rec.savedRedirect;
+                if (rec.savedRedirect !== null && rec.redirectTarget)
+                    rec.redirectTarget.offscreen_redirect = rec.savedRedirect;
             } catch (_e) {}
             try {
                 rec.bd.remove_effect_by_name(BLUR_EFFECT_NAME);
@@ -729,7 +750,7 @@ export default class PurrallaxAnchorExtension extends Extension {
             const [bw, bh] = rec.bg.get_transformed_size();
             const [px, py] = rec.parent.get_transformed_position();
             const scale = St.ThemeContext.get_for_stage(global.stage).scale_factor || 1;
-            const visible = Boolean(rec.bg.mapped && bw > 2 && bh > 2);
+            const visible = Boolean(rec.bg.mapped && rec.anchor.visible && bw > 2 && bh > 2);
             if (!visible) {
                 if (rec.bd.visible)
                     rec.bd.visible = false;
@@ -741,8 +762,8 @@ export default class PurrallaxAnchorExtension extends Extension {
             const lh = bh / scale;
             rec.bd.set_position(Math.round(lx), Math.round(ly));
             rec.bd.set_size(Math.round(lw), Math.round(lh));
-            if (rec.bd.get_parent?.() === rec.parent && rec.bd.get_next_sibling?.() !== rec.content)
-                rec.parent.set_child_below_sibling(rec.bd, rec.content);
+            if (rec.bd.get_parent?.() === rec.parent && rec.bd.get_next_sibling?.() !== rec.anchor)
+                rec.parent.set_child_below_sibling(rec.bd, rec.anchor);
             const node = rec.bg.get_theme_node?.();
             let rad = 16;
             if (node) {
@@ -773,11 +794,11 @@ export default class PurrallaxAnchorExtension extends Extension {
     }
 
     _syncDockBackdrop(target, blur) {
-        const { content, contentParent, bg } = target;
-        if (!content || !contentParent || !bg || !this._dockBackdrops)
+        const { anchorChild, layerParent, bg, containerForRedirect } = target;
+        if (!anchorChild || !layerParent || !bg || !this._dockBackdrops)
             return;
         let rec = this._dockBackdrops.get(bg);
-        if (!rec || rec.bd.get_parent?.() !== contentParent) {
+        if (!rec || rec.bd.get_parent?.() !== layerParent) {
             if (rec) {
                 for (const [obj, id] of rec.sigs) {
                     try { obj.disconnect(id); } catch (_e) {}
@@ -785,22 +806,32 @@ export default class PurrallaxAnchorExtension extends Extension {
                 try { rec.bd.destroy(); } catch (_e) {}
             }
             let savedRedirect = null;
-            try {
-                if (contentParent.offscreen_redirect === Clutter.OffscreenRedirect.ALWAYS) {
-                    savedRedirect = Clutter.OffscreenRedirect.ALWAYS;
-                    contentParent.offscreen_redirect = Clutter.OffscreenRedirect.AUTOMATIC_FOR_OPACITY;
-                }
-            } catch (_e) {}
+            if (containerForRedirect) {
+                try {
+                    if (containerForRedirect.offscreen_redirect === Clutter.OffscreenRedirect.ALWAYS) {
+                        savedRedirect = Clutter.OffscreenRedirect.ALWAYS;
+                        containerForRedirect.offscreen_redirect = Clutter.OffscreenRedirect.AUTOMATIC_FOR_OPACITY;
+                    }
+                } catch (_e) {}
+            }
             const bd = new St.Widget({
                 name: 'purrallax-dock-blur',
                 reactive: false,
             });
             try {
-                contentParent.insert_child_below(bd, content);
+                layerParent.insert_child_below(bd, anchorChild);
             } catch (_e) {
-                contentParent.insert_child_at_index(bd, 0);
+                layerParent.insert_child_at_index(bd, 0);
             }
-            rec = { bd, content, parent: contentParent, bg, sigs: [], savedRedirect };
+            rec = {
+                bd,
+                anchor: anchorChild,
+                parent: layerParent,
+                redirectTarget: containerForRedirect,
+                bg,
+                sigs: [],
+                savedRedirect,
+            };
             const keepDockTransparent = () => {
                 if (!this._translucentBars && !this._dynamicBlur)
                     return;
@@ -825,8 +856,9 @@ export default class PurrallaxAnchorExtension extends Extension {
             };
             connectSafe(bg, 'style-changed', keepDockTransparent);
             connectSafe(bg, 'notify::allocation', () => this._updateDockBackdropGeometry(rec));
-            connectSafe(content, 'notify::allocation', () => this._updateDockBackdropGeometry(rec));
-            connectSafe(content, 'destroy', () => {
+            connectSafe(anchorChild, 'notify::allocation', () => this._updateDockBackdropGeometry(rec));
+            connectSafe(anchorChild, 'notify::visible', () => this._updateDockBackdropGeometry(rec));
+            connectSafe(anchorChild, 'destroy', () => {
                 this._dockBackdrops?.delete(bg);
                 for (const [o, id] of rec.sigs) {
                     try { o.disconnect(id); } catch (_e) {}
@@ -1397,6 +1429,8 @@ export default class PurrallaxAnchorExtension extends Extension {
         }
         for (const [obj, id] of [
             [global.display, this._createdId],
+            [global.window_manager, this._mapBeforeId],
+            [global.window_manager, this._destroyBeforeId],
             [global.window_manager, this._mapId],
             [Main.layoutManager, this._monitorsId],
             [Main.overview, this._overviewShowingId],
@@ -1412,6 +1446,8 @@ export default class PurrallaxAnchorExtension extends Extension {
             }
         }
         this._createdId = null;
+        this._mapBeforeId = null;
+        this._destroyBeforeId = null;
         this._mapId = null;
         this._monitorsId = null;
         this._overviewShowingId = null;
