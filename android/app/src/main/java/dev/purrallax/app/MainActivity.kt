@@ -100,7 +100,6 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        configureSystemBars()
 
         val overlay = FrameLayout(this).apply { setBackgroundColor(BG) }
         val root = FrameLayout(this).apply { setBackgroundColor(BG) }
@@ -217,6 +216,7 @@ class MainActivity : Activity() {
             val tv = TextView(this).apply {
                 text = label
                 textSize = 10.5f
+                gravity = Gravity.CENTER
                 typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
                 setPadding(0, dp(2), 0, 0)
             }
@@ -224,22 +224,22 @@ class MainActivity : Activity() {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
                 setPadding(dp(6), dp(8), dp(6), dp(8))
-                layoutParams = LinearLayout.LayoutParams(0, WRAP, 1f)
+                layoutParams = LinearLayout.LayoutParams(0, MATCH, 1f)
                 addView(icon, LinearLayout.LayoutParams(dp(18), dp(18)))
-                addView(tv)
+                addView(tv, LinearLayout.LayoutParams(WRAP, WRAP))
                 setOnClickListener { switchTab(key) }
             }
             tabRow.addView(item)
             items[key] = item to (icon to tv)
         }
         navItems = items
-        pillContent.addView(tabRow, FrameLayout.LayoutParams(MATCH, WRAP))
-        pillWrapper.addView(pillContent, FrameLayout.LayoutParams(MATCH, WRAP))
+        pillContent.addView(tabRow, FrameLayout.LayoutParams(MATCH, MATCH))
+        pillWrapper.addView(pillContent, FrameLayout.LayoutParams(MATCH, MATCH))
 
-        val pillLp = FrameLayout.LayoutParams(MATCH, WRAP, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
-            leftMargin = dp(24)
-            rightMargin = dp(24)
-            bottomMargin = dp(16)
+        val pillLp = FrameLayout.LayoutParams(MATCH, dp(64), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
+            leftMargin = dp(20)
+            rightMargin = dp(20)
+            bottomMargin = dp(14)
         }
         root.addView(pillWrapper, pillLp)
 
@@ -273,8 +273,8 @@ class MainActivity : Activity() {
             header.setPadding(dp(18) + leftInsetPx, dp(12) + topInsetPx, dp(18) + rightInsetPx, dp(12))
             content.setPadding(dp(16) + leftInsetPx, topInsetPx + dp(70), dp(16) + rightInsetPx, bottomInsetPx + dp(104))
             val lp = pillWrapper.layoutParams as FrameLayout.LayoutParams
-            lp.leftMargin = dp(24) + leftInsetPx
-            lp.rightMargin = dp(24) + rightInsetPx
+            lp.leftMargin = dp(20) + leftInsetPx
+            lp.rightMargin = dp(20) + rightInsetPx
             lp.bottomMargin = dp(14) + bottomInsetPx
             pillWrapper.layoutParams = lp
             refreshBlurs()
@@ -288,15 +288,19 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
             setBackgroundColor(BG)
+            elevation = dp(32).toFloat()
+            isClickable = true
+            isFocusable = true
             val loader = LogoLoaderView(this@MainActivity, dp(72), true)
-            addView(loader)
+            addView(loader, LinearLayout.LayoutParams(dp(72), dp(72)))
             addView(TextView(this@MainActivity).apply {
                 text = "Purrallax"
                 textSize = 16f
+                gravity = Gravity.CENTER
                 typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
                 setTextColor(FG)
                 setPadding(0, dp(12), 0, 0)
-            })
+            }, LinearLayout.LayoutParams(WRAP, WRAP))
             post { loader.start() }
             ui.postDelayed({
                 animate()
@@ -314,6 +318,7 @@ class MainActivity : Activity() {
         overlay.addView(splash, FrameLayout.LayoutParams(MATCH, MATCH))
 
         setContentView(overlay)
+        configureSystemBars()
         root.requestApplyInsets()
         syncAppliedStatus(showToast = false)
         switchTab("library")
@@ -374,16 +379,18 @@ class MainActivity : Activity() {
 
     private fun configureSystemBars() {
         @Suppress("DEPRECATION")
-        window.statusBarColor = BG
+        window.statusBarColor = Color.TRANSPARENT
         @Suppress("DEPRECATION")
-        window.navigationBarColor = SURFACE
+        window.navigationBarColor = Color.TRANSPARENT
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             window.setDecorFitsSystemWindows(false)
-            window.insetsController?.setSystemBarsAppearance(
-                0,
-                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
-                    WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
-            )
+            window.decorView.post {
+                window.insetsController?.setSystemBarsAppearance(
+                    0,
+                    WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                        WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
+                )
+            }
         }
     }
 
@@ -1304,8 +1311,8 @@ class MainActivity : Activity() {
                 textSize = 11f
                 typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
                 gravity = Gravity.CENTER
-                setPadding(dp(9), dp(6), dp(9), dp(6))
-                layoutParams = LinearLayout.LayoutParams(WRAP, WRAP)
+                setPadding(dp(8), dp(6), dp(8), dp(6))
+                layoutParams = LinearLayout.LayoutParams(0, WRAP, 1f)
                 attachPressScale(this)
                 setOnClickListener {
                     cur = value
