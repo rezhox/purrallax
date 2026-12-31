@@ -3,5 +3,5 @@
     "name": "Purrallax Wallpaper Anchor",
     "description": "Minimal GNOME Shell Wayland shim that anchors the Purrallax wallpaper surface behind desktop icons and the top bar. It also pauses video in fullscreen and hides the live surface in overview/workspace switches so the static frame shows. Required only because Mutter does not implement wlr-layer-shell.",
     "shell-version": ["48", "49", "50", "51"],
-    "version": 18
+    "version": 23
 }

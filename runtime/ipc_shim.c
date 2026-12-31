@@ -34,6 +34,11 @@ static void handle_sigchld(int sig) {
 }
 
 static void resolve_socket_path(char *out, size_t cap) {
+    const char *env_sock = getenv("PURR_SOCK");
+    if (env_sock && env_sock[0] != '\0') {
+        snprintf(out, cap, "%s", env_sock);
+        return;
+    }
     const char *xdg = getenv("XDG_RUNTIME_DIR");
     if (xdg && xdg[0] != '\0') {
         snprintf(out, cap, "%s/purrallax.sock", xdg);

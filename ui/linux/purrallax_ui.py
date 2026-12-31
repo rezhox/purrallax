@@ -51,6 +51,7 @@ ICONS = {
     "library": '<path d="M4 5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5Z" stroke="currentColor" stroke-width="1.6" fill="none"/><circle cx="9" cy="9" r="1.5" fill="currentColor"/><path d="m20 15-4.5-4.5L7 19" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
     "community": '<circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.6" fill="none"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18" stroke="currentColor" stroke-width="1.5" fill="none"/>',
     "settings": '<circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="1.6" fill="none"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" stroke="currentColor" stroke-width="1.4" fill="none"/>',
+    "widgets": '<rect x="3" y="3" width="8" height="8" rx="2" stroke="currentColor" stroke-width="1.6" fill="none"/><rect x="13" y="3" width="8" height="5" rx="1.5" stroke="currentColor" stroke-width="1.6" fill="none"/><rect x="13" y="10" width="8" height="11" rx="2" stroke="currentColor" stroke-width="1.6" fill="none"/><rect x="3" y="13" width="8" height="8" rx="2" stroke="currentColor" stroke-width="1.6" fill="none"/>',
     "plus": '<path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" fill="none"/>',
     "search": '<circle cx="11" cy="11" r="7" stroke="currentColor" stroke-width="1.6" fill="none"/><path d="m20 20-3.5-3.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" fill="none"/>',
 }
@@ -216,6 +217,21 @@ button.purr-secondary:disabled {
     opacity: 0.72;
 }
 
+button.purr-secondary:checked,
+button.purr-secondary.active {
+    background-color: #ffffff;
+    color: #131315;
+    border-color: #ffffff;
+    font-weight: 600;
+}
+
+button.purr-secondary:checked:hover,
+button.purr-secondary.active:hover {
+    background-color: #e6e6e8;
+    color: #131315;
+    border-color: #e6e6e8;
+}
+
 button.purr-danger {
     all: unset;
     background-color: transparent;
@@ -355,6 +371,32 @@ entry.purr-input:focus {
     border-radius: 8px;
 }
 
+.purr-card.purr-widget-row {
+    transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.purr-card.purr-widget-row:hover {
+    background-color: #222226;
+    border-color: #444749;
+}
+
+.purr-card.selected,
+.purr-card.purr-widget-row.selected {
+    border-color: #e5e1e4;
+}
+
+button.purr-row-hit,
+button.purr-row-hit:hover,
+button.purr-row-hit:active,
+button.purr-row-hit:focus {
+    all: unset;
+    background-color: transparent;
+    background-image: none;
+    box-shadow: none;
+    outline: none;
+    border: none;
+}
+
 .purr-row-sep {
     border-bottom: 1px solid #2a2a2c;
 }
@@ -375,6 +417,174 @@ entry.purr-input:focus {
     border-radius: 6px;
     padding: 6px 10px;
     box-shadow: none;
+}
+
+/* Widgets Manager */
+.purr-w-card {
+    background-color: #1b1b1d;
+    border: 1px solid #2a2a2c;
+    border-radius: 10px;
+    transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.purr-w-card:hover {
+    border-color: #444749;
+}
+
+.purr-w-card.selected {
+    border-color: #e5e1e4;
+    background-color: #202024;
+}
+
+.purr-w-preview {
+    background-color: #131316;
+    border: 1px solid #26262a;
+    border-radius: 8px;
+}
+
+.purr-w-dot {
+    min-width: 7px;
+    min-height: 7px;
+    border-radius: 99px;
+    background-color: #444749;
+}
+
+.purr-w-dot.on {
+    background-color: #7ee787;
+}
+
+.purr-w-chip {
+    background-color: #232327;
+    color: #c4c7c9;
+    border-radius: 5px;
+    padding: 2px 7px;
+    font-size: 11px;
+    font-weight: 500;
+}
+
+.purr-w-chip.warn {
+    background-color: #362919;
+    color: #f6c478;
+}
+
+button.purr-w-edit {
+    all: unset;
+    background-color: #201f21;
+    color: #e5e1e4;
+    border: 1px solid #353437;
+    border-radius: 6px;
+    padding: 7px 14px;
+    font-size: 12px;
+    font-weight: 500;
+    transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+button.purr-w-edit:hover {
+    background-color: #2a2a2c;
+    border-color: #4d4f52;
+}
+
+button.purr-w-edit:checked,
+button.purr-w-edit.active {
+    background-color: #7ab8ff;
+    color: #0e1116;
+    border-color: #7ab8ff;
+}
+
+.purr-w-anchor-pad {
+    background-color: #131315;
+    border: 1px solid #2a2a2c;
+    border-radius: 8px;
+    padding: 6px;
+}
+
+button.purr-w-anchor {
+    all: unset;
+    min-width: 28px;
+    min-height: 22px;
+    border-radius: 4px;
+    background-color: #1d1d21;
+    border: 1px solid #2d2d33;
+    color: #8e9193;
+    font-size: 10px;
+    font-weight: 600;
+    transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+button.purr-w-anchor:hover {
+    background-color: #26262c;
+    color: #e5e1e4;
+}
+
+button.purr-w-anchor.active {
+    background-color: #ffffff;
+    border-color: #ffffff;
+    color: #131315;
+}
+
+.purr-w-val {
+    font-size: 12px;
+    font-weight: 500;
+    color: #c4c7c9;
+    font-variant-numeric: tabular-nums;
+}
+
+.purr-w-spin {
+    background-color: #131315;
+    color: #e5e1e4;
+    border: 1px solid #2a2a2c;
+    border-radius: 6px;
+    min-height: 30px;
+}
+
+.purr-w-spin entry {
+    background-color: transparent;
+    color: #e5e1e4;
+    border: none;
+    box-shadow: none;
+}
+
+.purr-w-spin button {
+    color: #9e9fa4;
+}
+
+.purr-w-scale trough {
+    background-color: #2a2a2e;
+    min-height: 4px;
+    border-radius: 99px;
+}
+
+.purr-w-scale highlight {
+    background-color: #e5e1e4;
+    min-height: 4px;
+    border-radius: 99px;
+}
+
+.purr-w-scale slider {
+    background-color: #ffffff;
+    min-width: 14px;
+    min-height: 14px;
+    margin: 0;
+    border-radius: 99px;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
+}
+
+button.purr-w-icon {
+    all: unset;
+    padding: 7px 10px;
+    border-radius: 6px;
+    background-color: #201f21;
+    border: 1px solid #353437;
+    color: #c4c7c9;
+    font-size: 12px;
+    font-weight: 500;
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+button.purr-w-icon:hover {
+    background-color: #2a2a2c;
+    border-color: #4a4c50;
+    color: #ffffff;
 }
 
 .purr-dropdown > button {
@@ -586,7 +796,7 @@ class PurrallaxLogoLoader(Gtk.Widget):
             self._tick_id = 0
 
 
-def svg_icon(name: str, color: str = "#8e9193", size: int = 16) -> Gtk.Image:
+def svg_texture(name: str, color: str = "#8e9193", size: int = 16) -> Gdk.MemoryTexture:
     body = ICONS[name].replace("currentColor", color)
     svg = f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 24 24">{body}</svg>'
     loader = GdkPixbuf.PixbufLoader.new_with_type("svg")
@@ -595,8 +805,11 @@ def svg_icon(name: str, color: str = "#8e9193", size: int = 16) -> Gtk.Image:
     loader.close()
     pb = loader.get_pixbuf()
     fmt = Gdk.MemoryFormat.R8G8B8A8 if pb.get_has_alpha() else Gdk.MemoryFormat.R8G8B8
-    tex = Gdk.MemoryTexture.new(pb.get_width(), pb.get_height(), fmt, pb.read_pixel_bytes(), pb.get_rowstride())
-    img = Gtk.Image.new_from_paintable(tex)
+    return Gdk.MemoryTexture.new(pb.get_width(), pb.get_height(), fmt, pb.read_pixel_bytes(), pb.get_rowstride())
+
+
+def svg_icon(name: str, color: str = "#8e9193", size: int = 16) -> Gtk.Image:
+    img = Gtk.Image.new_from_paintable(svg_texture(name, color, size))
     img.set_pixel_size(size)
     return img
 
@@ -991,6 +1204,7 @@ def load_config() -> dict:
         "fit": "Fill",
         "arrangement": "Per display",
         "display_idx": -1,
+        "display_connector": "",
         "fps_cap": "Auto",
         "pause_fullscreen": True,
         "pause_covered": True,
@@ -1001,6 +1215,7 @@ def load_config() -> dict:
         "translucent_bars": False,
         "dynamic_blur": False,
         "autostart": False,
+        "display_assignments": {},
         "last_media": "",
         "last_depth": "",
         "last_kind": "",
@@ -1023,9 +1238,16 @@ def save_config(cfg: dict) -> None:
     CONFIG_PATH.write_text(json.dumps(cfg, indent=2), "utf-8")
 
 
-def daemon_socket_path() -> str:
+def daemon_socket_path(target: int | str = -1) -> str:
     xdg = os.environ.get("XDG_RUNTIME_DIR")
-    return f"{xdg}/purrallax.sock" if xdg else f"/tmp/purrallax-{os.getuid()}.sock"
+    base = xdg if xdg else "/tmp"
+    prefix = "purrallax" if xdg else f"purrallax-{os.getuid()}"
+    if isinstance(target, str) and target:
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", target)
+        return f"{base}/{prefix}-m-{safe}.sock"
+    if isinstance(target, int) and target >= 0:
+        return f"{base}/{prefix}-m{target}.sock"
+    return f"{base}/{prefix}.sock"
 
 
 def kde_frame_socket_path() -> str:
@@ -1033,17 +1255,75 @@ def kde_frame_socket_path() -> str:
     return f"{xdg}/purrallax-frame.sock" if xdg else f"/tmp/purrallax-frame-{os.getuid()}.sock"
 
 
-def _spawn_daemon_detached(daemon_bin: Path, render_bin: Path) -> None:
-    """Start the daemon outside the Studio app scope so closing Studio keeps the wallpaper alive."""
+def _active_daemon_indices() -> list[int | str]:
+    out: list[int | str] = []
+    if os.path.exists(daemon_socket_path(-1)):
+        ok, _ = send_ipc("status", -1)
+        if ok:
+            out.append(-1)
+    rt = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+    try:
+        for fn in sorted(os.listdir(rt)):
+            if not fn.endswith(".sock"):
+                continue
+            if fn.startswith("purrallax-m-"):
+                conn = fn[len("purrallax-m-"):-len(".sock")]
+                ok, _ = send_ipc("status", conn)
+                if ok:
+                    out.append(conn)
+            elif re.match(r"^purrallax-m\d+\.sock$", fn):
+                idx = int(fn[len("purrallax-m"):-len(".sock")])
+                ok, _ = send_ipc("status", idx)
+                if ok:
+                    out.append(idx)
+    except OSError:
+        pass
+    return out
+
+
+def _stop_daemon(target: int | str = -1) -> None:
+    sp = daemon_socket_path(target)
+    if not os.path.exists(sp):
+        return
+    send_ipc("quit", target)
+    for _ in range(20):
+        time.sleep(0.05)
+        if not os.path.exists(sp):
+            break
+        ok, _ = send_ipc("status", target)
+        if not ok:
+            break
+
+
+def _spawn_daemon_detached(daemon_bin: Path, render_bin: Path, target: int | str = -1) -> None:
+    """Start a daemon outside the Studio app scope so closing Studio keeps wallpapers alive."""
     DAEMON_CWD.mkdir(parents=True, exist_ok=True)
     is_kde = "kde" in os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
     extra_env = dict(os.environ)
     if is_kde:
         extra_env["PURR_FRAME_SOCK"] = kde_frame_socket_path()
+    if isinstance(target, str) and target:
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", target)
+        extra_env["PURR_SOCK"] = daemon_socket_path(target)
+        extra_env["PURR_CONNECTOR"] = target
+        extra_env.pop("PURR_MONITOR", None)
+        extra_env["PURR_ARRANGE"] = "duplicate"
+        unit = f"purrallaxd-m-{safe}"
+    elif isinstance(target, int) and target >= 0:
+        extra_env["PURR_SOCK"] = daemon_socket_path(target)
+        extra_env["PURR_MONITOR"] = str(target)
+        extra_env.pop("PURR_CONNECTOR", None)
+        extra_env["PURR_ARRANGE"] = "duplicate"
+        unit = f"purrallaxd-m{target}"
+    else:
+        extra_env.pop("PURR_SOCK", None)
+        extra_env.pop("PURR_MONITOR", None)
+        extra_env.pop("PURR_CONNECTOR", None)
+        unit = f"purrallaxd-{os.getpid()}"
     if shutil.which("systemd-run"):
         cmd = [
             "systemd-run", "--user", "--quiet", "--collect",
-            f"--unit=purrallaxd-{os.getpid()}",
+            f"--unit={unit}",
             f"--working-directory={DAEMON_CWD}",
         ]
         for key in (
@@ -1051,7 +1331,8 @@ def _spawn_daemon_detached(daemon_bin: Path, render_bin: Path) -> None:
             "XDG_SESSION_TYPE", "XDG_SESSION_DESKTOP", "DBUS_SESSION_BUS_ADDRESS",
             "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "HOME", "USER",
             "LANG", "LC_ALL", "PURR_HEADLESS", "PURR_ALLOW_UNANCHORED",
-            "LIBVA_DRIVER_NAME", "PURR_FRAME_SOCK",
+            "LIBVA_DRIVER_NAME", "PURR_FRAME_SOCK", "PURR_SOCK", "PURR_MONITOR",
+            "PURR_CONNECTOR", "PURR_ARRANGE",
         ):
             val = extra_env.get(key)
             if val:
@@ -1077,9 +1358,11 @@ def _spawn_daemon_detached(daemon_bin: Path, render_bin: Path) -> None:
     )
 
 
-def _running_daemon_matches_session() -> bool:
-    """Return False if a live purrallaxd belongs to a different desktop mode (KDE feed vs GNOME/X11)."""
+def _running_daemon_matches_session(target: int | str = -1) -> bool:
+    """Return False if a live purrallaxd for target belongs to a different desktop mode."""
     want_kde = "kde" in os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
+    is_shared = (isinstance(target, int) and target < 0) or (target == "")
+    target_sock = None if is_shared else daemon_socket_path(target).encode("utf-8")
     uid = os.getuid()
     try:
         for entry in os.scandir("/proc"):
@@ -1091,8 +1374,11 @@ def _running_daemon_matches_session() -> bool:
                 comm = Path(entry.path, "comm").read_text("utf-8", errors="ignore").strip()
                 if comm != "purrallaxd":
                     continue
-                env_raw = Path(entry.path, "environ").read_bytes()
-                has_feed = any(part.startswith(b"PURR_FRAME_SOCK=") for part in env_raw.split(b"\0"))
+                parts = Path(entry.path, "environ").read_bytes().split(b"\0")
+                sock_env = next((p[10:] for p in parts if p.startswith(b"PURR_SOCK=")), None)
+                if sock_env != target_sock:
+                    continue
+                has_feed = any(p.startswith(b"PURR_FRAME_SOCK=") for p in parts)
                 if has_feed != want_kde:
                     return False
             except OSError:
@@ -1102,40 +1388,33 @@ def _running_daemon_matches_session() -> bool:
     return True
 
 
-def ensure_daemon_running() -> tuple[bool, str]:
-    sock_path = daemon_socket_path()
+def ensure_daemon_running(target: int | str = -1) -> tuple[bool, str]:
+    sock_path = daemon_socket_path(target)
     if os.path.exists(sock_path):
-        ok, _ = send_ipc("status")
+        ok, _ = send_ipc("status", target)
         if ok:
-            if _running_daemon_matches_session():
+            if _running_daemon_matches_session(target):
                 return True, ""
-            send_ipc("quit")
-            for _ in range(20):
-                time.sleep(0.05)
-                if not os.path.exists(sock_path):
-                    break
-                ok2, _ = send_ipc("status")
-                if not ok2:
-                    break
+            _stop_daemon(target)
     daemon_bin = BIN_DIR / "purrallaxd"
     render_bin = BIN_DIR / "purrallax-render"
     if not daemon_bin.is_file() or not render_bin.is_file():
         return False, f"Missing daemon binaries in {BIN_DIR}"
     try:
-        _spawn_daemon_detached(daemon_bin, render_bin)
+        _spawn_daemon_detached(daemon_bin, render_bin, target)
     except OSError as exc:
         return False, f"Could not start purrallaxd: {exc}"
     for _ in range(25):
         time.sleep(0.06)
         if os.path.exists(sock_path):
-            ok, _ = send_ipc("status")
+            ok, _ = send_ipc("status", target)
             if ok:
                 return True, ""
     return False, "purrallaxd failed to open socket"
 
 
-def send_ipc(cmd: str) -> tuple[bool, str]:
-    sock_path = daemon_socket_path()
+def send_ipc(cmd: str, target: int | str = -1) -> tuple[bool, str]:
+    sock_path = daemon_socket_path(target)
     if not os.path.exists(sock_path):
         return False, "purrallaxd is not running"
     try:
@@ -1146,6 +1425,20 @@ def send_ipc(cmd: str) -> tuple[bool, str]:
             return True, s.recv(4096).decode("utf-8", errors="replace").strip()
     except OSError as exc:
         return False, str(exc)
+
+
+def broadcast_ipc(cmd: str) -> tuple[bool, str]:
+    idxs = _active_daemon_indices()
+    if not idxs:
+        return send_ipc(cmd, -1)
+    ok_any = False
+    last_msg = ""
+    for i in idxs:
+        ok, msg = send_ipc(cmd, i)
+        if ok:
+            ok_any = True
+            last_msg = msg
+    return ok_any, last_msg
 
 
 def scan_library(root: Path) -> list[dict]:
@@ -1243,6 +1536,9 @@ class PurrallaxApp(Adw.Application):
 
         self.stack.add_named(self._build_library_page(), "library")
         self.stack.add_named(self._build_community_page(), "community")
+        from purrallax_widgets_ui import WidgetsManager
+        self._widgets_mgr = WidgetsManager(self.win, BIN_DIR, self.toast)
+        self.stack.add_named(self._widgets_mgr.widget, "widgets")
         self.stack.add_named(self._build_settings_page(), "settings")
 
         outer.append(right)
@@ -1479,7 +1775,7 @@ class PurrallaxApp(Adw.Application):
         nav_wrap.set_margin_start(12)
         nav_wrap.set_margin_end(12)
         self.nav_btns: dict[str, tuple[Gtk.Button, Gtk.Image, str]] = {}
-        for key, label in [("library", "Library"), ("community", "Community"), ("settings", "Settings")]:
+        for key, label in [("library", "Library"), ("community", "Community"), ("widgets", "Widgets"), ("settings", "Settings")]:
             btn = Gtk.Button()
             btn.add_css_class("purr-nav")
             row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
@@ -1516,19 +1812,18 @@ class PurrallaxApp(Adw.Application):
     def switch_page(self, page: str) -> None:
         self.stack.set_visible_child_name(page)
         for key, (btn, ico, _lbl) in self.nav_btns.items():
-            row = btn.get_child()
             if key == page:
                 btn.add_css_class("active")
-                new_ico = svg_icon(key, "#ffffff", 16)
+                ico.set_from_paintable(svg_texture(key, "#ffffff", 16))
             else:
                 btn.remove_css_class("active")
-                new_ico = svg_icon(key, "#8e9193", 16)
-            row.remove(ico)
-            row.prepend(new_ico)
-            self.nav_btns[key] = (btn, new_ico, _lbl)
+                ico.set_from_paintable(svg_texture(key, "#8e9193", 16))
         if page == "community":
             self._stop_preview_media()
             self.refresh_community()
+        elif page == "widgets":
+            self._stop_preview_media()
+            self._widgets_mgr.refresh()
         elif page == "settings":
             self._stop_preview_media()
 
@@ -1647,9 +1942,14 @@ class PurrallaxApp(Adw.Application):
         disp_lbl.add_css_class("purr-muted")
         disp_dd = Gtk.DropDown.new_from_strings(self._monitor_names())
         disp_dd.add_css_class("purr-dropdown")
-        saved_idx = int(self.cfg.get("display_idx", -1))
-        n_disp = disp_dd.get_model().get_n_items() if disp_dd.get_model() else 1
-        want_sel = 0 if saved_idx < 0 else min(saved_idx + 1, max(0, n_disp - 1))
+        self._disp_list = self._display_list()
+        saved_conn = str(self.cfg.get("display_connector") or "")
+        want_sel = 0
+        if saved_conn:
+            for i, dinfo in enumerate(self._disp_list):
+                if dinfo["connector"] == saved_conn:
+                    want_sel = i + 1
+                    break
         disp_dd.set_selected(want_sel)
         disp_dd.connect("notify::selected", self._on_display_selected)
         disp_wrap.append(disp_lbl)
@@ -1709,22 +2009,80 @@ class PurrallaxApp(Adw.Application):
             v.set_label(f"{iv}%")
             self.cfg[cfg_key] = iv
             save_config(self.cfg)
-            send_ipc(f"config {cfg_key} {iv}")
+            broadcast_ipc(f"config {cfg_key} {iv}")
 
         sc.connect("value-changed", changed)
         wrap.append(top)
         wrap.append(sc)
         return wrap, v
 
-    def _monitor_names(self) -> list[str]:
-        names = ["All displays"]
+    def _display_list(self) -> list[dict]:
+        """Return connected displays sorted Primary-first, then left-to-right by logical position."""
+        # Prefer GNOME Mutter DisplayConfig so primary flag and connector names are 100% exact.
+        try:
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            res = bus.call_sync(
+                "org.gnome.Mutter.DisplayConfig",
+                "/org/gnome/Mutter/DisplayConfig",
+                "org.gnome.Mutter.DisplayConfig",
+                "GetCurrentState",
+                None, None, Gio.DBusCallFlags.NONE, 1500, None,
+            )
+            _serial, raw_mons, logical, _props = res.unpack()
+            mode_by_conn: dict[str, tuple[int, int]] = {}
+            for m in raw_mons:
+                (conn, _vendor, _prod, _ser), modes, _mp = m
+                cur = next((md for md in modes if md[6].get("is-current")), None)
+                if cur:
+                    mode_by_conn[conn] = (int(cur[1]), int(cur[2]))
+            items: list[dict] = []
+            for lm in logical:
+                x, y, scale, _tr, primary, mon_list, _p = lm
+                if not mon_list:
+                    continue
+                conn = str(mon_list[0][0])
+                pw, ph = mode_by_conn.get(conn, (1920, 1080))
+                lw = int(round(pw / float(scale))) if scale else pw
+                lh = int(round(ph / float(scale))) if scale else ph
+                items.append({
+                    "connector": conn,
+                    "primary": bool(primary),
+                    "x": int(x),
+                    "y": int(y),
+                    "w": lw,
+                    "h": lh,
+                })
+            if items:
+                items.sort(key=lambda d: (not d["primary"], d["x"], d["y"], d["connector"]))
+                return items
+        except Exception:
+            pass
+
+        # Fallback: GDK monitors sorted left-to-right.
+        items = []
         dpy = Gdk.Display.get_default()
         if dpy:
             mons = dpy.get_monitors()
             for i in range(mons.get_n_items()):
                 m = mons.get_item(i)
                 g = m.get_geometry()
-                names.append(f"Display {i + 1} — {g.width}×{g.height}")
+                conn = m.get_connector() or f"Display-{i + 1}"
+                items.append({
+                    "connector": str(conn),
+                    "primary": (g.x == 0 and g.y == 0),
+                    "x": int(g.x),
+                    "y": int(g.y),
+                    "w": int(g.width),
+                    "h": int(g.height),
+                })
+            items.sort(key=lambda d: (not d["primary"], d["x"], d["y"], d["connector"]))
+        return items
+
+    def _monitor_names(self) -> list[str]:
+        names = ["All displays"]
+        for i, d in enumerate(self._display_list()):
+            tag = "Primary · " if d["primary"] else ""
+            names.append(f"Display {i + 1} ({tag}{d['connector']} · {d['w']}×{d['h']})")
         return names
 
     def _arrange_key(self) -> str:
@@ -2124,8 +2482,8 @@ class PurrallaxApp(Adw.Application):
         blur = bool(self.cfg.get("dynamic_blur", False)) if trans else False
         tb = "1" if trans else "0"
         db = "1" if blur else "0"
-        ok1, r1 = send_ipc(f"config translucent_bars {tb}")
-        ok2, r2 = send_ipc(f"config dynamic_blur {db}")
+        ok1, r1 = broadcast_ipc(f"config translucent_bars {tb}")
+        ok2, r2 = broadcast_ipc(f"config dynamic_blur {db}")
         if not (ok1 and ok2 and "translucent_bars=" in r1 and "dynamic_blur=" in r2):
             self._write_bars_conf()
         if self._is_kde_session():
@@ -2142,7 +2500,13 @@ class PurrallaxApp(Adw.Application):
 
     def _on_display_selected(self, dd: Gtk.DropDown, _pspec) -> None:
         idx = int(dd.get_selected())
-        self.cfg["display_idx"] = -1 if idx == 0 else (idx - 1)
+        dlist = self._display_list()
+        if idx <= 0 or idx - 1 >= len(dlist):
+            self.cfg["display_idx"] = -1
+            self.cfg["display_connector"] = ""
+        else:
+            self.cfg["display_idx"] = idx - 1
+            self.cfg["display_connector"] = dlist[idx - 1]["connector"]
         save_config(self.cfg)
         self._write_display_conf()
 
@@ -2153,7 +2517,7 @@ class PurrallaxApp(Adw.Application):
             self._set_kde_wallpaper_prop("FillMode", val.lower())
             self.toast(f"Fit: {val}")
             return
-        ok, _ = send_ipc(f"config fit {val.lower()}")
+        ok, _ = broadcast_ipc(f"config fit {val.lower()}")
         if ok:
             self.toast(f"Fit: {val}")
 
@@ -2728,15 +3092,112 @@ class PurrallaxApp(Adw.Application):
         except (subprocess.SubprocessError, OSError):
             pass
 
-    def _apply_item_headless(self, item: dict, max_h: int | None = None, on_stage=None) -> tuple[bool, str]:
-        if self._is_kde_session():
-            return self._apply_item_kde(item, max_h=max_h, on_stage=on_stage)
-        if self._is_x11_session():
-            return self._apply_item_x11(item, max_h=max_h, on_stage=on_stage)
-        ok_d, err_d = ensure_daemon_running()
+    def _monitor_geometries(self) -> list[tuple[int, int, int, int]]:
+        out: list[tuple[int, int, int, int]] = []
+        disp = Gdk.Display.get_default()
+        if disp is not None:
+            mons = disp.get_monitors()
+            for i in range(mons.get_n_items()):
+                g = mons.get_item(i).get_geometry()
+                if g.width > 0 and g.height > 0:
+                    out.append((int(g.x), int(g.y), int(g.width), int(g.height)))
+        return out
+
+    def _fit_blit_pixbuf(self, dst: GdkPixbuf.Pixbuf, src_path: Path, x: int, y: int, w: int, h: int) -> None:
+        try:
+            src = GdkPixbuf.Pixbuf.new_from_file(str(src_path))
+        except Exception:
+            return
+        sw, sh = src.get_width(), src.get_height()
+        if sw <= 0 or sh <= 0 or w <= 0 or h <= 0:
+            return
+        fit_key = str(self.cfg.get("fit", "Fill")).lower()
+        if fit_key == "center":
+            scale = 1.0
+        elif fit_key == "fit":
+            scale = min(w / sw, h / sh)
+        else:
+            scale = max(w / sw, h / sh)
+        nw = max(1, int(round(sw * scale)))
+        nh = max(1, int(round(sh * scale)))
+        scaled = src.scale_simple(nw, nh, GdkPixbuf.InterpType.BILINEAR)
+        if scaled is None:
+            return
+        # Center-crop/place strictly inside (x, y, w, h)
+        crop_x = max(0, (nw - w) // 2)
+        crop_y = max(0, (nh - h) // 2)
+        copy_w = min(w, nw - crop_x)
+        copy_h = min(h, nh - crop_y)
+        dst_x = x + max(0, (w - copy_w) // 2)
+        dst_y = y + max(0, (h - copy_h) // 2)
+        scaled.copy_area(crop_x, crop_y, copy_w, copy_h, dst, dst_x, dst_y)
+
+    def _apply_multi_static_bg(self) -> None:
+        """Composite a single spanned PNG placing each connector's own poster/image at its exact rect."""
+        if not self.cfg.get("static_fallback", True) or self._is_kde_session():
+            return
+        assigns = self.cfg.get("display_assignments") or {}
+        if not isinstance(assigns, dict) or not assigns:
+            return
+        dlist = self._display_list()
+        if len(dlist) < 2:
+            k0 = next(iter(assigns.keys()))
+            bp = Path(assigns[k0].get("bg", ""))
+            if bp.is_file():
+                self._set_gnome_background(bp)
+            return
+        min_x = min(d["x"] for d in dlist)
+        min_y = min(d["y"] for d in dlist)
+        max_x = max(d["x"] + d["w"] for d in dlist)
+        max_y = max(d["y"] + d["h"] for d in dlist)
+        cw = max(1, max_x - min_x)
+        ch = max(1, max_y - min_y)
+        canvas = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, cw, ch)
+        canvas.fill(0x000000FF)
+        fallback_bg = ""
+        for v in assigns.values():
+            if v.get("bg") and Path(v["bg"]).is_file():
+                fallback_bg = v["bg"]
+                break
+        if not fallback_bg and self.cfg.get("last_media"):
+            try:
+                lm = Path(self.cfg["last_media"])
+                ld = DAEMON_CWD / "active_pack"
+                if lm.is_file():
+                    if lm.suffix.lower() in VIDEO_EXTS:
+                        _, ppng = self._video_poster_paths(lm, ld)
+                        fallback_bg = str(ppng)
+                    else:
+                        fallback_bg = str(self._image_background_path(lm, ld))
+            except Exception:
+                pass
+        for i, d in enumerate(dlist):
+            entry = assigns.get(d["connector"]) or assigns.get(str(i)) or {}
+            bp = entry.get("bg") or fallback_bg
+            if bp and Path(bp).is_file():
+                self._fit_blit_pixbuf(canvas, Path(bp), d["x"] - min_x, d["y"] - min_y, d["w"], d["h"])
+        out_path = DAEMON_CWD / "active_pack" / "multi_static.png"
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            canvas.savev(str(out_path), "png", [], [])
+            uri = Gio.File.new_for_path(str(out_path.resolve())).get_uri()
+        except Exception:
+            return
+        self._save_original_background()
+        for schema, key in (
+            ("org.gnome.desktop.background", "picture-uri"),
+            ("org.gnome.desktop.background", "picture-uri-dark"),
+            ("org.gnome.desktop.screensaver", "picture-uri"),
+        ):
+            self._gsettings_set(schema, key, uri)
+        self._gsettings_set("org.gnome.desktop.background", "picture-options", "spanned")
+        self._gsettings_set("org.gnome.desktop.screensaver", "picture-options", "spanned")
+
+    def _apply_to_daemon(self, target: int | str, item: dict, max_h: int | None = None, on_stage=None) -> tuple[bool, str, Path | None]:
+        ok_d, err_d = ensure_daemon_running(target)
         if not ok_d:
-            return False, err_d
-        send_ipc("resume")
+            return False, err_d, None
+        send_ipc("resume", target)
         media: Path = item["media"]
         kind = item["kind"]
         local_dir = DAEMON_CWD / "active_pack"
@@ -2756,7 +3217,7 @@ class PurrallaxApp(Adw.Application):
                 poster_arg = ""
                 bg_path = self._image_background_path(media, local_dir)
         except (subprocess.SubprocessError, OSError) as exc:
-            return False, f"Could not prepare wallpaper: {exc}"
+            return False, f"Could not prepare wallpaper: {exc}", None
 
         if kind == "video":
             cmd = f"set video {media_arg} {poster_arg}"
@@ -2767,25 +3228,126 @@ class PurrallaxApp(Adw.Application):
             cmd = f"set static {media_arg}"
 
         fps_num = "0" if self.cfg.get("fps_cap") == "Auto" else str(self.cfg.get("fps_cap", "0"))
-        send_ipc(f"config depth {int(self.cfg.get('depth', 45))}")
-        send_ipc(f"config speed {int(self.cfg.get('speed', 30))}")
-        send_ipc(f"config fit {str(self.cfg.get('fit', 'Fill')).lower()}")
-        send_ipc(f"config fps {fps_num}")
+        send_ipc(f"config depth {int(self.cfg.get('depth', 45))}", target)
+        send_ipc(f"config speed {int(self.cfg.get('speed', 30))}", target)
+        send_ipc(f"config fit {str(self.cfg.get('fit', 'Fill')).lower()}", target)
+        send_ipc(f"config fps {fps_num}", target)
         for ck, pk in [
             ("pause_fullscreen", "fullscreen"),
             ("pause_covered", "occluded"),
             ("pause_battery", "battery"),
             ("pause_locked", "locked"),
         ]:
-            send_ipc(f"policy {pk} {'on' if self.cfg.get(ck, True) else 'off'}")
-        self._push_bars_ipc()
+            send_ipc(f"policy {pk} {'on' if self.cfg.get(ck, True) else 'off'}", target)
+        send_ipc(f"config translucent_bars {'1' if self.cfg.get('translucent_bars', False) else '0'}", target)
+        send_ipc(f"config dynamic_blur {'1' if (self.cfg.get('translucent_bars', False) and self.cfg.get('dynamic_blur', False)) else '0'}", target)
+        ok, msg = send_ipc(cmd, target)
+        return ok, msg, bg_path
 
+    def _apply_item_headless(self, item: dict, max_h: int | None = None, on_stage=None, target_mon: int | str | None = None) -> tuple[bool, str]:
+        if self._is_kde_session():
+            return self._apply_item_kde(item, max_h=max_h, on_stage=on_stage)
+        if self._is_x11_session():
+            return self._apply_item_x11(item, max_h=max_h, on_stage=on_stage)
+        target: int | str
+        if target_mon is not None:
+            target = target_mon
+        else:
+            conn = str(self.cfg.get("display_connector") or "").strip()
+            target = conn if conn else -1
         self._write_display_conf()
-        ok, msg = send_ipc(cmd)
+
+        if (isinstance(target, str) and target) or (isinstance(target, int) and target >= 0):
+            # Independent per-monitor mode keyed by exact connector name (e.g. eDP-1, HDMI-1).
+            assigns = dict(self.cfg.get("display_assignments") or {})
+            dlist = self._display_list()
+            tkey = str(target)
+
+            # Migrate any legacy numeric sockets (purrallax-m0.sock / purrallax-m1.sock)
+            # cleanly onto connector-named sockets without losing the other display's wallpaper.
+            for legacy_i in range(len(dlist)):
+                if os.path.exists(daemon_socket_path(legacy_i)):
+                    ok_l, st_l = send_ipc("status", legacy_i)
+                    leg_conn = dlist[legacy_i]["connector"]
+                    if ok_l and "media=" in st_l and leg_conn != tkey and leg_conn not in assigns:
+                        rel_m = st_l.split("media=", 1)[1].split(" ", 1)[0].strip()
+                        cand_p = (DAEMON_CWD / rel_m) if rel_m else None
+                        if cand_p and cand_p.is_file():
+                            lk = "video" if cand_p.suffix.lower() in VIDEO_EXTS else "static"
+                            _stop_daemon(legacy_i)
+                            ok_m, _mm, bg_m = self._apply_to_daemon(
+                                leg_conn, {"media": cand_p, "depth": None, "kind": lk}, max_h=max_h
+                            )
+                            if ok_m:
+                                assigns[leg_conn] = {
+                                    "media": str(cand_p),
+                                    "depth": "",
+                                    "kind": lk,
+                                    "bg": str(bg_m) if bg_m else "",
+                                }
+                            continue
+                    _stop_daemon(legacy_i)
+
+            # Preserve legacy numeric assignment mapped to its connector if not already migrated.
+            for k in list(assigns.keys()):
+                if k.isdigit():
+                    ki = int(k)
+                    old_entry = assigns.pop(k, None)
+                    if isinstance(old_entry, dict) and 0 <= ki < len(dlist):
+                        c_name = dlist[ki]["connector"]
+                        if c_name not in assigns and c_name != tkey:
+                            assigns[c_name] = old_entry
+
+            # If migrating from shared "All Displays" mode, keep the old wallpaper alive on other displays.
+            if os.path.exists(daemon_socket_path(-1)):
+                prev_m = self.cfg.get("last_media", "")
+                prev_d = self.cfg.get("last_depth", "")
+                prev_k = self.cfg.get("last_kind", "video")
+                _stop_daemon(-1)
+                if prev_m and Path(prev_m).is_file():
+                    for d in dlist:
+                        dc = d["connector"]
+                        if dc == tkey or dc in assigns:
+                            continue
+                        prev_item = {
+                            "media": Path(prev_m),
+                            "depth": Path(prev_d) if prev_d and Path(prev_d).is_file() else None,
+                            "kind": prev_k,
+                        }
+                        ok_o, _m_o, bg_o = self._apply_to_daemon(dc, prev_item, max_h=max_h)
+                        if ok_o:
+                            assigns[dc] = {
+                                "media": prev_m,
+                                "depth": prev_d,
+                                "kind": prev_k,
+                                "bg": str(bg_o) if bg_o else "",
+                            }
+            ok, msg, bg_path = self._apply_to_daemon(target, item, max_h=max_h, on_stage=on_stage)
+            if ok and not msg.startswith("err"):
+                assigns[tkey] = {
+                    "media": str(item["media"]),
+                    "depth": str(item["depth"]) if item.get("depth") else "",
+                    "kind": item["kind"],
+                    "bg": str(bg_path) if bg_path else "",
+                }
+                self.cfg["display_assignments"] = assigns
+                self.cfg["last_media"] = str(item["media"])
+                self.cfg["last_depth"] = str(item["depth"]) if item.get("depth") else ""
+                self.cfg["last_kind"] = item["kind"]
+                save_config(self.cfg)
+                self._apply_multi_static_bg()
+            return ok, msg
+
+        # "All Displays" mode: stop any per-monitor daemons and run the single shared daemon.
+        for active_t in _active_daemon_indices():
+            if active_t != -1:
+                _stop_daemon(active_t)
+        self.cfg["display_assignments"] = {}
+        ok, msg, bg_path = self._apply_to_daemon(-1, item, max_h=max_h, on_stage=on_stage)
         if ok and not msg.startswith("err"):
-            self.cfg["last_media"] = str(media)
-            self.cfg["last_depth"] = str(item["depth"]) if item["depth"] else ""
-            self.cfg["last_kind"] = kind
+            self.cfg["last_media"] = str(item["media"])
+            self.cfg["last_depth"] = str(item["depth"]) if item.get("depth") else ""
+            self.cfg["last_kind"] = item["kind"]
             save_config(self.cfg)
             if (self.cfg.get("static_fallback", True)
                     and bg_path is not None and bg_path.is_file()):
@@ -3758,7 +4320,7 @@ class PurrallaxApp(Adw.Application):
         self.cfg["fps_cap"] = val
         save_config(self.cfg)
         fps_num = "0" if val == "Auto" else val
-        ok, _ = send_ipc(f"config fps {fps_num}")
+        ok, _ = broadcast_ipc(f"config fps {fps_num}")
         if ok:
             self.toast(f"Frame rate cap: {val}")
 
@@ -3849,7 +4411,7 @@ class PurrallaxApp(Adw.Application):
             "pause_locked": "locked",
         }
         if key in pk_map:
-            send_ipc(f"policy {pk_map[key]} {'on' if state else 'off'}")
+            broadcast_ipc(f"policy {pk_map[key]} {'on' if state else 'off'}")
         return False
 
     def _on_change_folder(self, _btn: Gtk.Button) -> None:
@@ -3874,15 +4436,36 @@ def main() -> int:
     import sys
     if "--restore" in sys.argv[1:]:
         app = PurrallaxApp()
-        lm = app.cfg.get("last_media", "")
-        if lm and Path(lm).is_file():
-            ld = app.cfg.get("last_depth", "")
-            lk = app.cfg.get("last_kind", "video" if Path(lm).suffix.lower() in VIDEO_EXTS else "static")
-            app._apply_item_headless({
-                "media": Path(lm),
-                "depth": Path(ld) if ld and Path(ld).is_file() else None,
-                "kind": lk,
-            })
+        assigns = app.cfg.get("display_assignments") or {}
+        if isinstance(assigns, dict) and assigns and not app._is_kde_session() and not app._is_x11_session():
+            for mkey, entry in sorted(assigns.items()):
+                mp = Path(entry.get("media", ""))
+                if not mp.is_file():
+                    continue
+                dp = entry.get("depth", "")
+                lk = entry.get("kind", "video" if mp.suffix.lower() in VIDEO_EXTS else "static")
+                tgt: int | str = int(mkey) if mkey.isdigit() else mkey
+                app._apply_item_headless({
+                    "media": mp,
+                    "depth": Path(dp) if dp and Path(dp).is_file() else None,
+                    "kind": lk,
+                }, target_mon=tgt)
+            app._apply_multi_static_bg()
+        else:
+            lm = app.cfg.get("last_media", "")
+            if lm and Path(lm).is_file():
+                ld = app.cfg.get("last_depth", "")
+                lk = app.cfg.get("last_kind", "video" if Path(lm).suffix.lower() in VIDEO_EXTS else "static")
+                app._apply_item_headless({
+                    "media": Path(lm),
+                    "depth": Path(ld) if ld and Path(ld).is_file() else None,
+                    "kind": lk,
+                }, target_mon=-1)
+        try:
+            from purrallax_widgets_ui import restore_widgets_if_enabled
+            restore_widgets_if_enabled(BIN_DIR)
+        except Exception:
+            pass
         return 0
     app = PurrallaxApp()
     try:

@@ -14,6 +14,17 @@ blood build purrallax_cli.main --release -o bin/purrctl
 clang -O2 -Wall -Wextra -o bin/purrallax-x11 x11/purrallax_x11.c \
   $(pkg-config --cflags --libs x11 xrandr libavformat libavcodec libavutil libswscale)
 
+# Native Rainmeter-compatible desktop widget overlay (Cairo + Pango + Wayland + MPRIS)
+if pkg-config --exists wayland-client cairo pangocairo glib-2.0 gio-2.0 2>/dev/null; then
+  clang -O2 -Wall -Wextra -o bin/purrallax-widgets \
+    widgets/purrallax_widgets.c \
+    widgets/rainmeter_ini.c \
+    video_dmabuf/protocols/wlr-layer-shell-unstable-v1-protocol.c \
+    video_dmabuf/protocols/xdg-shell-protocol.c \
+    $(pkg-config --cflags --libs wayland-client cairo pangocairo glib-2.0 gio-2.0) -lm
+  strip bin/purrallax-widgets
+fi
+
 # Optional native Qt6 Quick QML bridge plugin for KDE Plasma 6 DesktopView
 if command -v cmake >/dev/null 2>&1 && [ -d /usr/lib/x86_64-linux-gnu/cmake/Qt6Quick ]; then
   cmake -S kde/qml-plugin -B kde/qml-plugin/build -G Ninja -DCMAKE_BUILD_TYPE=Release >/dev/null

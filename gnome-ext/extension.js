@@ -61,11 +61,13 @@ const FOLDER_BLUR_STYLE =
     'background-color: rgba(22, 22, 30, 0.34); border: 1px solid rgba(255, 255, 255, 0.14); box-shadow: none;';
 
 const WORKER_APP_IDS = new Set(['purrallax-render', 'purrallax-video']);
+const WIDGET_APP_IDS = new Set(['purrallax-widgets']);
 const WORKER_TITLES = new Set([
     'Purrallax Wallpaper Engine',
     'Purrallax Static',
     'Purrallax',
 ]);
+const WIDGET_TITLES = new Set(['Purrallax Widgets']);
 
 export default class PurrallaxAnchorExtension extends Extension {
     enable() {
@@ -78,13 +80,13 @@ export default class PurrallaxAnchorExtension extends Extension {
         };
 
         this._entries = new Map(); // Meta.Window -> { signals, timers, scheduled, hidden }
-        // Exclude wallpaper workers from desktop-window clones (cube/slide
-        // workspace switcher), so the static wallpaper shows there instead.
+        // Exclude wallpaper workers and widget layer from workspace-switch clones
+        // so they stay strictly on the desktop.
         this._origShouldShow = WorkspaceAnimation.WorkspaceBackground?.prototype?._shouldShowWindow ?? null;
         if (this._origShouldShow) {
             const ext = this;
             WorkspaceAnimation.WorkspaceBackground.prototype._shouldShowWindow = function (win) {
-                if (ext._isWorker(win))
+                if (ext._isWorker(win) || ext._isWidget(win))
                     return false;
                 return ext._origShouldShow.call(this, win);
             };
@@ -99,20 +101,27 @@ export default class PurrallaxAnchorExtension extends Extension {
         });
         this._mapBeforeId = global.window_manager.connect('map', (_wm, actor) => {
             const win = actor?.get_meta_window?.() ?? actor?.meta_window;
-            if (win && this._isWorker(win)) {
+            if (win && (this._isWorker(win) || this._isWidget(win))) {
                 try {
                     Main.wm.skipNextEffect(actor);
                 } catch (_e) {}
                 try {
+                    if (win.get_window_type() !== Meta.WindowType.DESKTOP)
+                        win.set_type(Meta.WindowType.DESKTOP);
+                    win.hide_from_window_list();
+                    win.stick();
+                } catch (_e) {}
+                try {
                     actor.opacity = 0;
-                    actor.set_reactive(false);
+                    if (!this._isWidget(win) || !this._widgetsEditMode())
+                        actor.set_reactive(false);
                 } catch (_e) {}
                 this._maybeAnchor(win);
             }
         });
         this._destroyBeforeId = global.window_manager.connect('destroy', (_wm, actor) => {
             const win = actor?.get_meta_window?.() ?? actor?.meta_window;
-            if (win && this._isWorker(win)) {
+            if (win && (this._isWorker(win) || this._isWidget(win))) {
                 try {
                     Main.wm.skipNextEffect(actor);
                 } catch (_e) {}
@@ -120,7 +129,7 @@ export default class PurrallaxAnchorExtension extends Extension {
         });
         this._mapId = global.window_manager.connect_after('map', (_wm, actor) => {
             const win = actor?.get_meta_window?.() ?? actor?.meta_window;
-            if (win && this._isWorker(win)) {
+            if (win && (this._isWorker(win) || this._isWidget(win))) {
                 try {
                     Main.wm.skipNextEffect(actor);
                 } catch (_e) {}
@@ -214,6 +223,87 @@ export default class PurrallaxAnchorExtension extends Extension {
             console.log(`PURR_EXT ${msg}`);
     }
 
+    _widgetsEditMode() {
+        try {
+            const xdg = GLib.getenv('XDG_CONFIG_HOME');
+            const base = (xdg && xdg.length > 0) ? xdg : GLib.build_filenamev([GLib.get_home_dir(), '.config']);
+            const path = GLib.build_filenamev([base, 'purrallax', 'widgets.conf']);
+            if (!GLib.file_test(path, GLib.FileTest.EXISTS))
+                return false;
+            const [ok, raw] = GLib.file_get_contents(path);
+            if (!ok || !raw)
+                return false;
+            const text = new TextDecoder().decode(raw);
+            for (const line of text.split('\n')) {
+                const t = line.trim();
+                if (t.startsWith('@edit '))
+                    return t.slice(6).trim() === '1';
+            }
+        } catch (_e) {}
+        return false;
+    }
+
+    _restackDesktopLayers() {
+        // Exact bottom -> top stack below normal app windows:
+        //   wallpaper workers (lowest) -> widgets -> desktop icons/selection rect (ding)
+        // In Edit Mode, widgets sit above ding (still below all normal apps) so dragging works everywhere.
+        if (!this._entries)
+            return;
+        const editMode = this._widgetsEditMode();
+        const workers = [];
+        const widgets = [];
+        for (const [w] of this._entries) {
+            const a = w.get_compositor_private?.();
+            if (!a || !a.mapped)
+                continue;
+            if (this._isWidget(w))
+                widgets.push(w);
+            else if (this._isWorker(w))
+                workers.push(w);
+        }
+        // Lower top-to-bottom so the last lowered ends up at the very bottom:
+        // If normal mode: lower widgets first, then lower workers -> [workers, widgets, ding, apps]
+        // If edit mode: keep widgets above ding by lowering workers only, and raise widgets above ding (never above apps).
+        try {
+            if (!editMode) {
+                for (const w of widgets) {
+                    try { w.lower(); } catch (_e) {}
+                }
+            }
+            for (const w of workers) {
+                try { w.lower(); } catch (_e) {}
+            }
+            if (editMode) {
+                for (const w of widgets) {
+                    try {
+                        w.lower();
+                        // Put widget right above any DESKTOP icon window (ding) while staying below all normal windows.
+                        const actors = global.get_window_actors?.() || [];
+                        for (const act of actors) {
+                            const mw = act?.meta_window ?? act?.get_meta_window?.();
+                            if (!mw || mw === w || this._isWorker(mw) || this._isWidget(mw))
+                                continue;
+                            if (mw.get_window_type?.() === Meta.WindowType.DESKTOP) {
+                                try { mw.lower(); } catch (_e2) {}
+                            }
+                        }
+                        for (const wk of workers) {
+                            try { wk.lower(); } catch (_e2) {}
+                        }
+                    } catch (_e) {}
+                }
+            }
+        } catch (_e) {}
+    }
+
+    _isWidget(win) {
+        if (!win)
+            return false;
+        const wmClass = (win.get_wm_class() || '').toLowerCase();
+        const title = win.get_title() || '';
+        return WIDGET_APP_IDS.has(wmClass) || WIDGET_TITLES.has(title);
+    }
+
     _isWorker(win) {
         if (!win)
             return false;
@@ -224,6 +314,23 @@ export default class PurrallaxAnchorExtension extends Extension {
         if (WORKER_APP_IDS.has(wmClass) || WORKER_TITLES.has(title))
             return true;
         return title.startsWith('Purrallax Wallpaper Engine') || title.startsWith('Purrallax Static');
+    }
+
+    _monitorIndexForConnector(conn) {
+        const monitors = Main.layoutManager.monitors || [];
+        try {
+            const mm = global.backend?.get_monitor_manager?.();
+            if (mm && typeof mm.get_monitor_for_connector === 'function') {
+                const idx = mm.get_monitor_for_connector(conn);
+                if (idx >= 0 && idx < monitors.length)
+                    return idx;
+            }
+        } catch (_e) {}
+        for (let i = 0; i < monitors.length; i++) {
+            if (monitors[i]?.connector === conn)
+                return i;
+        }
+        return -1;
     }
 
     _rectFor(win) {
@@ -245,13 +352,19 @@ export default class PurrallaxAnchorExtension extends Extension {
                 }
                 return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
             }
-            // [mon:N] pins the worker window to monitor index N.
-            const match = title.match(/\[mon:(\d+)\]/);
+            // [mon:CONNECTOR] (e.g. [mon:eDP-1], [mon:HDMI-1]) pins deterministically regardless of registry order.
+            const match = title.match(/\[mon:([^\]]+)\]/);
             if (match) {
-                const want = parseInt(match[1], 10);
-                if (want >= 0 && want < monitors.length)
-                    return monitors[want];
-                return monitors[0];
+                const key = match[1].trim();
+                if (/^\d+$/.test(key)) {
+                    const want = parseInt(key, 10);
+                    if (want >= 0 && want < monitors.length)
+                        return monitors[want];
+                    return monitors[0];
+                }
+                const cidx = this._monitorIndexForConnector(key);
+                if (cidx >= 0 && cidx < monitors.length)
+                    return monitors[cidx];
             }
             let idx = -1;
             try {
@@ -299,15 +412,20 @@ export default class PurrallaxAnchorExtension extends Extension {
             }
         } catch (_e) {}
 
+        const isWidget = this._isWidget(win);
+        const widgetEdit = isWidget ? this._widgetsEditMode() : false;
         const actor = win.get_compositor_private();
         try {
             if (actor && actor.mapped)
-                win.lower();
+                this._restackDesktopLayers();
         } catch (_e) {}
 
         if (actor) {
             try {
-                actor.set_reactive(false);
+                // Normal mode: completely non-reactive + empty Wayland input region so desktop
+                // icons & rubberband selection rectangles pass straight through untouched.
+                // Edit Mode: reactive so widgets can be dragged cleanly on the desktop.
+                actor.set_reactive(isWidget && widgetEdit);
                 const f = win.get_frame_rect();
                 const tx = rect.x - f.x;
                 const ty = rect.y - f.y;
@@ -376,7 +494,7 @@ export default class PurrallaxAnchorExtension extends Extension {
     }
 
     _maybeAnchor(win) {
-        if (!this._isWorker(win))
+        if (!this._isWorker(win) && !this._isWidget(win))
             return;
 
         if (!this._entries.has(win)) {
@@ -413,7 +531,7 @@ export default class PurrallaxAnchorExtension extends Extension {
                 try {
                     const a = win.get_compositor_private();
                     if (a && a.mapped)
-                        win.lower();
+                        this._restackDesktopLayers();
                 } catch (_e) {}
             };
             safeConnect(win, 'notify::appears-focused', lowerIfMapped);
@@ -438,13 +556,14 @@ export default class PurrallaxAnchorExtension extends Extension {
 
     _detectCoverState() {
         let fullscreen = false;
+        const monFs = new Set();
         const coveredMons = new Set();
         const monitors = Main.layoutManager?.monitors || [];
         try {
             const activeWs = global.workspace_manager.get_active_workspace();
             for (const actor of global.get_window_actors()) {
                 const win = actor?.meta_window ?? actor?.get_meta_window?.();
-                if (!win || this._isWorker(win))
+                if (!win || this._isWorker(win) || this._isWidget(win))
                     continue;
                 const wtype = win.get_window_type();
                 if (wtype === Meta.WindowType.DESKTOP || wtype === Meta.WindowType.DOCK)
@@ -459,6 +578,16 @@ export default class PurrallaxAnchorExtension extends Extension {
                     !win.located_on_workspace?.(activeWs))
                     continue;
                 const monIdx = (() => {
+                    try {
+                        if (typeof global.display.get_monitor_index_for_rect === 'function') {
+                            const f = win.get_frame_rect();
+                            if (f && f.width > 0 && f.height > 0) {
+                                const ri = global.display.get_monitor_index_for_rect(f);
+                                if (ri >= 0 && ri < monitors.length)
+                                    return ri;
+                            }
+                        }
+                    } catch (_e) {}
                     try { return win.get_monitor(); } catch (_e) { return 0; }
                 })();
                 const mon = (monIdx >= 0 && monIdx < monitors.length) ? monitors[monIdx] : null;
@@ -483,6 +612,8 @@ export default class PurrallaxAnchorExtension extends Extension {
                 if (isFs) {
                     fullscreen = true;
                     covers = true;
+                    if (monIdx >= 0)
+                        monFs.add(monIdx);
                 } else if (isMax) {
                     covers = true;
                 }
@@ -493,14 +624,14 @@ export default class PurrallaxAnchorExtension extends Extension {
         const occluded = monitors.length > 0
             ? (coveredMons.size >= monitors.length)
             : fullscreen;
-        return { fullscreen, occluded };
+        return { fullscreen, occluded, monFs, monOcc: coveredMons };
     }
 
-    _sendIpc(cmd) {
+    _sendIpcTo(sockName, cmd) {
         const rt = GLib.getenv('XDG_RUNTIME_DIR');
         if (!rt)
             return false;
-        const path = GLib.build_filenamev([rt, 'purrallax.sock']);
+        const path = GLib.build_filenamev([rt, sockName]);
         if (!GLib.file_test(path, GLib.FileTest.EXISTS))
             return false;
         try {
@@ -519,49 +650,99 @@ export default class PurrallaxAnchorExtension extends Extension {
         }
     }
 
+    _sendIpc(cmd) {
+        return this._sendIpcTo('purrallax.sock', cmd);
+    }
+
+    _syncWidgetsPause(paused) {
+        if (this._lastWidgetPaused === paused)
+            return;
+        if (this._sendIpcTo('purrallax-widgets.sock', paused ? 'pause on' : 'pause off'))
+            this._lastWidgetPaused = paused;
+    }
+
     _syncDaemonState() {
-        const { fullscreen: fs, occluded: occ } = this._detectCoverState();
+        const { fullscreen: fs, occluded: occ, monFs, monOcc } = this._detectCoverState();
         const locked = Boolean(Main.screenShield?.locked);
+        this._syncWidgetsPause(Boolean(fs || occ || locked));
 
         const rt = GLib.getenv('XDG_RUNTIME_DIR');
-        const sock = rt ? GLib.build_filenamev([rt, 'purrallax.sock']) : '';
-        const present = !!sock && GLib.file_test(sock, GLib.FileTest.EXISTS);
+        if (!rt)
+            return;
+
+        // Shared "All Displays" daemon socket
+        const sock = GLib.build_filenamev([rt, 'purrallax.sock']);
+        const present = GLib.file_test(sock, GLib.FileTest.EXISTS);
         if (!present) {
             this._socketPresent = false;
             this._lastFullscreen = null;
             this._lastOccluded = null;
             this._lastLock = null;
-            return;
+        } else {
+            const reconnect = !this._socketPresent;
+            this._socketPresent = true;
+            if (reconnect || this._lastFullscreen !== fs) {
+                if (this._sendIpc(`fullscreen ${fs ? 'on' : 'off'}`))
+                    this._lastFullscreen = fs;
+                else
+                    this._lastFullscreen = null;
+            }
+            if (reconnect || this._lastOccluded !== occ) {
+                if (this._sendIpc(`occluded ${occ ? 'on' : 'off'}`))
+                    this._lastOccluded = occ;
+                else
+                    this._lastOccluded = null;
+            }
+            if (reconnect || this._lastLock !== locked) {
+                if (this._sendIpc(`lock ${locked ? 'on' : 'off'}`))
+                    this._lastLock = locked;
+                else
+                    this._lastLock = null;
+            }
         }
-        const reconnect = !this._socketPresent;
-        this._socketPresent = true;
 
-        if (reconnect || this._lastFullscreen !== fs) {
-            if (this._sendIpc(`fullscreen ${fs ? 'on' : 'off'}`)) {
-                this._lastFullscreen = fs;
-                this._debug(`fullscreen=${fs}`);
-            } else {
-                this._lastFullscreen = null;
-                this._debug('ipc fullscreen failed');
+        // Independent per-monitor daemon sockets (purrallax-m-<connector>.sock or legacy purrallax-m<N>.sock)
+        // Each monitor pauses/resumes strictly on its OWN fullscreen/covered state!
+        if (!this._monSockState)
+            this._monSockState = new Map();
+        const monitors = Main.layoutManager?.monitors || [];
+        const activeKeys = new Set();
+        try {
+            const dir = Gio.File.new_for_path(rt);
+            const en = dir.enumerate_children('standard::name', Gio.FileQueryInfoFlags.NONE, null);
+            let info;
+            while ((info = en.next_file(null)) !== null) {
+                const fn = info.get_name();
+                if (!fn.startsWith('purrallax-m') || !fn.endsWith('.sock'))
+                    continue;
+                let midx = -1;
+                if (fn.startsWith('purrallax-m-')) {
+                    const conn = fn.slice('purrallax-m-'.length, -'.sock'.length);
+                    midx = this._monitorIndexForConnector(conn);
+                } else {
+                    const mnum = fn.match(/^purrallax-m(\d+)\.sock$/);
+                    if (mnum)
+                        midx = parseInt(mnum[1], 10);
+                }
+                if (midx < 0 || midx >= monitors.length)
+                    continue;
+                activeKeys.add(fn);
+                const prev = this._monSockState.get(fn) || { fs: null, occ: null, lock: null };
+                const mfs = monFs.has(midx);
+                const mocc = monOcc.has(midx);
+                if (prev.fs !== mfs && this._sendIpcTo(fn, `fullscreen ${mfs ? 'on' : 'off'}`))
+                    prev.fs = mfs;
+                if (prev.occ !== mocc && this._sendIpcTo(fn, `occluded ${mocc ? 'on' : 'off'}`))
+                    prev.occ = mocc;
+                if (prev.lock !== locked && this._sendIpcTo(fn, `lock ${locked ? 'on' : 'off'}`))
+                    prev.lock = locked;
+                this._monSockState.set(fn, prev);
             }
-        }
-        if (reconnect || this._lastOccluded !== occ) {
-            if (this._sendIpc(`occluded ${occ ? 'on' : 'off'}`)) {
-                this._lastOccluded = occ;
-                this._debug(`occluded=${occ}`);
-            } else {
-                this._lastOccluded = null;
-                this._debug('ipc occluded failed');
-            }
-        }
-        if (reconnect || this._lastLock !== locked) {
-            if (this._sendIpc(`lock ${locked ? 'on' : 'off'}`)) {
-                this._lastLock = locked;
-                this._debug(`lock=${locked}`);
-            } else {
-                this._lastLock = null;
-                this._debug('ipc lock failed');
-            }
+            en.close(null);
+        } catch (_e) {}
+        for (const k of Array.from(this._monSockState.keys())) {
+            if (!activeKeys.has(k))
+                this._monSockState.delete(k);
         }
     }
 
@@ -570,6 +751,24 @@ export default class PurrallaxAnchorExtension extends Extension {
             return;
 
         this._syncDaemonState();
+
+        let editChanged = false;
+        if (this._entries.size > 0) {
+            const hasWidget = Array.from(this._entries.keys()).some(w => this._isWidget(w));
+            if (hasWidget) {
+                const em = this._widgetsEditMode();
+                if (this._lastWidgetEdit !== em) {
+                    this._lastWidgetEdit = em;
+                    editChanged = true;
+                }
+            }
+        }
+        if (editChanged) {
+            for (const w of this._entries.keys()) {
+                if (this._isWidget(w))
+                    this._apply(w);
+            }
+        }
 
         const hide = this._inOverviewOrSwitch();
         if (this._panelBackdrops) {

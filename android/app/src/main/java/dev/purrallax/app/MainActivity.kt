@@ -544,28 +544,26 @@ class MainActivity : Activity() {
         val pending = pendingApplyUri
         var changed = false
         if (active) {
-            if (!pending.isNullOrBlank() && fromCancel) {
-                // User cancelled while switching to a different wallpaper — restore previous video_uri
-                val restore = prevAppliedUri
-                if (!restore.isNullOrBlank()) {
-                    prefs.edit().putString("video_uri", restore).putString("applied_uri", restore).apply()
+            if (!pending.isNullOrBlank()) {
+                // Commit the newly selected wallpaper whenever Purrallax is active after
+                // returning from the system picker (many Android OEM pickers return
+                // RESULT_CANCELED even when the user taps "Set wallpaper").
+                if (fromCancel && prevAppliedUri.isNullOrBlank()) {
+                    // Fresh activation somehow active without previous URI — commit pending!
                 }
+                prefs.edit()
+                    .putString("applied_uri", pending)
+                    .putString("video_uri", pending)
+                    .commit()
                 pendingApplyUri = null
                 prevAppliedUri = null
-                if (showToast) Toast.makeText(this, "Cancelled — kept previous wallpaper", Toast.LENGTH_SHORT).show()
+                if (showToast) Toast.makeText(this, "Wallpaper applied", Toast.LENGTH_SHORT).show()
                 changed = true
             } else {
-                val chosen = pending?.takeIf { it.isNotBlank() }
-                    ?: prefs.getString("applied_uri", null)?.takeIf { it.isNotBlank() }
+                val chosen = prefs.getString("applied_uri", null)?.takeIf { it.isNotBlank() }
                     ?: prefs.getString("video_uri", null)?.takeIf { it.isNotBlank() }
                 if (!chosen.isNullOrBlank() && prefs.getString("applied_uri", null) != chosen) {
-                    prefs.edit().putString("applied_uri", chosen).putString("video_uri", chosen).apply()
-                    changed = true
-                }
-                if (!pending.isNullOrBlank()) {
-                    pendingApplyUri = null
-                    prevAppliedUri = null
-                    if (showToast) Toast.makeText(this, "Wallpaper applied", Toast.LENGTH_SHORT).show()
+                    prefs.edit().putString("applied_uri", chosen).putString("video_uri", chosen).commit()
                     changed = true
                 }
             }
@@ -996,7 +994,7 @@ class MainActivity : Activity() {
         prevAppliedUri = prefs.getString("applied_uri", null)
         pendingApplyUri = uri
         awaitingPickerResult = true
-        prefs.edit().putString("video_uri", uri).apply()
+        prefs.edit().putString("video_uri", uri).commit()
         try {
             startActivityForResult(
                 Intent(WallpaperManager.ACTION_CHANGE_LIVE_WALLPAPER).apply {
@@ -1627,8 +1625,7 @@ class MainActivity : Activity() {
             importLocalVideoToLibrary(uri)
         } else if (requestCode == REQ_SET_WALLPAPER) {
             awaitingPickerResult = false
-            val cancelled = (resultCode == RESULT_CANCELED)
-            syncAppliedStatus(showToast = true, fromCancel = cancelled)
+            syncAppliedStatus(showToast = true, fromCancel = (resultCode == RESULT_CANCELED))
         }
     }
 

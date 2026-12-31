@@ -238,3 +238,54 @@ test "appearance bar accent policy defaults off and formats/parses bars.conf" {
     assert !only_t.dynamic_blur
     assert bar_accent_code(only_t) == 1
 }
+
+test "widget validation clamps bounds and rejects unsafe paths" {
+    let w = default_widget("clock", "/usr/share/purrallax/widgets/skins/Purrallax/MinimalClock/Clock.ini")
+    validate_widget(w) catch { _ => assert false }
+
+    let clamped = clamp_widget_cfg(WidgetCfg {
+        id: "sys"
+        skin_path: "System.ini"
+        enabled: true
+        x: 99999
+        y: -99999
+        anchor: parse_anchor("bottom_right")
+        monitor: 99
+        opacity_pct: 1
+        scale_pct: 500
+        click_through: true
+        pause_fullscreen: true
+        refresh_override_ms: 5
+    })
+    assert clamped.x == 8192
+    assert clamped.y == -4096
+    assert clamped.anchor == .BottomRight
+    assert clamped.monitor == 15
+    assert clamped.opacity_pct == 10
+    assert clamped.scale_pct == 200
+    assert clamped.refresh_override_ms == 100
+
+    let bad = default_widget("evil", "../secret.ini")
+    let rejected = try {
+        validate_widget(bad)?
+        false
+    } catch {
+        WidgetError.UnsafePath => true
+        WidgetError.EmptyId => false
+        WidgetError.EmptyPath => false
+        WidgetError.UnsupportedExtension => false
+    }
+    assert rejected
+
+    let bad_ext = default_widget("dll", "skin.dll")
+    let rejected_ext = try {
+        validate_widget(bad_ext)?
+        false
+    } catch {
+        WidgetError.UnsupportedExtension => true
+        WidgetError.EmptyId => false
+        WidgetError.EmptyPath => false
+        WidgetError.UnsafePath => false
+    }
+    assert rejected_ext
+}

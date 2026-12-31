@@ -40,6 +40,7 @@ typedef struct {
     struct wl_output *out;
     int32_t x, y, w, h;
     int has_mode;
+    char name[64];
 } OutInfo;
 
 typedef struct {
@@ -92,6 +93,7 @@ static TargetSurf g_targets[MAX_OUTPUTS];
 static int g_num_targets = 0;
 static char g_arrange[16] = "duplicate";
 static int g_monitor_idx = -1;
+static char g_connector[64] = "";
 
 static AVFormatContext *g_fmt = NULL;
 static AVCodecContext *g_dec = NULL;
@@ -262,10 +264,22 @@ static void resolve_runtime_file(const char *name, char *out, size_t cap) {
     }
 }
 
+static void resolve_per_output_file(const char *stem, const char *ext, char *out, size_t cap) {
+    char name[160];
+    if (g_connector[0]) {
+        snprintf(name, sizeof(name), "%s-%s%s", stem, g_connector, ext);
+    } else if (g_monitor_idx >= 0) {
+        snprintf(name, sizeof(name), "%s-m%d%s", stem, g_monitor_idx, ext);
+    } else {
+        snprintf(name, sizeof(name), "%s%s", stem, ext);
+    }
+    resolve_runtime_file(name, out, cap);
+}
+
 static void load_resume_state(const char *video_path) {
     g_seek_target_us = -1;
     char path[512];
-    resolve_runtime_file("purrallax-resume.state", path, sizeof(path));
+    resolve_per_output_file("purrallax-resume", ".state", path, sizeof(path));
     FILE *f = fopen(path, "r");
     if (!f) return;
     char line1[64], line2[1024];
@@ -316,7 +330,7 @@ static void save_paused_ppm(void) {
         int dst_l[4] = { (int)row, 0, 0, 0 };
         sws_scale(ctx, (const uint8_t *const *)src->data, src->linesize, 0, fh, dst_d, dst_l);
         char out[512], tmp[560];
-        resolve_runtime_file("purrallax-paused.ppm", out, sizeof(out));
+        resolve_per_output_file("purrallax-paused", ".ppm", out, sizeof(out));
         snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", out, (long)getpid());
         FILE *f = fopen(tmp, "wb");
         if (f) {
@@ -334,7 +348,7 @@ static void save_paused_ppm(void) {
 static void save_resume_state(void) {
     if (g_video_path[0] == '\0' || g_last_pts_us < 0) return;
     char out[512], tmp[560];
-    resolve_runtime_file("purrallax-resume.state", out, sizeof(out));
+    resolve_per_output_file("purrallax-resume", ".state", out, sizeof(out));
     snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", out, (long)getpid());
     FILE *f = fopen(tmp, "w");
     if (f) {
@@ -363,6 +377,13 @@ static void read_display_conf(void) {
     }
     const char *env_m = getenv("PURR_MONITOR");
     if (env_m && *env_m) g_monitor_idx = atoi(env_m);
+    const char *env_c = getenv("PURR_CONNECTOR");
+    if (env_c && *env_c) {
+        strncpy(g_connector, env_c, sizeof(g_connector) - 1);
+        g_connector[sizeof(g_connector) - 1] = '\0';
+    } else {
+        g_connector[0] = '\0';
+    }
 
     const char *home = getenv("HOME");
     if (!home) return;
@@ -430,11 +451,24 @@ static void on_out_mode(void *d, struct wl_output *o, uint32_t flags, int32_t w,
 }
 static void on_out_done(void *d, struct wl_output *o) { (void)d; (void)o; }
 static void on_out_scale(void *d, struct wl_output *o, int32_t f) { (void)d; (void)o; (void)f; }
+static void on_out_name(void *d, struct wl_output *o, const char *name) {
+    OutInfo *oi = (OutInfo *)d;
+    (void)o;
+    if (oi && name) {
+        strncpy(oi->name, name, sizeof(oi->name) - 1);
+        oi->name[sizeof(oi->name) - 1] = '\0';
+    }
+}
+static void on_out_desc(void *d, struct wl_output *o, const char *desc) {
+    (void)d; (void)o; (void)desc;
+}
 static const struct wl_output_listener g_out_l = {
     .geometry = on_out_geom,
     .mode = on_out_mode,
     .done = on_out_done,
     .scale = on_out_scale,
+    .name = on_out_name,
+    .description = on_out_desc,
 };
 
 static void on_top_cfg(void *d, struct xdg_toplevel *top, int32_t w, int32_t h, struct wl_array *st) {
@@ -496,7 +530,8 @@ static void on_global(void *d, struct wl_registry *reg, uint32_t name, const cha
     } else if (strcmp(iface, wl_output_interface.name) == 0 && g_num_outs < MAX_OUTPUTS) {
         OutInfo *oi = &g_outs[g_num_outs++];
         memset(oi, 0, sizeof(*oi));
-        oi->out = (struct wl_output *)wl_registry_bind(reg, name, &wl_output_interface, 2);
+        uint32_t ov = ver >= 4 ? 4 : (ver < 2 ? ver : 2);
+        oi->out = (struct wl_output *)wl_registry_bind(reg, name, &wl_output_interface, ov);
         wl_output_add_listener(oi->out, &g_out_l, oi);
     }
 }
@@ -769,7 +804,20 @@ int32_t purr_dmabuf_init(const char *video_path) {
         return g_surface_kind;
     }
 
-    int use_span = (strcmp(g_arrange, "span") == 0 && g_monitor_idx < 0 && g_num_outs > 1 && !g_layer_shell);
+    int target_out_idx = -1;
+    if (g_connector[0]) {
+        for (int i = 0; i < g_num_outs; i++) {
+            if (strcmp(g_outs[i].name, g_connector) == 0) {
+                target_out_idx = i;
+                break;
+            }
+        }
+    }
+    if (target_out_idx < 0 && g_monitor_idx >= 0 && g_monitor_idx < g_num_outs) {
+        target_out_idx = g_monitor_idx;
+    }
+
+    int use_span = (strcmp(g_arrange, "span") == 0 && target_out_idx < 0 && !g_connector[0] && g_num_outs > 1 && !g_layer_shell);
     if (use_span) {
         int32_t minx = g_outs[0].x, miny = g_outs[0].y;
         int32_t maxx = g_outs[0].x + g_outs[0].w, maxy = g_outs[0].y + g_outs[0].h;
@@ -782,17 +830,23 @@ int32_t purr_dmabuf_init(const char *video_path) {
         }
         create_target(0, NULL, maxx - minx, maxy - miny, 1, "Purrallax Wallpaper Engine [span]");
         g_num_targets = 1;
-    } else if (g_monitor_idx >= 0 && g_monitor_idx < g_num_outs) {
-        char title[64];
-        snprintf(title, sizeof(title), "Purrallax Wallpaper Engine [mon:%d]", g_monitor_idx);
-        OutInfo *oi = &g_outs[g_monitor_idx];
+    } else if (target_out_idx >= 0) {
+        char title[96];
+        OutInfo *oi = &g_outs[target_out_idx];
+        if (oi->name[0])
+            snprintf(title, sizeof(title), "Purrallax Wallpaper Engine [mon:%s]", oi->name);
+        else
+            snprintf(title, sizeof(title), "Purrallax Wallpaper Engine [mon:%d]", target_out_idx);
         create_target(0, oi->out, oi->w, oi->h, oi->has_mode, title);
         g_num_targets = 1;
     } else if (g_num_outs > 0) {
         for (int i = 0; i < g_num_outs; i++) {
-            char title[64];
-            snprintf(title, sizeof(title), "Purrallax Wallpaper Engine [mon:%d]", i);
+            char title[96];
             OutInfo *oi = &g_outs[i];
+            if (oi->name[0])
+                snprintf(title, sizeof(title), "Purrallax Wallpaper Engine [mon:%s]", oi->name);
+            else
+                snprintf(title, sizeof(title), "Purrallax Wallpaper Engine [mon:%d]", i);
             create_target(i, oi->out, oi->w, oi->h, oi->has_mode, title);
         }
         g_num_targets = g_num_outs;

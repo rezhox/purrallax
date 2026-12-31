@@ -12,8 +12,11 @@ import android.net.Uri
 import android.os.BatteryManager
 import android.os.PowerManager
 import android.service.wallpaper.WallpaperService
+import android.util.Log
 import android.view.Surface
 import android.view.SurfaceHolder
+import java.io.File
+import java.io.FileInputStream
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -117,7 +120,7 @@ class PurrallaxWallpaperService : WallpaperService() {
         override fun onSharedPreferenceChanged(sp: SharedPreferences?, key: String?) {
             if (key == "applied_uri" || key == "video_uri") {
                 val next = selectedVideoUri()?.toString()
-                if (next != currentUri || next != renderedUri) {
+                if (next != currentUri || next != renderedUri || !running.get()) {
                     renderedUri = null
                     stopPlayback()
                     applyPlaybackState()
@@ -207,8 +210,15 @@ class PurrallaxWallpaperService : WallpaperService() {
         private fun decodeLoop(uri: Uri, surface: Surface, singleFrameOnly: Boolean) {
             val extractor = MediaExtractor()
             var codec: MediaCodec? = null
+            var fis: FileInputStream? = null
             try {
-                extractor.setDataSource(this@PurrallaxWallpaperService, uri, null)
+                if (uri.scheme == "file" && !uri.path.isNullOrBlank()) {
+                    val f = File(uri.path!!)
+                    fis = FileInputStream(f)
+                    extractor.setDataSource(fis.fd)
+                } else {
+                    extractor.setDataSource(this@PurrallaxWallpaperService, uri, null)
+                }
                 var videoTrack = -1
                 var format: MediaFormat? = null
                 for (i in 0 until extractor.trackCount) {
@@ -324,10 +334,12 @@ class PurrallaxWallpaperService : WallpaperService() {
                         }
                     }
                 }
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                Log.w("Purrallax", "decodeLoop failed for $uri: ${t.message}")
             } finally {
                 try { codec?.stop() } catch (_: Throwable) {}
                 try { codec?.release() } catch (_: Throwable) {}
+                try { fis?.close() } catch (_: Throwable) {}
                 extractor.release()
                 if (!singleFrameOnly) running.set(false)
             }
