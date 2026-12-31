@@ -21,6 +21,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 #include <va/va.h>
@@ -111,11 +113,145 @@ static double g_src_fps = 30.0;
 static double g_time_base = 1.0 / 30.0;
 static double g_base_pts_sec = -1.0;
 static int64_t g_base_mono_ns = 0;
+static int64_t g_last_present_ns = 0;
 static int64_t g_last_pts_us = -1;
 static int64_t g_seek_target_us = -1;
 static int64_t g_next_due_ns = 0;
+static int g_paused = 0;
 static char g_video_path[1024] = "";
 static volatile sig_atomic_t g_stop = 0;
+
+// Optional headless memfd + SCM_RIGHTS frame-feed mode (used by KDE Plasma 6 QML bridge
+// so Blood purrallax-video handles all decoding while keeping desktop icons visible).
+#define FEED_MAGIC 0x50555252u
+#define FEED_MSG_INIT 1u
+#define FEED_MSG_FRAME 2u
+#define FEED_MSG_DMABUF 3u
+
+typedef struct {
+    uint32_t magic;
+    uint32_t kind;
+    uint32_t w;
+    uint32_t h;
+    uint32_t stride; // row bytes for INIT; slot (0/1) for FRAME; fourcc for DMABUF
+    uint32_t seq;
+    uint32_t num_objs;
+    uint32_t num_planes;
+    uint32_t offsets[4];
+    uint32_t pitches[4];
+    uint32_t obj_idx[4];
+    uint32_t mod_lo[4];
+    uint32_t mod_hi[4];
+} FeedPacket;
+
+static int g_feed_mode = 0;
+static char g_feed_sock[256] = "";
+static int g_feed_fd = -1;
+static int g_feed_shm_fd = -1;
+static uint8_t *g_feed_shm_ptr = NULL;
+static size_t g_feed_shm_size = 0;
+static int g_feed_w = 0;
+static int g_feed_h = 0;
+static int g_feed_stride = 0;
+static int g_feed_slot = 0;
+static uint32_t g_feed_seq = 0;
+static int g_feed_sent_init = 0;
+static AVFrame *g_feed_sw_frame = NULL;
+
+static void feed_close_conn(void) {
+    if (g_feed_fd >= 0) {
+        close(g_feed_fd);
+        g_feed_fd = -1;
+    }
+    g_feed_sent_init = 0;
+}
+
+static void feed_free_shm(void) {
+    if (g_feed_shm_ptr && g_feed_shm_ptr != MAP_FAILED) {
+        munmap(g_feed_shm_ptr, g_feed_shm_size);
+        g_feed_shm_ptr = NULL;
+    }
+    g_feed_shm_size = 0;
+    if (g_feed_shm_fd >= 0) {
+        close(g_feed_shm_fd);
+        g_feed_shm_fd = -1;
+    }
+    g_feed_w = 0;
+    g_feed_h = 0;
+    g_feed_stride = 0;
+    g_feed_sent_init = 0;
+}
+
+static int feed_send_pkt_fds(const FeedPacket *pkt, const int *fds, int nfds) {
+    if (g_feed_fd < 0) return -1;
+    struct iovec iov = { .iov_base = (void *)pkt, .iov_len = sizeof(*pkt) };
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    char cbuf[CMSG_SPACE(sizeof(int) * 4)];
+    if (fds && nfds > 0) {
+        if (nfds > 4) nfds = 4;
+        memset(cbuf, 0, sizeof(cbuf));
+        msg.msg_control = cbuf;
+        msg.msg_controllen = CMSG_SPACE((size_t)nfds * sizeof(int));
+        struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
+        cm->cmsg_level = SOL_SOCKET;
+        cm->cmsg_type = SCM_RIGHTS;
+        cm->cmsg_len = CMSG_LEN((size_t)nfds * sizeof(int));
+        memcpy(CMSG_DATA(cm), fds, (size_t)nfds * sizeof(int));
+    }
+    ssize_t n = sendmsg(g_feed_fd, &msg, MSG_NOSIGNAL);
+    if (n != (ssize_t)sizeof(*pkt)) {
+        feed_close_conn();
+        return -1;
+    }
+    return 0;
+}
+
+static int feed_send_pkt(const FeedPacket *pkt, int fd_to_send) {
+    if (fd_to_send >= 0) return feed_send_pkt_fds(pkt, &fd_to_send, 1);
+    return feed_send_pkt_fds(pkt, NULL, 0);
+}
+
+static int feed_ensure_conn(void) {
+    if (g_feed_fd >= 0) return 0;
+    int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    if (strlen(g_feed_sock) >= sizeof(addr.sun_path)) {
+        close(fd);
+        return -1;
+    }
+    strcpy(addr.sun_path, g_feed_sock);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        close(fd);
+        return -1;
+    }
+    g_feed_fd = fd;
+    g_feed_sent_init = 0;
+    return 0;
+}
+
+static int feed_ensure_shm(int w, int h) {
+    int stride = w * 4;
+    size_t need = (size_t)stride * (size_t)h * 2u;
+    if (g_feed_shm_fd >= 0 && g_feed_w == w && g_feed_h == h && g_feed_shm_size == need)
+        return 0;
+    feed_free_shm();
+    g_feed_shm_fd = memfd_create("purrallax-kde-shm", MFD_CLOEXEC);
+    if (g_feed_shm_fd < 0) return -1;
+    if (ftruncate(g_feed_shm_fd, (off_t)need) < 0) { feed_free_shm(); return -1; }
+    g_feed_shm_ptr = (uint8_t *)mmap(NULL, need, PROT_READ | PROT_WRITE, MAP_SHARED, g_feed_shm_fd, 0);
+    if (g_feed_shm_ptr == MAP_FAILED) { g_feed_shm_ptr = NULL; feed_free_shm(); return -1; }
+    g_feed_shm_size = need;
+    g_feed_w = w;
+    g_feed_h = h;
+    g_feed_stride = stride;
+    return 0;
+}
 
 static void resolve_runtime_file(const char *name, char *out, size_t cap) {
     const char *xdg = getenv("XDG_RUNTIME_DIR");
@@ -471,7 +607,8 @@ static int try_open_vaapi(const AVCodec *codec, AVStream *st) {
             break;
         }
     }
-    if (!found_va || !g_dmabuf || !g_nv12_seen) return -1;
+    if (!found_va) return -1;
+    if (!g_feed_mode && (!g_dmabuf || !g_nv12_seen)) return -1;
 
     // Auto-probe /dev/dri/renderD* (with PURR_DRM_DEVICE override)
     const char *env_dev = getenv("PURR_DRM_DEVICE");
@@ -510,7 +647,7 @@ static int try_open_vaapi(const AVCodec *codec, AVStream *st) {
 }
 
 static int open_sw_decoder(const AVCodec *codec, AVStream *st) {
-    if (!g_shm) return -1;
+    if (!g_feed_mode && !g_shm) return -1;
     g_dec = avcodec_alloc_context3(codec);
     if (!g_dec) return -1;
     if (avcodec_parameters_to_context(g_dec, st->codecpar) < 0) {
@@ -559,15 +696,24 @@ int32_t purr_dmabuf_init(const char *video_path) {
         }
     }
 
-    g_wl = wl_display_connect(NULL);
-    if (!g_wl) return -1;
-    struct wl_registry *reg = wl_display_get_registry(g_wl);
-    wl_registry_add_listener(reg, &g_reg_l, NULL);
-    wl_display_roundtrip(g_wl);
-    wl_display_roundtrip(g_wl);
-    wl_registry_destroy(reg);
+    const char *env_feed = getenv("PURR_FRAME_SOCK");
+    if (env_feed && env_feed[0] != '\0') {
+        g_feed_mode = 1;
+        strncpy(g_feed_sock, env_feed, sizeof(g_feed_sock) - 1);
+        g_feed_sock[sizeof(g_feed_sock) - 1] = '\0';
+        g_surface_kind = 3;
+    } else {
+        g_feed_mode = 0;
+        g_wl = wl_display_connect(NULL);
+        if (!g_wl) return -1;
+        struct wl_registry *reg = wl_display_get_registry(g_wl);
+        wl_registry_add_listener(reg, &g_reg_l, NULL);
+        wl_display_roundtrip(g_wl);
+        wl_display_roundtrip(g_wl);
+        wl_registry_destroy(reg);
 
-    if (!g_comp || (!g_dmabuf && !g_shm) || (!g_layer_shell && !g_xdg_base)) return -2;
+        if (!g_comp || (!g_dmabuf && !g_shm) || (!g_layer_shell && !g_xdg_base)) return -2;
+    }
 
     if (avformat_open_input(&g_fmt, video_path, NULL, NULL) < 0) return -4;
     if (avformat_find_stream_info(g_fmt, NULL) < 0) return -5;
@@ -588,8 +734,10 @@ int32_t purr_dmabuf_init(const char *video_path) {
         : (1.0 / g_src_fps);
     g_base_pts_sec = -1.0;
     g_base_mono_ns = 0;
+    g_last_present_ns = 0;
     g_last_pts_us = -1;
     g_next_due_ns = 0;
+    g_paused = 0;
     strncpy(g_video_path, video_path, sizeof(g_video_path) - 1);
     g_video_path[sizeof(g_video_path) - 1] = '\0';
     load_resume_state(g_video_path);
@@ -608,12 +756,18 @@ int32_t purr_dmabuf_init(const char *video_path) {
     g_pkt = av_packet_alloc();
     g_tmp_frame = av_frame_alloc();
     g_last_frame = av_frame_alloc();
+    if (g_feed_mode) g_feed_sw_frame = av_frame_alloc();
     if (!g_pkt || !g_tmp_frame || !g_last_frame) return -12;
     for (int i = 0; i < RING_SIZE; i++) {
         g_ring[i].frame = av_frame_alloc();
         if (!g_ring[i].frame) return -12;
     }
     malloc_trim(0);
+
+    if (g_feed_mode) {
+        (void)feed_ensure_conn();
+        return g_surface_kind;
+    }
 
     int use_span = (strcmp(g_arrange, "span") == 0 && g_monitor_idx < 0 && g_num_outs > 1 && !g_layer_shell);
     if (use_span) {
@@ -674,17 +828,29 @@ static BufferSlot *find_free_slot(void) {
 
 int32_t purr_dmabuf_present_next(void) {
     if (g_stop) return -2;
-    wl_display_dispatch_pending(g_wl);
-    if (any_frame_pending()) return 0;
+    if (g_wl) wl_display_dispatch_pending(g_wl);
+    if (g_paused) return 0;
+    if (!g_feed_mode && any_frame_pending()) return 0;
 
     int64_t now = mono_ns();
     if (g_next_due_ns > 0 && now < g_next_due_ns) return 0;
 
-    BufferSlot *slot = find_free_slot();
-    if (!slot) {
-        wl_display_dispatch(g_wl);
+    // After overview / app-drawer / workspace switch / compositor stall, rebase the
+    // PTS clock so playback resumes smoothly at 1.0x instead of fast-forwarding.
+    if (g_last_present_ns > 0 && (now - g_last_present_ns) > 250000000LL) {
+        g_base_pts_sec = -1.0;
+        g_base_mono_ns = now;
+        g_next_due_ns = now;
+    }
+
+    BufferSlot *slot = NULL;
+    if (!g_feed_mode) {
         slot = find_free_slot();
-        if (!slot) return 0;
+        if (!slot) {
+            wl_display_dispatch(g_wl);
+            slot = find_free_slot();
+            if (!slot) return 0;
+        }
     }
 
     int got = 0;
@@ -712,10 +878,12 @@ int32_t purr_dmabuf_present_next(void) {
                 g_base_pts_sec = pts;
                 g_base_mono_ns = now;
             } else if (pts >= 0.0 && target_pts_sec >= 0.0) {
-                // Keep exact 1.0x speed under any FPS cap by dropping frames behind schedule.
-                if (pts < g_base_pts_sec - 0.5 || pts > target_pts_sec + 1.5) {
+                // Keep exact 1.0x speed under any FPS cap; rebase on large stalls (>0.35s)
+                // so returning from overview/app-drawer never fast-forwards the video.
+                if (pts < g_base_pts_sec - 0.5 || pts > target_pts_sec + 1.5 || (target_pts_sec - pts) > 0.35) {
                     g_base_pts_sec = pts;
                     g_base_mono_ns = now;
+                    target_pts_sec = pts;
                 } else if (pts + 0.004 < target_pts_sec && skips < 16) {
                     av_frame_unref(g_tmp_frame);
                     skips++;
@@ -758,6 +926,123 @@ int32_t purr_dmabuf_present_next(void) {
         (void)av_frame_ref(g_last_frame, g_tmp_frame);
     }
 
+    if (g_feed_mode) {
+        // Primary zero-copy path: export VA-API surface directly as DRM PRIME 2 NV12 DMA-BUF.
+        // Zero av_hwframe_transfer_data, zero sws_scale, zero memfd, zero CPU pixel copy!
+        if (g_tmp_frame->format == AV_PIX_FMT_VAAPI && g_hw_dev && feed_ensure_conn() == 0) {
+            AVHWDeviceContext *hwctx = (AVHWDeviceContext *)g_hw_dev->data;
+            AVVAAPIDeviceContext *vactx = (AVVAAPIDeviceContext *)hwctx->hwctx;
+            VASurfaceID sid = (VASurfaceID)(uintptr_t)g_tmp_frame->data[3];
+            VADRMPRIMESurfaceDescriptor desc;
+            memset(&desc, 0, sizeof(desc));
+            VAStatus vs = vaExportSurfaceHandle(
+                vactx->display, sid,
+                VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+                VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_COMPOSED_LAYERS,
+                &desc
+            );
+            if (vs == VA_STATUS_SUCCESS && desc.num_layers >= 1 && desc.layers[0].num_planes >= 2) {
+                FeedPacket dp;
+                memset(&dp, 0, sizeof(dp));
+                dp.magic = FEED_MAGIC;
+                dp.kind = FEED_MSG_DMABUF;
+                dp.w = (uint32_t)g_tmp_frame->width;
+                dp.h = (uint32_t)g_tmp_frame->height;
+                dp.stride = DRM_FORMAT_NV12;
+                dp.seq = ++g_feed_seq;
+                int nobj = (int)(desc.num_objects < 4 ? desc.num_objects : 4);
+                int npl = (int)(desc.layers[0].num_planes < 4 ? desc.layers[0].num_planes : 4);
+                dp.num_objs = (uint32_t)nobj;
+                dp.num_planes = (uint32_t)npl;
+                int fds[4] = {-1, -1, -1, -1};
+                for (int o = 0; o < nobj; o++) fds[o] = desc.objects[o].fd;
+                for (int p = 0; p < npl; p++) {
+                    uint32_t oi = desc.layers[0].object_index[p];
+                    uint64_t mod = (oi < desc.num_objects) ? desc.objects[oi].drm_format_modifier : 0;
+                    dp.offsets[p] = desc.layers[0].offset[p];
+                    dp.pitches[p] = desc.layers[0].pitch[p];
+                    dp.obj_idx[p] = oi;
+                    dp.mod_lo[p] = (uint32_t)(mod & 0xffffffffu);
+                    dp.mod_hi[p] = (uint32_t)(mod >> 32);
+                }
+                int rc = feed_send_pkt_fds(&dp, fds, nobj);
+                for (uint32_t i = 0; i < desc.num_objects && i < 4; i++) {
+                    if (desc.objects[i].fd >= 0) close(desc.objects[i].fd);
+                }
+                if (rc == 0) {
+                    av_frame_unref(g_tmp_frame);
+                    g_frames++;
+                    int64_t iv = frame_interval_ns();
+                    int64_t after = mono_ns();
+                    g_last_present_ns = after;
+                    if (g_next_due_ns == 0 || (after - g_next_due_ns) > (iv * 2)) g_next_due_ns = after + iv;
+                    else g_next_due_ns += iv;
+                    return 0;
+                }
+            } else {
+                for (uint32_t i = 0; i < desc.num_objects && i < 4; i++) {
+                    if (desc.objects[i].fd >= 0) close(desc.objects[i].fd);
+                }
+            }
+        }
+        // Fallback: memfd BGRA software path (used when VA-API is unavailable).
+        AVFrame *src = g_tmp_frame;
+        if (src->format == AV_PIX_FMT_VAAPI) {
+            if (!g_feed_sw_frame) g_feed_sw_frame = av_frame_alloc();
+            av_frame_unref(g_feed_sw_frame);
+            if (av_hwframe_transfer_data(g_feed_sw_frame, src, 0) < 0) {
+                av_frame_unref(g_tmp_frame);
+                return 0;
+            }
+            src = g_feed_sw_frame;
+        }
+        int sw = src->width, sh = src->height;
+        int dw = sw, dh = sh;
+        if (dw > 1920) {
+            dh = (int)(((double)sh * 1920.0) / (double)sw);
+            dw = 1920;
+            if (dh < 2) dh = 2;
+        }
+        if (dw > 0 && dh > 0 && feed_ensure_shm(dw, dh) == 0) {
+            if (!g_sws || g_sws_w != sw || g_sws_h != sh || g_sws_fmt != src->format) {
+                if (g_sws) sws_freeContext(g_sws);
+                g_sws = sws_getContext(sw, sh, (enum AVPixelFormat)src->format,
+                                       dw, dh, AV_PIX_FMT_BGRA, SWS_FAST_BILINEAR, NULL, NULL, NULL);
+                g_sws_w = sw; g_sws_h = sh; g_sws_fmt = src->format;
+            }
+            if (g_sws) {
+                int sidx = g_feed_slot & 1;
+                size_t slot_bytes = (size_t)g_feed_stride * (size_t)dh;
+                uint8_t *dst_ptr = g_feed_shm_ptr + (size_t)sidx * slot_bytes;
+                uint8_t *dst_data[4] = { dst_ptr, NULL, NULL, NULL };
+                int dst_lines[4] = { g_feed_stride, 0, 0, 0 };
+                sws_scale(g_sws, (const uint8_t *const *)src->data, src->linesize,
+                          0, sh, dst_data, dst_lines);
+                if (feed_ensure_conn() == 0) {
+                    if (!g_feed_sent_init) {
+                        FeedPacket init = { FEED_MAGIC, FEED_MSG_INIT, (uint32_t)dw, (uint32_t)dh, (uint32_t)g_feed_stride, 0 };
+                        if (feed_send_pkt(&init, g_feed_shm_fd) == 0)
+                            g_feed_sent_init = 1;
+                    }
+                    if (g_feed_sent_init) {
+                        g_feed_seq++;
+                        FeedPacket fp = { FEED_MAGIC, FEED_MSG_FRAME, (uint32_t)dw, (uint32_t)dh, (uint32_t)sidx, g_feed_seq };
+                        (void)feed_send_pkt(&fp, -1);
+                        g_feed_slot = sidx ^ 1;
+                    }
+                }
+            }
+        }
+        av_frame_unref(g_tmp_frame);
+        g_frames++;
+        int64_t iv = frame_interval_ns();
+        int64_t after = mono_ns();
+        g_last_present_ns = after;
+        if (g_next_due_ns == 0 || (after - g_next_due_ns) > (iv * 2)) g_next_due_ns = after + iv;
+        else g_next_due_ns += iv;
+        return 0;
+    }
+
     if (g_use_shm) {
         int fw = g_tmp_frame->width;
         int fh = g_tmp_frame->height;
@@ -795,6 +1080,7 @@ int32_t purr_dmabuf_present_next(void) {
 
         int64_t iv = frame_interval_ns();
         int64_t after = mono_ns();
+        g_last_present_ns = after;
         if (g_next_due_ns == 0 || (after - g_next_due_ns) > (iv * 2)) g_next_due_ns = after + iv;
         else g_next_due_ns += iv;
         return 0;
@@ -894,6 +1180,7 @@ int32_t purr_dmabuf_present_next(void) {
 
     int64_t iv = frame_interval_ns();
     int64_t after = mono_ns();
+    g_last_present_ns = after;
     if (g_next_due_ns == 0 || (after - g_next_due_ns) > (iv * 2)) {
         g_next_due_ns = after + iv;
     } else {
@@ -909,7 +1196,10 @@ int32_t purr_dmabuf_wait(int32_t timeout_ms) {
         if (cap >= 1 && cap <= 240 && g_live_fps == 0) g_cap_fps = cap;
     }
     int32_t wait_ms = timeout_ms > 0 ? timeout_ms : 33;
-    if (any_frame_pending()) {
+    if (g_paused) {
+        // Block at 0% CPU while paused in-place (still wakes for Wayland pings & stdin).
+        wait_ms = -1;
+    } else if (any_frame_pending()) {
         if (wait_ms < 8) wait_ms = 16;
     } else if (g_next_due_ns > 0) {
         int64_t rem_ns = g_next_due_ns - mono_ns();
@@ -922,17 +1212,21 @@ int32_t purr_dmabuf_wait(int32_t timeout_ms) {
         }
     }
     struct pollfd pfds[2];
+    int nfds = 1;
     pfds[0].fd = STDIN_FILENO;
     pfds[0].events = POLLIN;
     pfds[0].revents = 0;
-    pfds[1].fd = wl_display_get_fd(g_wl);
-    pfds[1].events = POLLIN;
-    pfds[1].revents = 0;
+    if (g_wl) {
+        pfds[1].fd = wl_display_get_fd(g_wl);
+        pfds[1].events = POLLIN;
+        pfds[1].revents = 0;
+        nfds = 2;
+    }
 
-    int pr = poll(pfds, 2, wait_ms);
+    int pr = poll(pfds, nfds, wait_ms);
     if (g_stop) return -2;
     if (pr <= 0) return 0;
-    if (pfds[1].revents & POLLIN) wl_display_dispatch(g_wl);
+    if (nfds == 2 && (pfds[1].revents & POLLIN)) wl_display_dispatch(g_wl);
     if (pfds[0].revents & POLLHUP) return -2;
     if (pfds[0].revents & POLLIN) {
         char buf[256];
@@ -942,17 +1236,31 @@ int32_t purr_dmabuf_wait(int32_t timeout_ms) {
         char *save = NULL;
         for (char *line = strtok_r(buf, "\r\n", &save); line; line = strtok_r(NULL, "\r\n", &save)) {
             if (strncmp(line, "quit", 4) == 0) return -2;
-            if (strncmp(line, "fps ", 4) == 0) {
+            if (strcmp(line, "pause on") == 0 || strcmp(line, "pause 1") == 0 || strcmp(line, "pause") == 0) {
+                if (!g_paused) {
+                    g_paused = 1;
+                    save_resume_state();
+                }
+            } else if (strcmp(line, "pause off") == 0 || strcmp(line, "pause 0") == 0 || strcmp(line, "resume") == 0) {
+                if (g_paused) {
+                    g_paused = 0;
+                    g_base_pts_sec = -1.0;
+                    g_last_present_ns = 0;
+                    g_next_due_ns = mono_ns();
+                }
+            } else if (strncmp(line, "fps ", 4) == 0) {
                 int f = atoi(line + 4);
                 if (f == 0) {
                     g_live_fps = 0;
                     g_cap_fps = 0;
                     g_base_pts_sec = -1.0;
+                    g_last_present_ns = 0;
                     g_next_due_ns = mono_ns();
                 } else if (f >= 15 && f <= 240) {
                     g_live_fps = f;
                     g_cap_fps = f;
                     g_base_pts_sec = -1.0;
+                    g_last_present_ns = 0;
                     g_next_due_ns = mono_ns();
                 }
             }
@@ -967,6 +1275,9 @@ uint64_t purr_dmabuf_frames(void) { return g_frames; }
 
 void purr_dmabuf_shutdown(void) {
     save_resume_state();
+    feed_close_conn();
+    feed_free_shm();
+    if (g_feed_sw_frame) av_frame_free(&g_feed_sw_frame);
     if (g_last_frame) av_frame_free(&g_last_frame);
     for (int i = 0; i < RING_SIZE; i++) {
         release_slot(&g_ring[i]);

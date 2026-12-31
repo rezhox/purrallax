@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import base64
+import gzip
 import hashlib
 import json
 import math
@@ -173,6 +174,17 @@ button.purr-primary:hover {
 button.purr-primary:active {
     background-color: #c6c6c7;
     transform: scale(0.98);
+}
+
+button.purr-primary:disabled {
+    background-color: #2b2b2f;
+    color: #9e9fa4;
+}
+
+button.purr-primary.purr-busy:disabled {
+    background-color: #252529;
+    color: #f5f5f7;
+    border: 1px solid #3a3a40;
 }
 
 button.purr-secondary {
@@ -1016,9 +1028,18 @@ def daemon_socket_path() -> str:
     return f"{xdg}/purrallax.sock" if xdg else f"/tmp/purrallax-{os.getuid()}.sock"
 
 
+def kde_frame_socket_path() -> str:
+    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    return f"{xdg}/purrallax-frame.sock" if xdg else f"/tmp/purrallax-frame-{os.getuid()}.sock"
+
+
 def _spawn_daemon_detached(daemon_bin: Path, render_bin: Path) -> None:
     """Start the daemon outside the Studio app scope so closing Studio keeps the wallpaper alive."""
     DAEMON_CWD.mkdir(parents=True, exist_ok=True)
+    is_kde = "kde" in os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
+    extra_env = dict(os.environ)
+    if is_kde:
+        extra_env["PURR_FRAME_SOCK"] = kde_frame_socket_path()
     if shutil.which("systemd-run"):
         cmd = [
             "systemd-run", "--user", "--quiet", "--collect",
@@ -1030,9 +1051,9 @@ def _spawn_daemon_detached(daemon_bin: Path, render_bin: Path) -> None:
             "XDG_SESSION_TYPE", "XDG_SESSION_DESKTOP", "DBUS_SESSION_BUS_ADDRESS",
             "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "HOME", "USER",
             "LANG", "LC_ALL", "PURR_HEADLESS", "PURR_ALLOW_UNANCHORED",
-            "LIBVA_DRIVER_NAME",
+            "LIBVA_DRIVER_NAME", "PURR_FRAME_SOCK",
         ):
-            val = os.environ.get(key)
+            val = extra_env.get(key)
             if val:
                 cmd.append(f"--setenv={key}={val}")
         cmd += [str(daemon_bin), str(render_bin)]
@@ -1048,6 +1069,7 @@ def _spawn_daemon_detached(daemon_bin: Path, render_bin: Path) -> None:
     subprocess.Popen(
         [str(daemon_bin), str(render_bin)],
         cwd=str(DAEMON_CWD),
+        env=extra_env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -1055,12 +1077,46 @@ def _spawn_daemon_detached(daemon_bin: Path, render_bin: Path) -> None:
     )
 
 
+def _running_daemon_matches_session() -> bool:
+    """Return False if a live purrallaxd belongs to a different desktop mode (KDE feed vs GNOME/X11)."""
+    want_kde = "kde" in os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
+    uid = os.getuid()
+    try:
+        for entry in os.scandir("/proc"):
+            if not entry.name.isdigit():
+                continue
+            try:
+                if os.stat(entry.path).st_uid != uid:
+                    continue
+                comm = Path(entry.path, "comm").read_text("utf-8", errors="ignore").strip()
+                if comm != "purrallaxd":
+                    continue
+                env_raw = Path(entry.path, "environ").read_bytes()
+                has_feed = any(part.startswith(b"PURR_FRAME_SOCK=") for part in env_raw.split(b"\0"))
+                if has_feed != want_kde:
+                    return False
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return True
+
+
 def ensure_daemon_running() -> tuple[bool, str]:
     sock_path = daemon_socket_path()
     if os.path.exists(sock_path):
         ok, _ = send_ipc("status")
         if ok:
-            return True, ""
+            if _running_daemon_matches_session():
+                return True, ""
+            send_ipc("quit")
+            for _ in range(20):
+                time.sleep(0.05)
+                if not os.path.exists(sock_path):
+                    break
+                ok2, _ = send_ipc("status")
+                if not ok2:
+                    break
     daemon_bin = BIN_DIR / "purrallaxd"
     render_bin = BIN_DIR / "purrallax-render"
     if not daemon_bin.is_file() or not render_bin.is_file():
@@ -1279,6 +1335,35 @@ class PurrallaxApp(Adw.Application):
                 }
         return None
 
+    def _sync_apply_btn(self) -> None:
+        btn = getattr(self, "apply_btn", None)
+        lbl = getattr(self, "apply_btn_label", None)
+        ldr = getattr(self, "apply_btn_loader", None)
+        if btn is None or lbl is None or ldr is None:
+            return
+        if getattr(self, "_busy_1080p", False):
+            lbl.set_label(getattr(self, "_apply_busy_label", "Processing…"))
+            btn.add_css_class("purr-busy")
+            btn.set_sensitive(False)
+            ldr.set_visible(True)
+            ldr.start()
+            return
+        btn.remove_css_class("purr-busy")
+        ldr.stop()
+        ldr.set_visible(False)
+        sel = getattr(self, "selected", None)
+        if sel is None:
+            lbl.set_label("Apply")
+            btn.set_sensitive(False)
+            return
+        lm = str(self.cfg.get("last_media", ""))
+        if lm and str(sel.get("media", "")) == lm:
+            lbl.set_label("Applied")
+            btn.set_sensitive(False)
+        else:
+            lbl.set_label("Apply")
+            btn.set_sensitive(True)
+
     def _reapply_active_async(self, label: str, done_toast: str) -> None:
         item = self._active_wallpaper_item()
         if not item:
@@ -1286,19 +1371,32 @@ class PurrallaxApp(Adw.Application):
         if self._busy_1080p:
             return
         self._busy_1080p = True
+        self._apply_busy_label = "Optimizing…" if self.cfg.get("downscale_1080p", False) else "Applying…"
         sw = self._switches.get("downscale_1080p")
         if sw is not None:
             sw.set_sensitive(False)
         self._set_busy_status(True, label)
+        self._sync_apply_btn()
+        max_h = self._max_monitor_height()
+
+        def on_stage(stage_text: str) -> None:
+            def upd() -> bool:
+                if self._busy_1080p:
+                    self._apply_busy_label = stage_text
+                    self._set_busy_status(True, stage_text)
+                    self._sync_apply_btn()
+                return False
+            GLib.idle_add(upd)
 
         def worker() -> None:
-            ok, msg = self._apply_item_headless(item)
+            ok, msg = self._apply_item_headless(item, max_h=max_h, on_stage=on_stage)
 
             def finish() -> bool:
                 self._busy_1080p = False
                 if sw is not None:
                     sw.set_sensitive(True)
                 self._set_busy_status(False)
+                self._sync_apply_btn()
                 if ok and not msg.startswith("err"):
                     self.toast(done_toast)
                 elif msg:
@@ -1311,6 +1409,8 @@ class PurrallaxApp(Adw.Application):
 
     def _on_window_close(self, _win: Adw.ApplicationWindow) -> bool:
         self._preview.shutdown()
+        if hasattr(self, "apply_btn_loader"):
+            self.apply_btn_loader.stop()
         if hasattr(self, "busy_loader"):
             self.busy_loader.stop()
         if hasattr(self, "launch_loader"):
@@ -1566,13 +1666,22 @@ class PurrallaxApp(Adw.Application):
         self.pause_btn.set_size_request(86, -1)
         self.pause_btn.get_child().set_halign(Gtk.Align.CENTER)
         self.pause_btn.connect("clicked", self.on_toggle_pause)
-        apply_btn = Gtk.Button(label="Apply")
-        apply_btn.add_css_class("purr-primary")
-        apply_btn.set_hexpand(True)
-        apply_btn.get_child().set_halign(Gtk.Align.CENTER)
-        apply_btn.connect("clicked", self.on_apply_selected)
+        self.apply_btn = Gtk.Button()
+        self.apply_btn.add_css_class("purr-primary")
+        self.apply_btn.set_hexpand(True)
+        apply_inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        apply_inner.set_halign(Gtk.Align.CENTER)
+        apply_inner.set_valign(Gtk.Align.CENTER)
+        self.apply_btn_loader = PurrallaxLogoLoader(size=16, animate=True)
+        self.apply_btn_loader.set_visible(False)
+        self.apply_btn_label = Gtk.Label(label="Apply")
+        apply_inner.append(self.apply_btn_loader)
+        apply_inner.append(self.apply_btn_label)
+        self.apply_btn.set_child(apply_inner)
+        self.apply_btn.connect("clicked", self.on_apply_selected)
         btn_row.append(self.pause_btn)
-        btn_row.append(apply_btn)
+        btn_row.append(self.apply_btn)
+        self._sync_apply_btn()
         insp_in.append(btn_row)
 
         insp.append(insp_in)
@@ -1628,7 +1737,7 @@ class PurrallaxApp(Adw.Application):
 
     def _write_bars_conf(self) -> None:
         trans = bool(self.cfg.get("translucent_bars", False))
-        blur = bool(self.cfg.get("dynamic_blur", False))
+        blur = bool(self.cfg.get("dynamic_blur", False)) if trans else False
         mode = "blur" if blur else ("translucent" if trans else "disabled")
         conf_dir = CONFIG_PATH.parent
         conf_dir.mkdir(parents=True, exist_ok=True)
@@ -1641,13 +1750,386 @@ class PurrallaxApp(Adw.Application):
         )
         tmp.replace(conf_dir / "bars.conf")
 
+    def _is_kde_session(self) -> bool:
+        return "kde" in os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
+
+    def _kde_eval(self, script: str) -> str | None:
+        if not shutil.which("qdbus6"):
+            return None
+        try:
+            res = subprocess.run(
+                ["qdbus6", "org.kde.plasmashell", "/PlasmaShell",
+                 "org.kde.PlasmaShell.evaluateScript", script],
+                capture_output=True, text=True, timeout=3.0,
+            )
+            if res.returncode == 0:
+                return res.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return None
+
+    def _is_kde_dark_scheme(self) -> bool:
+        if not shutil.which("kreadconfig6"):
+            return True
+        try:
+            scheme = subprocess.check_output(
+                ["kreadconfig6", "--file", "kdeglobals", "--group", "General", "--key", "ColorScheme"],
+                text=True, timeout=2.0,
+            ).strip().lower()
+            return ("dark" in scheme) if scheme else True
+        except (OSError, subprocess.SubprocessError):
+            return True
+
+    def _ensure_kde_glass_theme(self, blur: bool) -> bool:
+        """Build a minimal ~/.local/share/plasma/desktoptheme/purrallax-glass overlay
+        from the user's installed Breeze theme (keeps Purrallax repo 100% MIT).
+        - blur=False (Translucent): completely transparent panel (0.0 fill, no border/shadow),
+          readable tinted dialogs/popups.
+        - blur=True (Dynamic blur): Blur-my-Shell style frosted glass with readable contrast
+          in both BreezeLight and BreezeDark."""
+        base = Path("/usr/share/plasma/desktoptheme/default")
+        if not base.is_dir():
+            return False
+        is_dark = self._is_kde_dark_scheme()
+        dst = Path.home() / ".local" / "share" / "plasma" / "desktoptheme" / "purrallax-glass"
+        dst.mkdir(parents=True, exist_ok=True)
+        meta = {
+            "KPlugin": {
+                "Authors": [{"Name": "rezhox"}],
+                "Description": "Translucent glass panel and popup overlay generated by Purrallax.",
+                "EnabledByDefault": True,
+                "Id": "purrallax-glass",
+                "License": "MIT",
+                "Name": "Purrallax Glass",
+                "Version": "1.1",
+            },
+            "X-Plasma-API": "5.0",
+        }
+        (dst / "metadata.json").write_text(json.dumps(meta, indent=2), "utf-8")
+        blur_flag = "true" if blur else "false"
+        # Inherit all icons/widgets/colors from default; only tune panel/dialog fill opacity.
+        (dst / "plasmarc").write_text(
+            "[Settings]\n"
+            "FallbackTheme=default\n\n"
+            "[AdaptiveTransparency]\n"
+            "enabled=false\n\n"
+            "[BlurBehindEffect]\n"
+            f"enabled={blur_flag}\n",
+            "utf-8",
+        )
+        if blur:
+            # Frosted glass tuned for text contrast in Light vs Dark mode.
+            panel_alpha = "0.28" if is_dark else "0.52"
+            dialog_alpha = "0.42" if is_dark else "0.66"
+            border_alpha = "0.14" if is_dark else "0.24"
+        else:
+            # Translucent-only = completely transparent taskbar (zero fill, zero border, zero shadow).
+            panel_alpha = "0"
+            dialog_alpha = "0.62" if is_dark else "0.74"
+            border_alpha = "0"
+
+        specs = [
+            ("widgets/panel-background.svgz", panel_alpha, True),
+            ("translucent/widgets/panel-background.svgz", panel_alpha, True),
+            ("dialogs/background.svgz", dialog_alpha, False),
+            ("translucent/dialogs/background.svgz", dialog_alpha, False),
+        ]
+        try:
+            for rel, alpha, is_panel in specs:
+                src_svg = base / rel
+                if not src_svg.is_file():
+                    continue
+                out_svg = dst / rel
+                out_svg.parent.mkdir(parents=True, exist_ok=True)
+                raw = gzip.open(src_svg, "rt", encoding="utf-8", errors="ignore").read()
+                patched = raw.replace("opacity:0.85;fill:currentColor", f"opacity:{alpha};fill:currentColor")
+                patched = patched.replace("opacity:0.85;fill:", f"opacity:{alpha};fill:")
+                if is_panel:
+                    # Tune or remove the 1px panel border edge line.
+                    patched = patched.replace('style="opacity:0.5"', f'style="opacity:{border_alpha}"')
+                    if not blur:
+                        # Remove panel drop shadow in completely transparent mode.
+                        for sh in ("opacity:.2", "opacity:.1", "opacity:.05", "opacity:.025", "opacity:0.2", "opacity:0.1"):
+                            patched = patched.replace(sh, "opacity:0")
+                with gzip.open(out_svg, "wt", encoding="utf-8") as gf:
+                    gf.write(patched)
+            # Drop Plasma's cached SVG theme pixmaps so changes take effect immediately.
+            cache_dir = Path.home() / ".cache"
+            if cache_dir.is_dir():
+                for kc in cache_dir.glob("plasma_theme_purrallax-glass*.kcache"):
+                    kc.unlink(missing_ok=True)
+            return True
+        except OSError:
+            return False
+
+    def _apply_kde_bars(self, trans: bool, blur: bool) -> None:
+        if not self._is_kde_session():
+            return
+        # Save the user's original Plasma desktop theme once before switching.
+        if trans and "orig_kde_theme" not in self.cfg and shutil.which("kreadconfig6"):
+            try:
+                cur = subprocess.check_output(
+                    ["kreadconfig6", "--file", "plasmarc", "--group", "Theme", "--key", "name"],
+                    text=True, timeout=2.0,
+                ).strip()
+                if cur != "purrallax-glass":
+                    self.cfg["orig_kde_theme"] = cur or "default"
+                    save_config(self.cfg)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        # Switch Plasma desktop theme live (gives true glassy ~0.28 panel / ~0.38 popup opacity).
+        if shutil.which("plasma-apply-desktoptheme"):
+            try:
+                if trans and self._ensure_kde_glass_theme(blur):
+                    # Toggle away briefly if already active so plasmashell reloads the updated SVG/plasmarc.
+                    cur_theme = ""
+                    if shutil.which("kreadconfig6"):
+                        cur_theme = subprocess.check_output(
+                            ["kreadconfig6", "--file", "plasmarc", "--group", "Theme", "--key", "name"],
+                            text=True, timeout=2.0,
+                        ).strip()
+                    if cur_theme == "purrallax-glass":
+                        subprocess.run(
+                            ["plasma-apply-desktoptheme", "default"],
+                            timeout=4.0, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        )
+                    subprocess.run(
+                        ["plasma-apply-desktoptheme", "purrallax-glass"],
+                        timeout=4.0, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    )
+                else:
+                    orig_t = str(self.cfg.get("orig_kde_theme") or "default")
+                    subprocess.run(
+                        ["plasma-apply-desktoptheme", orig_t],
+                        timeout=4.0, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    )
+            except (OSError, subprocess.SubprocessError):
+                pass
+        # Plasma 6 panel opacity: opaque / translucent
+        opacity = "translucent" if trans else "opaque"
+        self._kde_eval(
+            'var p = panels();'
+            f'for (var i = 0; i < p.length; i++) {{ p[i].opacity = "{opacity}"; p[i].reloadConfig(); }}'
+        )
+        # KWin blur effect (dynamic blur behind translucent panels, popups, menus)
+        if shutil.which("kwriteconfig6"):
+            try:
+                subprocess.run(
+                    ["kwriteconfig6", "--file", "kwinrc", "--group", "Plugins",
+                     "--key", "blurEnabled", "true" if blur else "false"],
+                    timeout=2.0, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                if blur:
+                    subprocess.run(
+                        ["kwriteconfig6", "--file", "kwinrc", "--group", "Effect-blur",
+                         "--key", "BlurStrength", "15"],
+                        timeout=2.0, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    )
+                    subprocess.run(
+                        ["kwriteconfig6", "--file", "kwinrc", "--group", "Effect-blur",
+                         "--key", "NoiseStrength", "0"],
+                        timeout=2.0, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    )
+            except (OSError, subprocess.SubprocessError):
+                pass
+        if shutil.which("qdbus6"):
+            try:
+                if blur:
+                    subprocess.run(
+                        ["qdbus6", "org.kde.KWin", "/Effects",
+                         "org.kde.kwin.Effects.loadEffect", "blur"],
+                        timeout=2.0, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    )
+                    subprocess.run(
+                        ["qdbus6", "org.kde.KWin", "/Effects",
+                         "org.kde.kwin.Effects.reconfigureEffect", "blur"],
+                        timeout=2.0, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    )
+                else:
+                    subprocess.run(
+                        ["qdbus6", "org.kde.KWin", "/Effects",
+                         "org.kde.kwin.Effects.unloadEffect", "blur"],
+                        timeout=2.0, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    )
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+    def _ensure_kde_transparent_plugin(self) -> bool:
+        user_dir = Path.home() / ".local" / "share" / "plasma" / "wallpapers" / "dev.purrallax.transparent"
+        sys_dir = Path("/usr/share/plasma/wallpapers/dev.purrallax.transparent")
+        if (user_dir / "metadata.json").is_file() or (sys_dir / "metadata.json").is_file():
+            return True
+        src = REPO_ROOT / "kde" / "wallpaper" / "dev.purrallax.transparent"
+        if src.is_dir() and shutil.which("kpackagetool6"):
+            try:
+                res = subprocess.run(
+                    ["kpackagetool6", "--type=Plasma/Wallpaper", "-i", str(src)],
+                    timeout=5.0, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                return res.returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                pass
+        return False
+
+    def _save_orig_kde_background(self) -> None:
+        if "orig_kde_wallpaper" in self.cfg:
+            return
+        out = self._kde_eval(
+            'var d = desktops(); if (d.length > 0) {'
+            '  var p = d[0].wallpaperPlugin;'
+            '  d[0].currentConfigGroup = ["Wallpaper", p, "General"];'
+            '  print(p + "|" + d[0].readConfig("Image", ""));'
+            '}'
+        )
+        if out and "|" in out:
+            plugin, img = out.split("|", 1)
+            if plugin and plugin != "dev.purrallax.transparent":
+                self.cfg["orig_kde_wallpaper"] = {"plugin": plugin, "image": img}
+                save_config(self.cfg)
+
+    def _set_kde_wallpaper_video(self, video_path: Path, poster_path: Path | None, fill_mode: str, paused: bool) -> None:
+        if not self._is_kde_session():
+            return
+        self._save_orig_kde_background()
+        if not self._ensure_kde_transparent_plugin():
+            return
+        try:
+            v_uri = Gio.File.new_for_path(str(video_path.resolve())).get_uri()
+            p_uri = Gio.File.new_for_path(str(poster_path.resolve())).get_uri() if (poster_path and poster_path.is_file()) else ""
+        except Exception:
+            return
+        js_v = json.dumps(v_uri)
+        js_p = json.dumps(p_uri)
+        js_f = json.dumps(fill_mode.lower())
+        js_paused = "true" if paused else "false"
+        self._kde_eval(
+            'var d = desktops();'
+            'for (var i = 0; i < d.length; i++) {'
+            '  d[i].wallpaperPlugin = "dev.purrallax.transparent";'
+            '  d[i].currentConfigGroup = ["Wallpaper", "dev.purrallax.transparent", "General"];'
+            f'  d[i].writeConfig("Source", {js_v});'
+            f'  d[i].writeConfig("Poster", {js_p});'
+            f'  d[i].writeConfig("FillMode", {js_f});'
+            f'  d[i].writeConfig("Paused", {js_paused});'
+            '}'
+        )
+
+    def _set_kde_wallpaper_prop(self, key: str, value: str | bool) -> None:
+        if not self._is_kde_session():
+            return
+        js_k = json.dumps(key)
+        js_v = ("true" if value else "false") if isinstance(value, bool) else json.dumps(str(value))
+        self._kde_eval(
+            'var d = desktops();'
+            'for (var i = 0; i < d.length; i++) {'
+            '  if (d[i].wallpaperPlugin === "dev.purrallax.transparent") {'
+            '    d[i].currentConfigGroup = ["Wallpaper", "dev.purrallax.transparent", "General"];'
+            f'    d[i].writeConfig({js_k}, {js_v});'
+            '  }'
+            '}'
+        )
+
+    def _ensure_kde_watcher(self) -> None:
+        if not self._is_kde_session():
+            return
+        watch_py = Path(__file__).resolve().parent / "purrallax_kde_watch.py"
+        if not watch_py.is_file():
+            return
+        try:
+            res = subprocess.run(
+                ["pgrep", "-f", "purrallax_kde_watch.py"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0,
+            )
+            if res.returncode == 0:
+                return
+        except (OSError, subprocess.SubprocessError):
+            pass
+        try:
+            subprocess.Popen(
+                ["python3", str(watch_py)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, start_new_session=True,
+            )
+        except OSError:
+            pass
+
+    def _apply_item_kde(self, item: dict, max_h: int | None = None, on_stage=None) -> tuple[bool, str]:
+        media: Path = item["media"]
+        if not media.is_file():
+            return False, f"File not found: {media}"
+        kind = item["kind"]
+        local_dir = DAEMON_CWD / "active_pack"
+        local_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            if kind == "video":
+                media_arg = self._stage_worker_file(media, local_dir, None, max_h=max_h, on_stage=on_stage)
+                poster_ppm, poster_png = self._video_poster_paths(media, local_dir)
+                poster_arg = str(poster_ppm.relative_to(DAEMON_CWD))
+                fit_val = str(self.cfg.get("fit", "Fill")).lower()
+                self.cfg["kde_user_paused"] = False
+                # Ensure Plasma 6 QML bridge (dev.purrallax.bridge) is active first so
+                # Blood purrallax-video connects straight into DesktopView (zero QtMultimedia).
+                self._set_kde_wallpaper_video(media, poster_png, fit_val, False)
+                ok_d, err_d = ensure_daemon_running()
+                if not ok_d:
+                    return False, err_d
+                send_ipc("resume")
+                fps_num = "0" if self.cfg.get("fps_cap") == "Auto" else str(self.cfg.get("fps_cap", "0"))
+                send_ipc(f"config fit {fit_val}")
+                send_ipc(f"config fps {fps_num}")
+                for ck, pk in [
+                    ("pause_fullscreen", "fullscreen"),
+                    ("pause_covered", "occluded"),
+                    ("pause_battery", "battery"),
+                    ("pause_locked", "locked"),
+                ]:
+                    send_ipc(f"policy {pk} {'on' if self.cfg.get(ck, True) else 'off'}")
+                ok, msg = send_ipc(f"set video {media_arg} {poster_arg}")
+                if not ok or msg.startswith("err"):
+                    return ok, msg
+            else:
+                send_ipc("quit")
+                bg_path = self._image_background_path(media, local_dir)
+                self._set_kde_wallpaper_image(bg_path)
+        except (subprocess.SubprocessError, OSError) as exc:
+            return False, f"Could not prepare wallpaper: {exc}"
+        self.cfg["last_media"] = str(media)
+        self.cfg["last_depth"] = str(item["depth"]) if item.get("depth") else ""
+        self.cfg["last_kind"] = kind
+        save_config(self.cfg)
+        self._push_bars_ipc()
+        self._ensure_kde_watcher()
+        return True, "ok"
+
+    def _set_kde_wallpaper_image(self, image_path: Path) -> None:
+        if not self._is_kde_session():
+            return
+        self._save_orig_kde_background()
+        try:
+            uri = Gio.File.new_for_path(str(image_path.resolve())).get_uri()
+        except Exception:
+            return
+        safe_uri = json.dumps(uri)
+        self._kde_eval(
+            'var d = desktops();'
+            'for (var i = 0; i < d.length; i++) {'
+            '  d[i].wallpaperPlugin = "org.kde.image";'
+            '  d[i].currentConfigGroup = ["Wallpaper", "org.kde.image", "General"];'
+            f'  d[i].writeConfig("Image", {safe_uri});'
+            '}'
+        )
+
     def _push_bars_ipc(self) -> None:
-        tb = "1" if self.cfg.get("translucent_bars", False) else "0"
-        db = "1" if self.cfg.get("dynamic_blur", False) else "0"
+        trans = bool(self.cfg.get("translucent_bars", False))
+        blur = bool(self.cfg.get("dynamic_blur", False)) if trans else False
+        tb = "1" if trans else "0"
+        db = "1" if blur else "0"
         ok1, r1 = send_ipc(f"config translucent_bars {tb}")
         ok2, r2 = send_ipc(f"config dynamic_blur {db}")
         if not (ok1 and ok2 and "translucent_bars=" in r1 and "dynamic_blur=" in r2):
             self._write_bars_conf()
+        if self._is_kde_session():
+            self._apply_kde_bars(trans, blur)
 
     def _write_display_conf(self) -> None:
         CONF_DIR = CONFIG_PATH.parent
@@ -1667,6 +2149,10 @@ class PurrallaxApp(Adw.Application):
     def _on_fit(self, val: str) -> None:
         self.cfg["fit"] = val
         save_config(self.cfg)
+        if self._is_kde_session():
+            self._set_kde_wallpaper_prop("FillMode", val.lower())
+            self.toast(f"Fit: {val}")
+            return
         ok, _ = send_ipc(f"config fit {val.lower()}")
         if ok:
             self.toast(f"Fit: {val}")
@@ -1765,9 +2251,10 @@ class PurrallaxApp(Adw.Application):
     def _on_preview_frame(self, gen: int, tex: Gdk.MemoryTexture) -> None:
         if gen != self._preview_gen:
             return
-        if hasattr(self, "insp_pic") and self.insp_pic is not None:
-            self.insp_pic.set_content_fit(Gtk.ContentFit.COVER)
-            self.insp_pic.set_paintable(tex)
+        pic = getattr(self, "insp_pic", None)
+        if pic is not None and pic.get_root() is not None:
+            pic.set_content_fit(Gtk.ContentFit.COVER)
+            pic.set_paintable(tex)
 
     def _stop_preview_media(self, replace_paintable: Gdk.Paintable | None = None) -> None:
         self._preview_gen = self._preview.set_target(None)
@@ -1809,6 +2296,7 @@ class PurrallaxApp(Adw.Application):
         # Live 30 fps streaming preview (matches Windows studio_preview.cpp).
         if item["kind"] == "video":
             self._preview_gen = self._preview.set_target(item["media"], portrait)
+        self._sync_apply_btn()
 
     def _is_x11_session(self) -> bool:
         st = os.environ.get("XDG_SESSION_TYPE", "").strip().lower()
@@ -1842,7 +2330,7 @@ class PurrallaxApp(Adw.Application):
         except OSError:
             pass
 
-    def _apply_item_x11(self, item: dict) -> tuple[bool, str]:
+    def _apply_item_x11(self, item: dict, max_h: int | None = None, on_stage=None) -> tuple[bool, str]:
         x11_bin = BIN_DIR / "purrallax-x11"
         if not x11_bin.is_file():
             return False, "purrallax-x11 binary not found (rebuild Linux package)"
@@ -1852,7 +2340,7 @@ class PurrallaxApp(Adw.Application):
         kind = item["kind"]
         local_dir = DAEMON_CWD / "active_pack"
         local_dir.mkdir(parents=True, exist_ok=True)
-        play_path = self._maybe_downscale_1080p(media, local_dir) if kind == "video" else media
+        play_path = self._maybe_downscale_1080p(media, local_dir, max_h=max_h, on_stage=on_stage) if kind == "video" else media
         fps_num = "0" if self.cfg.get("fps_cap") == "Auto" else str(self.cfg.get("fps_cap", "0"))
         fit_val = str(self.cfg.get("fit", "Fill")).lower()
         disp_idx = int(self.cfg.get("display_idx", -1))
@@ -1995,10 +2483,10 @@ class PurrallaxApp(Adw.Application):
                     best = g.height
         return best
 
-    def _maybe_downscale_1080p(self, src: Path, local_dir: Path) -> Path:
+    def _maybe_downscale_1080p(self, src: Path, local_dir: Path, max_h: int | None = None, on_stage=None) -> Path:
         if not self.cfg.get("downscale_1080p", False):
             return src
-        mh = self._max_monitor_height()
+        mh = self._max_monitor_height() if max_h is None else int(max_h)
         if mh <= 0 or mh > 1200:
             return src
         try:
@@ -2017,26 +2505,43 @@ class PurrallaxApp(Adw.Application):
         out = local_dir / f"{safe_stem}_{tag}_1080p_v3.mp4"
         if out.is_file() and out.stat().st_mtime_ns >= src.stat().st_mtime_ns:
             return out
+        if on_stage is not None:
+            on_stage("Optimizing…")
         tmp = out.with_name(out.name + ".tmp.mp4")
-        try:
-            subprocess.run(
-                ["ffmpeg", "-y", "-loglevel", "error", "-i", str(src),
-                 "-vf", "scale='min(1920,iw)':-2", "-c:v", "libx264",
-                 "-preset", "medium", "-crf", "16", "-bf", "0", "-refs", "1",
-                 "-pix_fmt", "yuv420p", "-an", str(tmp)],
-                timeout=180, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
-            tmp.replace(out)
-            return out
-        except (subprocess.SubprocessError, OSError):
-            tmp.unlink(missing_ok=True)
-            return src
+        drm = StreamingVideoPreview._probe_drm_node()
+        # Prefer hardware VA-API encode on Intel/AMD iGPU (fast, low CPU, UI stays smooth).
+        cmds = []
+        if drm:
+            cmds.append([
+                "ffmpeg", "-y", "-loglevel", "error",
+                "-hwaccel", "vaapi", "-hwaccel_device", drm, "-hwaccel_output_format", "vaapi",
+                "-i", str(src),
+                "-vf", "scale_vaapi=w=1920:h=-2:format=nv12",
+                "-c:v", "h264_vaapi", "-qp", "23", "-bf", "0", "-an", str(tmp),
+            ])
+        cmds.append([
+            "ffmpeg", "-y", "-loglevel", "error", "-i", str(src),
+            "-vf", "scale='min(1920,iw)':-2", "-c:v", "libx264",
+            "-preset", "veryfast", "-threads", "2", "-crf", "21",
+            "-bf", "0", "-refs", "1", "-pix_fmt", "yuv420p", "-an", str(tmp),
+        ])
+        for cmd in cmds:
+            try:
+                subprocess.run(cmd, timeout=180, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if tmp.is_file() and tmp.stat().st_size > 0:
+                    tmp.replace(out)
+                    if on_stage is not None:
+                        on_stage("Applying…")
+                    return out
+            except (subprocess.SubprocessError, OSError):
+                tmp.unlink(missing_ok=True)
+        return src
 
-    def _stage_worker_file(self, src: Path, local_dir: Path, target_ext: str | None) -> str:
+    def _stage_worker_file(self, src: Path, local_dir: Path, target_ext: str | None, max_h: int | None = None, on_stage=None) -> str:
         """Return a daemon-cwd-relative path for src, copying or converting to PPM/PGM as needed."""
         src_ext = src.suffix.lower()
         if target_ext is None and src_ext in VIDEO_EXTS:
-            src = self._maybe_downscale_1080p(src, local_dir)
+            src = self._maybe_downscale_1080p(src, local_dir, max_h=max_h, on_stage=on_stage)
             src_ext = src.suffix.lower()
         want_ext = target_ext or src_ext
         safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", src.stem).strip("._") or "media"
@@ -2102,6 +2607,20 @@ class PurrallaxApp(Adw.Application):
             save_config(self.cfg)
 
     def _restore_original_background(self) -> None:
+        if self._is_kde_session():
+            orig_k = self.cfg.get("orig_kde_wallpaper")
+            if isinstance(orig_k, dict) and orig_k.get("plugin"):
+                pl = json.dumps(orig_k["plugin"])
+                im = json.dumps(orig_k.get("image", ""))
+                self._kde_eval(
+                    'var d = desktops();'
+                    'for (var i = 0; i < d.length; i++) {'
+                    f'  d[i].wallpaperPlugin = {pl};'
+                    f'  d[i].currentConfigGroup = ["Wallpaper", {pl}, "General"];'
+                    f'  d[i].writeConfig("Image", {im});'
+                    '}'
+                )
+            return
         orig = self.cfg.get("orig_background")
         if not isinstance(orig, dict) or not orig:
             return
@@ -2113,6 +2632,9 @@ class PurrallaxApp(Adw.Application):
             self._gsettings_set(schema, key, val)
 
     def _set_gnome_background(self, image_path: Path) -> None:
+        if self._is_kde_session():
+            self._set_kde_wallpaper_image(image_path)
+            return
         try:
             uri = Gio.File.new_for_path(str(image_path.resolve())).get_uri()
         except Exception:
@@ -2206,9 +2728,11 @@ class PurrallaxApp(Adw.Application):
         except (subprocess.SubprocessError, OSError):
             pass
 
-    def _apply_item_headless(self, item: dict) -> tuple[bool, str]:
+    def _apply_item_headless(self, item: dict, max_h: int | None = None, on_stage=None) -> tuple[bool, str]:
+        if self._is_kde_session():
+            return self._apply_item_kde(item, max_h=max_h, on_stage=on_stage)
         if self._is_x11_session():
-            return self._apply_item_x11(item)
+            return self._apply_item_x11(item, max_h=max_h, on_stage=on_stage)
         ok_d, err_d = ensure_daemon_running()
         if not ok_d:
             return False, err_d
@@ -2220,15 +2744,15 @@ class PurrallaxApp(Adw.Application):
         bg_path: Path | None = None
         try:
             if kind == "video":
-                media_arg = self._stage_worker_file(media, local_dir, None)
+                media_arg = self._stage_worker_file(media, local_dir, None, max_h=max_h, on_stage=on_stage)
                 depth_arg = ""
                 poster_ppm, poster_png = self._video_poster_paths(media, local_dir)
                 poster_arg = str(poster_ppm.relative_to(DAEMON_CWD))
                 bg_path = poster_png
             else:
-                media_arg = self._stage_worker_file(media, local_dir, ".ppm")
+                media_arg = self._stage_worker_file(media, local_dir, ".ppm", max_h=max_h, on_stage=on_stage)
                 depth = item.get("depth")
-                depth_arg = self._stage_worker_file(depth, local_dir, ".pgm") if depth else ""
+                depth_arg = self._stage_worker_file(depth, local_dir, ".pgm", max_h=max_h, on_stage=on_stage) if depth else ""
                 poster_arg = ""
                 bg_path = self._image_background_path(media, local_dir)
         except (subprocess.SubprocessError, OSError) as exc:
@@ -2272,17 +2796,66 @@ class PurrallaxApp(Adw.Application):
         if not self.selected:
             self.toast("Select a wallpaper first")
             return
-        anchor_state = self._gnome_anchor_state()
-        if anchor_state not in ("active", "not_gnome"):
-            self._show_gnome_anchor_dialog(anchor_state)
+        if self._busy_1080p:
             return
-        ok, msg = self._apply_item_headless(self.selected)
-        if ok and not msg.startswith("err"):
-            self.paused = False
-            self.pause_btn.set_label("Pause")
-            self.toast(f"Applied {self.selected['title']}")
-        else:
-            self.toast(msg)
+        item = dict(self.selected)
+        title = item["title"]
+        self._busy_1080p = True
+        self._apply_busy_label = "Applying…"
+        sw = self._switches.get("downscale_1080p")
+        if sw is not None:
+            sw.set_sensitive(False)
+        self._set_busy_status(True, f"Applying {title}…")
+        self._sync_apply_btn()
+        max_h = self._max_monitor_height()
+        started_at = time.monotonic()
+
+        def on_stage(stage_text: str) -> None:
+            def upd() -> bool:
+                if self._busy_1080p:
+                    self._apply_busy_label = stage_text
+                    pill_msg = f"Optimizing {title} to 1080p…" if "Optimizing" in stage_text else f"Applying {title}…"
+                    self._set_busy_status(True, pill_msg)
+                    self._sync_apply_btn()
+                return False
+            GLib.idle_add(upd)
+
+        def worker() -> None:
+            anchor_state = self._gnome_anchor_state()
+            if anchor_state not in ("active", "not_gnome"):
+                def show_dlg() -> bool:
+                    self._busy_1080p = False
+                    if sw is not None:
+                        sw.set_sensitive(True)
+                    self._set_busy_status(False)
+                    self._sync_apply_btn()
+                    self._show_gnome_anchor_dialog(anchor_state)
+                    return False
+                GLib.idle_add(show_dlg)
+                return
+            ok, msg = self._apply_item_headless(item, max_h=max_h, on_stage=on_stage)
+            # Ensure the animated logo state is visibly perceivable even on instant cached applies.
+            rem = 0.28 - (time.monotonic() - started_at)
+            if rem > 0:
+                time.sleep(rem)
+
+            def finish() -> bool:
+                self._busy_1080p = False
+                if sw is not None:
+                    sw.set_sensitive(True)
+                self._set_busy_status(False)
+                if ok and not msg.startswith("err"):
+                    self.paused = False
+                    self.pause_btn.set_label("Pause")
+                    self.toast(f"Applied {title}")
+                else:
+                    self.toast(msg)
+                self._sync_apply_btn()
+                return False
+
+            GLib.idle_add(finish)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def on_remove_selected(self, _btn: Gtk.Button) -> None:
         if not self.selected:
@@ -2315,6 +2888,7 @@ class PurrallaxApp(Adw.Application):
                 self.selected = None
                 self.insp_title.set_label("Select a wallpaper")
                 self.insp_kind.set_label("")
+                self._sync_apply_btn()
                 self.remove_btn.set_sensitive(False)
                 self.refresh_library()
                 if self._comm_items_raw:
@@ -2587,7 +3161,8 @@ class PurrallaxApp(Adw.Application):
         threading.Thread(target=worker, daemon=True).start()
 
     def _set_frame_tex(self, frame: Gtk.Frame, tex: Gdk.Texture) -> bool:
-        frame.set_child(self._make_cover_pic(tex))
+        if frame.get_root() is not None:
+            frame.set_child(self._make_cover_pic(tex))
         return False
 
     def _slice_preview_sprite(self, path: Path, count: int) -> list[Gdk.Texture]:
@@ -2624,6 +3199,8 @@ class PurrallaxApp(Adw.Application):
     def _play_comm_preview(self, frame: Gtk.Frame, frames: list[Gdk.Texture], gen: int) -> bool:
         if gen != self._comm_hover_gen or not frames:
             return False
+        if frame.get_root() is None:
+            return False
         self._comm_hover_frames = frames
         self._comm_hover_idx = 0
         pic = self._make_cover_pic(frames[0])
@@ -2632,6 +3209,9 @@ class PurrallaxApp(Adw.Application):
 
         def step() -> bool:
             if gen != self._comm_hover_gen or not self._comm_hover_pic or not self._comm_hover_frames:
+                self._comm_hover_timer = 0
+                return False
+            if self._comm_hover_pic.get_root() is None:
                 self._comm_hover_timer = 0
                 return False
             self._comm_hover_idx = (self._comm_hover_idx + 1) % len(self._comm_hover_frames)
@@ -3093,10 +3673,14 @@ class PurrallaxApp(Adw.Application):
 
         ap_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         ap_card.add_css_class("purr-card")
+        self._ap_switches: dict[str, Gtk.Switch] = {}
+        self._ap_rows: dict[str, Gtk.Box] = {}
+        self._syncing_ap_toggles = False
         ap_toggles = [
             ("translucent_bars", "Translucent top bar and dock"),
             ("dynamic_blur", "Dynamic bar blur"),
         ]
+        trans_on = bool(self.cfg.get("translucent_bars", False))
         for idx, (key, label) in enumerate(ap_toggles):
             row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
             row.set_margin_top(12)
@@ -3107,16 +3691,22 @@ class PurrallaxApp(Adw.Application):
             lb.set_hexpand(True)
             sw = Gtk.Switch()
             sw.add_css_class("purr-switch")
-            sw.set_active(bool(self.cfg.get(key, False)))
+            active = bool(self.cfg.get(key, False))
+            if key == "dynamic_blur" and not trans_on:
+                active = False
+            sw.set_active(active)
             sw.set_valign(Gtk.Align.CENTER)
             sw.connect("state-set", lambda _s, state, k=key: self._save_toggle(k, state))
             row.append(lb)
             row.append(sw)
             ap_card.append(row)
+            self._ap_switches[key] = sw
+            self._ap_rows[key] = row
             if idx < len(ap_toggles) - 1:
                 sep = Gtk.Box()
                 sep.add_css_class("purr-row-sep")
                 ap_card.append(sep)
+        self._sync_appearance_sensitivity()
         ap_sec.append(ap_card)
         box.append(ap_sec)
 
@@ -3188,6 +3778,21 @@ class PurrallaxApp(Adw.Application):
         else:
             AUTOSTART_PATH.unlink(missing_ok=True)
 
+    def _sync_appearance_sensitivity(self) -> None:
+        trans = bool(self.cfg.get("translucent_bars", False))
+        blur_sw = getattr(self, "_ap_switches", {}).get("dynamic_blur")
+        blur_row = getattr(self, "_ap_rows", {}).get("dynamic_blur")
+        if blur_sw is not None:
+            blur_sw.set_sensitive(trans)
+            if not trans and blur_sw.get_active():
+                self._syncing_ap_toggles = True
+                try:
+                    blur_sw.set_active(False)
+                finally:
+                    self._syncing_ap_toggles = False
+        if blur_row is not None:
+            blur_row.set_opacity(1.0 if trans else 0.45)
+
     def _save_toggle(self, key: str, state: bool) -> bool:
         self.cfg[key] = bool(state)
         save_config(self.cfg)
@@ -3212,6 +3817,25 @@ class PurrallaxApp(Adw.Application):
                 self.toast("1080p optimization enabled" if state else "1080p optimization disabled")
             return False
         if key in ("translucent_bars", "dynamic_blur"):
+            if getattr(self, "_syncing_ap_toggles", False):
+                return False
+            if key == "translucent_bars" and not state:
+                self.cfg["dynamic_blur"] = False
+                blur_sw = getattr(self, "_ap_switches", {}).get("dynamic_blur")
+                if blur_sw is not None and blur_sw.get_active():
+                    self._syncing_ap_toggles = True
+                    try:
+                        blur_sw.set_active(False)
+                    finally:
+                        self._syncing_ap_toggles = False
+            elif key == "dynamic_blur" and state and not self.cfg.get("translucent_bars", False):
+                self.cfg["dynamic_blur"] = False
+                save_config(self.cfg)
+                self._sync_appearance_sensitivity()
+                self.toast("Enable Translucent top bar and dock first")
+                return True
+            save_config(self.cfg)
+            self._sync_appearance_sensitivity()
             self._push_bars_ipc()
             if key == "translucent_bars":
                 self.toast("Translucent bars on" if state else "Translucent bars off")

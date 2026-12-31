@@ -24,12 +24,12 @@ pub fn default_appearance() -> AppearanceCfg {
 }
 
 pub fn bar_accent_mode(a: AppearanceCfg) -> BarAccentMode {
-    if a.dynamic_blur {
-        .DynamicBlur
-    } else if a.translucent_bars {
-        .Translucent
-    } else {
+    if !a.translucent_bars {
         .Disabled
+    } else if a.dynamic_blur {
+        .DynamicBlur
+    } else {
+        .Translucent
     }
 }
 

@@ -15,7 +15,11 @@ mkdir -p \
   "$STAGE/usr/lib/purrallax/ui" \
   "$STAGE/usr/share/applications" \
   "$STAGE/usr/share/icons/hicolor/scalable/apps" \
-  "$STAGE/usr/share/gnome-shell/extensions/purrallax-anchor@purrallax.local"
+  "$STAGE/usr/share/gnome-shell/extensions/purrallax-anchor@purrallax.local" \
+  "$STAGE/usr/share/plasma/wallpapers/dev.purrallax.transparent/contents/ui" \
+  "$STAGE/usr/share/plasma/wallpapers/dev.purrallax.transparent/contents/config" \
+  "$STAGE/usr/share/kwin/scripts/purrallax-pause" \
+  "$STAGE/usr/lib/x86_64-linux-gnu/qt6/qml/dev/purrallax/bridge"
 
 # Core Blood + C runtime binaries
 install -m 0755 "$ROOT/bin/purrallaxd" "$STAGE/usr/lib/purrallax/purrallaxd"
@@ -26,6 +30,7 @@ install -m 0755 "$ROOT/bin/purrctl" "$STAGE/usr/lib/purrallax/purrctl"
 
 # Native libadwaita UI
 install -m 0755 "$ROOT/ui/linux/purrallax_ui.py" "$STAGE/usr/lib/purrallax/ui/purrallax_ui.py"
+install -m 0755 "$ROOT/ui/linux/purrallax_kde_watch.py" "$STAGE/usr/lib/purrallax/ui/purrallax_kde_watch.py"
 
 # /usr/bin launchers
 cat << 'EOF' > "$STAGE/usr/bin/purrallax"
@@ -44,6 +49,20 @@ install -m 0644 "$ROOT/gnome-ext/metadata.json" "$STAGE/usr/share/gnome-shell/ex
 install -m 0644 "$ROOT/gnome-ext/extension.js" "$STAGE/usr/share/gnome-shell/extensions/purrallax-anchor@purrallax.local/extension.js"
 install -m 0644 "$ROOT/gnome-ext/kawase_blur.js" "$STAGE/usr/share/gnome-shell/extensions/purrallax-anchor@purrallax.local/kawase_blur.js"
 install -m 0644 "$ROOT/gnome-ext/stylesheet.css" "$STAGE/usr/share/gnome-shell/extensions/purrallax-anchor@purrallax.local/stylesheet.css"
+
+# Bundled KDE Plasma 6 transparent wallpaper plugin (reveals wlr-layer-shell live wallpapers under icons)
+install -m 0644 "$ROOT/kde/wallpaper/dev.purrallax.transparent/metadata.json" "$STAGE/usr/share/plasma/wallpapers/dev.purrallax.transparent/metadata.json"
+install -m 0644 "$ROOT/kde/wallpaper/dev.purrallax.transparent/contents/config/main.xml" "$STAGE/usr/share/plasma/wallpapers/dev.purrallax.transparent/contents/config/main.xml"
+install -m 0644 "$ROOT/kde/wallpaper/dev.purrallax.transparent/contents/ui/main.qml" "$STAGE/usr/share/plasma/wallpapers/dev.purrallax.transparent/contents/ui/main.qml"
+
+# Bundled KWin 6 fullscreen/covered pause watcher script
+install -m 0644 "$ROOT/kde/kwin-script/purrallax-pause/main.js" "$STAGE/usr/share/kwin/scripts/purrallax-pause/main.js"
+
+# Optional native Qt6 Quick QML bridge (bridges Blood purrallax-video into Plasma 6 DesktopView)
+if [ -f "$ROOT/kde/qml-plugin/build/libpurrallaxbridge.so" ]; then
+  install -m 0755 "$ROOT/kde/qml-plugin/build/libpurrallaxbridge.so" "$STAGE/usr/lib/x86_64-linux-gnu/qt6/qml/dev/purrallax/bridge/libpurrallaxbridge.so"
+  install -m 0644 "$ROOT/kde/qml-plugin/qmldir" "$STAGE/usr/lib/x86_64-linux-gnu/qt6/qml/dev/purrallax/bridge/qmldir"
+fi
 
 # Debian control metadata
 cat << EOF > "$STAGE/DEBIAN/control"

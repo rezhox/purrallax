@@ -1,0 +1,16 @@
+{
+    "KPackageStructure": "Plasma/Wallpaper",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "rezhox"
+            }
+        ],
+        "Description": "Native Plasma 6 live video wallpaper plugin for Purrallax (keeps desktop icons visible and drives live panel blur).",
+        "Icon": "preferences-desktop-wallpaper",
+        "Id": "dev.purrallax.transparent",
+        "License": "MIT",
+        "Name": "Purrallax Live Wallpaper"
+    },
+    "X-KDE-ParentApp": "org.kde.plasmashell"
+}

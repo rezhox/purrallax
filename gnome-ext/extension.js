@@ -135,7 +135,9 @@ export default class PurrallaxAnchorExtension extends Extension {
         });
 
         this._origStyles = new Map(); // Clutter.Actor -> string | null
+        this._origStyleDestroyIds = new Map(); // Clutter.Actor -> signal id
         this._blurredActors = new Set();
+        this._blurredDestroyIds = new Map(); // Clutter.Actor -> signal id
         this._panelBackdrops = new Map(); // panelBox -> { bd, panelBox, panel }
         this._panelStyleSigs = new Map(); // panel -> signal id
         this._dockBackdrops = new Map(); // dash_bg -> { bd, content, parent, bg, sigs, savedRedirect }
@@ -144,7 +146,18 @@ export default class PurrallaxAnchorExtension extends Extension {
         this._popupQueue = new Set();
         this._popupQueueId = 0;
         this._popupPulseTimer = 0;
+        this._stageUpdateId = 0;
         this._applyingBarStyles = false;
+        this._extStateId = safeShellConnect(Main.extensionManager, 'extension-state-changed', (_m, ext) => {
+            const uuid = ext?.uuid || '';
+            if (uuid === 'purrallax-shell-blur@purrallax.local' || uuid === 'blur-my-shell@aunetx') {
+                GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+                    if (this._entries)
+                        this._applyBarAppearance();
+                    return GLib.SOURCE_REMOVE;
+                });
+            }
+        });
         this._overviewBackdrop = null;
         this._overviewBgManagers = [];
         this._overviewChildSigs = [];
@@ -302,7 +315,14 @@ export default class PurrallaxAnchorExtension extends Extension {
                     actor.translation_x = tx;
                 if (actor.translation_y !== ty)
                     actor.translation_y = ty;
-                if (entry.hidden) {
+                const sized = (
+                    type === Meta.WindowType.DESKTOP &&
+                    f.width >= rect.width - 2 &&
+                    f.height >= rect.height - 2
+                );
+                if (sized)
+                    entry.ready = true;
+                if (entry.hidden || !entry.ready) {
                     actor.hide();
                     actor.opacity = 0;
                 } else {
@@ -360,8 +380,19 @@ export default class PurrallaxAnchorExtension extends Extension {
             return;
 
         if (!this._entries.has(win)) {
-            const entry = { signals: [], timers: new Set(), scheduled: false, hidden: false };
+            const entry = { signals: [], timers: new Set(), scheduled: false, hidden: false, ready: false };
             this._entries.set(win, entry);
+            // Safety reveal so a cold-spawned worker never stays permanently hidden
+            // if Mutter reports a slightly smaller frame rect.
+            const revealId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 350, () => {
+                entry.timers.delete(revealId);
+                if (this._entries?.has(win) && !entry.ready) {
+                    entry.ready = true;
+                    this._apply(win);
+                }
+                return GLib.SOURCE_REMOVE;
+            });
+            entry.timers.add(revealId);
             const safeConnect = (obj, sig, cb) => {
                 try {
                     const id = obj.connect(sig, cb);
@@ -553,8 +584,7 @@ export default class PurrallaxAnchorExtension extends Extension {
                 } catch (_e) {}
             }
         }
-        this._updateAllDockBackdropGeometry();
-        this._updateAllPopupBackdropGeometry();
+        this._queueBackdropSync();
         for (const [win, entry] of this._entries) {
             const actor = win.get_compositor_private();
             if (!actor)
@@ -568,12 +598,14 @@ export default class PurrallaxAnchorExtension extends Extension {
                     } catch (_e) {}
                     this._debug('hide actor');
                 }
-            } else if (entry.hidden || !actor.visible || actor.opacity !== 255) {
+            } else if (entry.hidden || (entry.ready && (!actor.visible || actor.opacity !== 255))) {
                 entry.hidden = false;
-                try {
-                    actor.opacity = 255;
-                    actor.show();
-                } catch (_e) {}
+                if (entry.ready) {
+                    try {
+                        actor.opacity = 255;
+                        actor.show();
+                    } catch (_e) {}
+                }
                 this._apply(win);
                 this._debug('show actor');
             } else {
@@ -799,6 +831,32 @@ export default class PurrallaxAnchorExtension extends Extension {
         } catch (_e) {}
     }
 
+    _queueBackdropSync() {
+        if (this._stageUpdateId || !this._entries)
+            return;
+        if (
+            (!this._dockBackdrops || this._dockBackdrops.size === 0) &&
+            (!this._popupActors || this._popupActors.size === 0)
+        )
+            return;
+        try {
+            this._stageUpdateId = global.stage.connect('before-update', () => {
+                const id = this._stageUpdateId;
+                this._stageUpdateId = 0;
+                if (id) {
+                    try { global.stage.disconnect(id); } catch (_e) {}
+                }
+                if (!this._entries)
+                    return;
+                this._updateAllDockBackdropGeometry();
+                this._updateAllPopupBackdropGeometry();
+            });
+            global.stage.schedule_update();
+        } catch (_e) {
+            this._stageUpdateId = 0;
+        }
+    }
+
     _updateAllDockBackdropGeometry() {
         if (!this._dockBackdrops)
             return;
@@ -859,7 +917,7 @@ export default class PurrallaxAnchorExtension extends Extension {
                 } finally {
                     this._applyingBarStyles = false;
                 }
-                this._updateDockBackdropGeometry(rec);
+                this._queueBackdropSync();
             };
             const connectSafe = (obj, sig, fn) => {
                 try {
@@ -868,9 +926,9 @@ export default class PurrallaxAnchorExtension extends Extension {
                 } catch (_e) {}
             };
             connectSafe(bg, 'style-changed', keepDockTransparent);
-            connectSafe(bg, 'notify::allocation', () => this._updateDockBackdropGeometry(rec));
-            connectSafe(anchorChild, 'notify::allocation', () => this._updateDockBackdropGeometry(rec));
-            connectSafe(anchorChild, 'notify::visible', () => this._updateDockBackdropGeometry(rec));
+            connectSafe(bg, 'notify::allocation', () => this._queueBackdropSync());
+            connectSafe(anchorChild, 'notify::allocation', () => this._queueBackdropSync());
+            connectSafe(anchorChild, 'notify::visible', () => this._queueBackdropSync());
             connectSafe(anchorChild, 'destroy', () => {
                 this._dockBackdrops?.delete(bg);
                 for (const [o, id] of rec.sigs) {
@@ -883,7 +941,7 @@ export default class PurrallaxAnchorExtension extends Extension {
         this._setActorBlur(rec.bd, blur, 38, 0.78, Shell.BlurMode.BACKGROUND, 16);
         const wantBg = blur ? DOCK_BG_TRANSPARENT_STYLE : DOCK_BG_TRANS_ONLY_STYLE;
         this._setActorStyle(bg, wantBg);
-        this._updateDockBackdropGeometry(rec);
+        this._queueBackdropSync();
     }
 
     _hasPopupTargetClass(actor) {
@@ -1008,7 +1066,7 @@ export default class PurrallaxAnchorExtension extends Extension {
                 this._popupPulseTimer = 0;
                 return GLib.SOURCE_REMOVE;
             }
-            this._updateAllPopupBackdropGeometry();
+            this._queueBackdropSync();
             if (GLib.get_monotonic_time() >= deadline) {
                 this._popupPulseTimer = 0;
                 return GLib.SOURCE_REMOVE;
@@ -1110,9 +1168,9 @@ export default class PurrallaxAnchorExtension extends Extension {
                         rec.sigs.push([obj, id]);
                     } catch (_e) {}
                 };
-                const onGeom = () => this._updatePopupBackdropGeometry(rec);
+                const onGeom = () => this._queueBackdropSync();
                 const onAnim = () => {
-                    this._updatePopupBackdropGeometry(rec);
+                    this._queueBackdropSync();
                     this._pulsePopupSync(260);
                 };
                 bind(actor, 'notify::allocation', onGeom);
@@ -1127,7 +1185,7 @@ export default class PurrallaxAnchorExtension extends Extension {
             } else if (rec.bd) {
                 this._setActorBlur(rec.bd, true, 44, 0.72, Shell.BlurMode.BACKGROUND, 18);
             }
-            this._updatePopupBackdropGeometry(rec);
+            this._queueBackdropSync();
         } else {
             this._destroyPopupBackdrop(rec);
         }
@@ -1240,8 +1298,19 @@ export default class PurrallaxAnchorExtension extends Extension {
         if (!actor || !this._origStyles)
             return;
         try {
-            if (!this._origStyles.has(actor))
+            if (!this._origStyles.has(actor)) {
                 this._origStyles.set(actor, actor.get_style?.() ?? null);
+                if (this._origStyleDestroyIds && !this._origStyleDestroyIds.has(actor)) {
+                    try {
+                        const did = actor.connect('destroy', () => {
+                            this._origStyles?.delete(actor);
+                            this._origStyleDestroyIds?.delete(actor);
+                            this._blurredActors?.delete(actor);
+                        });
+                        this._origStyleDestroyIds.set(actor, did);
+                    } catch (_e) {}
+                }
+            }
             actor.set_style(style);
         } catch (_e) {}
     }
@@ -1371,6 +1440,15 @@ export default class PurrallaxAnchorExtension extends Extension {
                     }
                     actor.add_effect_with_name(BLUR_EFFECT_NAME, fx);
                     this._blurredActors?.add(actor);
+                    if (this._blurredDestroyIds && !this._blurredDestroyIds.has(actor)) {
+                        try {
+                            const bdid = actor.connect('destroy', () => {
+                                this._blurredActors?.delete(actor);
+                                this._blurredDestroyIds?.delete(actor);
+                            });
+                            this._blurredDestroyIds.set(actor, bdid);
+                        } catch (_e) {}
+                    }
                 } else if (typeof existing.setAppearance === 'function') {
                     existing.setAppearance({ brightness });
                     existing.setCornerRadius(cornerRadius);
@@ -1550,16 +1628,25 @@ export default class PurrallaxAnchorExtension extends Extension {
         this._restorePopupActors();
         if (this._blurredActors) {
             for (const actor of Array.from(this._blurredActors)) {
+                const bdid = this._blurredDestroyIds?.get(actor);
+                if (bdid) {
+                    try { actor.disconnect(bdid); } catch (_e) {}
+                }
                 try {
                     actor.remove_effect_by_name(BLUR_EFFECT_NAME);
                 } catch (_e) {}
             }
             this._blurredActors.clear();
+            this._blurredDestroyIds?.clear();
         }
         if (this._origStyles) {
             this._applyingBarStyles = true;
             try {
                 for (const [actor, orig] of this._origStyles) {
+                    const did = this._origStyleDestroyIds?.get(actor);
+                    if (did) {
+                        try { actor.disconnect(did); } catch (_e) {}
+                    }
                     try {
                         actor.set_style(orig);
                     } catch (_e) {}
@@ -1568,7 +1655,19 @@ export default class PurrallaxAnchorExtension extends Extension {
                 this._applyingBarStyles = false;
             }
             this._origStyles.clear();
+            this._origStyleDestroyIds?.clear();
         }
+    }
+
+    _externalBlurActive() {
+        try {
+            for (const uuid of ['purrallax-shell-blur@purrallax.local', 'blur-my-shell@aunetx']) {
+                const ext = Main.extensionManager?.lookup?.(uuid);
+                if (ext && ext.state === 1)
+                    return true;
+            }
+        } catch (_e) {}
+        return false;
     }
 
     _applyBarAppearance() {
@@ -1576,16 +1675,13 @@ export default class PurrallaxAnchorExtension extends Extension {
             return;
         const trans = Boolean(this._translucentBars);
         const blur = Boolean(this._dynamicBlur);
-        if (!trans && !blur) {
+        if ((!trans && !blur) || this._externalBlurActive()) {
             this._restoreAllBarChrome();
             return;
         }
         this._applyingBarStyles = true;
         try {
             Main.uiGroup?.add_style_class_name?.('purrallax-glass');
-            const bms = Main.extensionManager?.lookup?.('blur-my-shell@aunetx');
-            if (bms && bms.state === 1)
-                this._debug('note: blur-my-shell is active; disable its panel/dash/overview blur to avoid double blur');
 
             this._syncOverviewBackdrop(trans, blur);
 
@@ -1699,6 +1795,18 @@ export default class PurrallaxAnchorExtension extends Extension {
         this._switchId = null;
         this._shieldId = null;
 
+        if (this._stageUpdateId) {
+            try {
+                global.stage.disconnect(this._stageUpdateId);
+            } catch (_e) {}
+            this._stageUpdateId = 0;
+        }
+        if (this._extStateId) {
+            try {
+                Main.extensionManager?.disconnect(this._extStateId);
+            } catch (_e) {}
+            this._extStateId = 0;
+        }
         if (this._uiChildAddedId) {
             try {
                 Main.uiGroup.disconnect(this._uiChildAddedId);
@@ -1725,6 +1833,7 @@ export default class PurrallaxAnchorExtension extends Extension {
         this._overviewBgManagers = null;
         this._overviewChildSigs = null;
         this._origStyles = null;
+        this._origStyleDestroyIds = null;
         this._blurredActors = null;
 
         for (const win of Array.from(this._entries.keys())) {

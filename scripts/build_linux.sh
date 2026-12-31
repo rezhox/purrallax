@@ -14,6 +14,12 @@ blood build purrallax_cli.main --release -o bin/purrctl
 clang -O2 -Wall -Wextra -o bin/purrallax-x11 x11/purrallax_x11.c \
   $(pkg-config --cflags --libs x11 xrandr libavformat libavcodec libavutil libswscale)
 
+# Optional native Qt6 Quick QML bridge plugin for KDE Plasma 6 DesktopView
+if command -v cmake >/dev/null 2>&1 && [ -d /usr/lib/x86_64-linux-gnu/cmake/Qt6Quick ]; then
+  cmake -S kde/qml-plugin -B kde/qml-plugin/build -G Ninja -DCMAKE_BUILD_TYPE=Release >/dev/null
+  cmake --build kde/qml-plugin/build >/dev/null
+fi
+
 strip bin/purrallaxd bin/purrallax-render bin/purrallax-video bin/purrallax-x11 bin/purrctl bin/libpurrallax_core.so
 
 cat << 'EOF' > bin/purrallax-ui

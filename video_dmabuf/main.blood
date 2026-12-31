@@ -37,7 +37,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError
         }
         defer Dmabuf.shutdown()
 
-        let slabel = if sk == 1 { "wlr_layer_shell" } else { "xdg_toplevel" }
+        let slabel = if sk == 1 { "wlr_layer_shell" } else if sk == 3 { "kde_plasma_feed" } else { "xdg_toplevel" }
         std.sys.Stdio.write_out("ready zero_egl=1 surface=$slabel format=NV12\n")?
 
         let running = true

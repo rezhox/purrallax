@@ -178,17 +178,30 @@ fn forward_line(line: str) needs { Ipc } {
 
 fn apply_actions(
     actions: Vec<purrallax_core.Action>,
+    kind: purrallax_core.WallKind,
     render_bin: str,
     media: str,
     depth: str,
     poster: str,
     cfg: RuntimeCfg,
     mut timeout_ms: i32,
+    mut video_paused: bool,
+    in_place_pause: bool,
 ) -> str needs { Ipc } {
     let err = ""
     for i in 0..actions.len() {
         match actions[i] {
-            .StopGpuWorker => { Ipc.stop_worker() }
+            .StopGpuWorker => {
+                if in_place_pause && kind == .Video && Ipc.worker_pid() > 0 {
+                    // Keep the anchored surface alive at 0% CPU/GPU so fullscreen exit
+                    // never destroys/respawns a Wayland window or flashes a small box.
+                    forward_line("pause on\n")
+                    video_paused = true
+                } else {
+                    Ipc.stop_worker()
+                    video_paused = false
+                }
+            }
             .CancelIdleSleep => { timeout_ms = -1 }
             .ScheduleIdleSleep => { timeout_ms = 5000 }
             .RequestFrame => {}
@@ -204,6 +217,7 @@ fn apply_actions(
                 }
             }
             .StartGpuParallax => {
+                video_paused = false
                 Ipc.shm_clear()
                 provide { std.mem.Arena } {
                     let b_c = std.ffi.CStr.from_str(render_bin) catch { std.Malformed => c"" }
@@ -217,15 +231,22 @@ fn apply_actions(
                 }
             }
             .StartGpuVideo(_) => {
-                Ipc.shm_clear()
-                provide { std.mem.Arena } {
-                    let b_c = std.ffi.CStr.from_str(render_bin) catch { std.Malformed => c"" }
-                    let mo_c = c"video"
-                    let m_c = std.ffi.CStr.from_str(media) catch { std.Malformed => c"" }
-                    let d_c = c""
-                    let pid = Ipc.spawn_worker(b_c, mo_c, m_c, d_c, cfg.max_fps, cfg.depth_pct, cfg.speed_pct, cfg.fit_mode)
-                    if pid < 0 {
-                        err = "err failed to spawn video worker pid=$pid\n"
+                if video_paused && Ipc.worker_pid() > 0 {
+                    // Instant 0ms resume from the exact paused frame.
+                    forward_line("pause off\n")
+                    video_paused = false
+                } else {
+                    video_paused = false
+                    Ipc.shm_clear()
+                    provide { std.mem.Arena } {
+                        let b_c = std.ffi.CStr.from_str(render_bin) catch { std.Malformed => c"" }
+                        let mo_c = c"video"
+                        let m_c = std.ffi.CStr.from_str(media) catch { std.Malformed => c"" }
+                        let d_c = c""
+                        let pid = Ipc.spawn_worker(b_c, mo_c, m_c, d_c, cfg.max_fps, cfg.depth_pct, cfg.speed_pct, cfg.fit_mode)
+                        if pid < 0 {
+                            err = "err failed to spawn video worker pid=$pid\n"
+                        }
                     }
                 }
             }
@@ -260,6 +281,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError
         let raw_locked = false
         let raw_battery = false
         let user_paused = false
+        let video_paused = false
         let timeout_ms: i32 = -1
         let running = true
         let buf = Vec.filled<u8>(2048, 0)
@@ -272,7 +294,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError
                 if timeout_ms > 0 {
                     let res = purrallax_core.step(st, .IdleTimeout)
                     st = res.state
-                    let _ = apply_actions(res.actions, render_bin, media, depth, poster, cfg, mut timeout_ms)
+                    let _ = apply_actions(res.actions, st.kind, render_bin, media, depth, poster, cfg, mut timeout_ms, mut video_paused, false)
                     timeout_ms = -1
                 }
             } else if n > 0 {
@@ -388,6 +410,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError
                             poster = ""
                             Ipc.stop_worker()
                             Ipc.clear_resume()
+                            video_paused = false
                             st.worker = .Stopped
                             pending_sig = .Some(.WallpaperChanged(.Static))
                         } else {
@@ -410,6 +433,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError
                             poster = ""
                             Ipc.stop_worker()
                             Ipc.clear_resume()
+                            video_paused = false
                             st.worker = .Stopped
                             pending_sig = .Some(.WallpaperChanged(.Parallax))
                         } else {
@@ -432,6 +456,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError
                             poster = if parts.len() > 3 { parts[3].clone() } else { "" }
                             Ipc.stop_worker()
                             Ipc.clear_resume()
+                            video_paused = false
                             st.worker = .Stopped
                             pending_sig = .Some(.WallpaperChanged(.Video))
                         } else {
@@ -445,9 +470,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError
                 }
 
                 if pending_sig is .Some(sig) {
+                    let allow_in_place = cmd != "set" && cmd != "quit"
                     let res = purrallax_core.step(st, sig)
                     st = res.state
-                    let err = apply_actions(res.actions, render_bin, media, depth, poster, cfg, mut timeout_ms)
+                    let err = apply_actions(res.actions, st.kind, render_bin, media, depth, poster, cfg, mut timeout_ms, mut video_paused, allow_in_place)
                     if !err.is_empty() {
                         reply_msg = err
                     }
