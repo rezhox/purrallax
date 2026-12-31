@@ -33,6 +33,7 @@ class PurrallaxWallpaperService : WallpaperService() {
         private val running = AtomicBoolean(false)
         private val staticRenderRunning = AtomicBoolean(false)
         private var decodeThread: Thread? = null
+        private var staticThread: Thread? = null
         private var coreState = PurrCoreBridge.initEngine()
         private var currentUri: String? = null
         private var renderedUri: String? = null
@@ -54,9 +55,14 @@ class PurrallaxWallpaperService : WallpaperService() {
         }
 
         private fun selectedVideoUri(): Uri? {
-            val raw = prefs.getString("applied_uri", null)?.takeIf { it.isNotBlank() }
-                ?: prefs.getString("video_uri", null)?.takeIf { it.isNotBlank() }
-                ?: return null
+            // In the Live Wallpaper Picker preview, ALWAYS preview the newly chosen video_uri!
+            val raw = if (isPreview) {
+                prefs.getString("video_uri", null)?.takeIf { it.isNotBlank() }
+                    ?: prefs.getString("applied_uri", null)?.takeIf { it.isNotBlank() }
+            } else {
+                prefs.getString("applied_uri", null)?.takeIf { it.isNotBlank() }
+                    ?: prefs.getString("video_uri", null)?.takeIf { it.isNotBlank() }
+            } ?: return null
             return Uri.parse(raw)
         }
 
@@ -70,6 +76,8 @@ class PurrallaxWallpaperService : WallpaperService() {
         }
 
         private fun shouldPauseForBattery(): Boolean {
+            // Never freeze the Live Wallpaper Picker preview — always play live in preview!
+            if (isPreview) return false
             return prefs.getBoolean("pause_battery", true) &&
                 powerManager.isPowerSaveMode &&
                 !isCharging()
@@ -80,7 +88,7 @@ class PurrallaxWallpaperService : WallpaperService() {
                 stopPlayback()
                 return
             }
-            if (!isVisible) {
+            if (!isPreview && !isVisible) {
                 stopPlayback()
                 return
             }
@@ -131,10 +139,10 @@ class PurrallaxWallpaperService : WallpaperService() {
         override fun onSurfaceCreated(holder: SurfaceHolder) {
             super.onSurfaceCreated(holder)
             renderedUri = null
-            if (isVisible) {
+            if (isPreview || isVisible) {
                 applyPlaybackState()
             } else {
-                // Pre-warm static frame on brand-new surface so launcher/picker never flashes black
+                // Pre-warm static frame on brand-new surface so launcher never flashes black
                 selectedVideoUri()?.let { renderSingleStaticFrame(it) }
             }
         }
@@ -163,6 +171,11 @@ class PurrallaxWallpaperService : WallpaperService() {
             val uri = selectedVideoUri() ?: return
             val surface = surfaceHolder?.surface ?: return
             if (!surface.isValid || running.getAndSet(true)) return
+            // Ensure any in-flight static poster render releases MediaCodec before starting live decode
+            staticThread?.let { t ->
+                try { t.join(500) } catch (_: InterruptedException) {}
+            }
+            staticThread = null
             currentUri = uri.toString()
 
             decodeThread = Thread({
@@ -173,19 +186,21 @@ class PurrallaxWallpaperService : WallpaperService() {
         private fun renderSingleStaticFrame(uri: Uri) {
             val surface = surfaceHolder?.surface ?: return
             if (!surface.isValid || running.get() || staticRenderRunning.getAndSet(true)) return
-            Thread({
+            staticThread = Thread({
                 try {
                     decodeLoop(uri, surface, singleFrameOnly = true)
                 } finally {
                     staticRenderRunning.set(false)
                 }
-            }, "purrallax-poster").start()
+            }, "purrallax-poster").apply { start() }
         }
 
         private fun stopPlayback() {
             running.set(false)
             decodeThread?.join(600)
             decodeThread = null
+            staticThread?.join(500)
+            staticThread = null
             currentUri = null
         }
 

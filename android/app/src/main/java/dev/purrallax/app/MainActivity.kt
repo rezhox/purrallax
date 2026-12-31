@@ -127,9 +127,9 @@ class MainActivity : Activity() {
         scroll.addView(content)
         root.addView(scroll, FrameLayout.LayoutParams(MATCH, MATCH))
 
-        // Top editorial header with scroll-triggered real frosted blur
+        // Top editorial header with crisp dynamic frosted blur on scroll
         headerContainer = FrameLayout(this)
-        headerBlur = FrostedBlurView(this, scroll, Color.parseColor("#86111114")).apply {
+        headerBlur = FrostedBlurView(this, scroll, Color.parseColor("#78111114")).apply {
             alpha = 0f
         }
         headerContainer.addView(headerBlur, FrameLayout.LayoutParams(MATCH, MATCH))
@@ -178,7 +178,7 @@ class MainActivity : Activity() {
         headerContainer.clipChildren = true
         root.addView(headerContainer, FrameLayout.LayoutParams(MATCH, dp(58), Gravity.TOP))
 
-        // Floating flat frosted pill navbar (zero 3D gradient, clipped bubble strictly inside)
+        // Floating elevated liquid-glass pill navbar (live dynamic frosted blur + depth)
         pillWrapper = FrameLayout(this).apply {
             clipToOutline = true
             outlineProvider = object : ViewOutlineProvider() {
@@ -186,17 +186,17 @@ class MainActivity : Activity() {
                     outline.setRoundRect(0, 0, view.width, view.height, view.height / 2f)
                 }
             }
-            elevation = dp(10).toFloat()
+            elevation = dp(18).toFloat()
         }
-        pillBlur = FrostedBlurView(this, scroll, Color.parseColor("#7A16161A"))
+        pillBlur = FrostedBlurView(this, scroll, Color.parseColor("#5C141418"))
         pillWrapper.addView(pillBlur, FrameLayout.LayoutParams(MATCH, MATCH))
 
-        // Flat uniform hairline border (no vertical gradient / 3D sheen)
+        // Crisp translucent glass rim + depth hairline
         pillWrapper.addView(View(this).apply {
             background = GradientDrawable().apply {
-                setColor(Color.TRANSPARENT)
+                setColor(Color.parseColor("#10FFFFFF"))
                 cornerRadius = dp(999).toFloat()
-                setStroke(1, Color.parseColor("#1FFFFFFF"))
+                setStroke(1.coerceAtLeast(dp(1)), Color.parseColor("#2EFFFFFF"))
             }
         }, FrameLayout.LayoutParams(MATCH, MATCH))
 
@@ -209,11 +209,12 @@ class MainActivity : Activity() {
                 }
             }
         }
-        // Flat translucent bubble indicator (strictly inside pill bounds, zero bevel)
+        // Subtle dimensional active bubble indicator (strictly inside pill bounds)
         pillBubble = View(this).apply {
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#24FFFFFF"))
+                setColor(Color.parseColor("#2CFFFFFF"))
                 cornerRadius = dp(999).toFloat()
+                setStroke(1, Color.parseColor("#26FFFFFF"))
             }
             visibility = View.INVISIBLE
         }
@@ -432,12 +433,11 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        if (awaitingPickerResult) {
-            awaitingPickerResult = false
-            syncAppliedStatus(showToast = true)
-        } else {
-            syncAppliedStatus(showToast = false)
-        }
+        val fromPicker = awaitingPickerResult
+        awaitingPickerResult = false
+        syncAppliedStatus(showToast = fromPicker)
+        // Re-check shortly after return: some OEM skins commit wallpaperInfo asynchronously
+        ui.postDelayed({ syncAppliedStatus(showToast = false) }, 350L)
         if (currentTab == "library") {
             heroVideoView?.let { v ->
                 try { v.start() } catch (_: Exception) {}
@@ -458,23 +458,51 @@ class MainActivity : Activity() {
             info.serviceName == PurrallaxWallpaperService::class.java.name
     }
 
+    private var lastKnownActive: Boolean? = null
+    private var lastKnownAppliedUri: String? = null
+
     private fun syncAppliedStatus(showToast: Boolean) {
         val active = isPurrallaxActive()
         val pending = pendingApplyUri
-        if (active && !pending.isNullOrBlank()) {
-            prefs.edit().putString("applied_uri", pending).putString("video_uri", pending).apply()
-            pendingApplyUri = null
-            if (showToast) Toast.makeText(this, "Wallpaper applied", Toast.LENGTH_SHORT).show()
-            if (currentTab == "library") renderLibrary()
-        } else if (!active) {
+        var changed = false
+        if (active) {
+            val chosen = pending?.takeIf { it.isNotBlank() }
+                ?: prefs.getString("applied_uri", null)?.takeIf { it.isNotBlank() }
+                ?: prefs.getString("video_uri", null)?.takeIf { it.isNotBlank() }
+            if (!chosen.isNullOrBlank() && prefs.getString("applied_uri", null) != chosen) {
+                prefs.edit().putString("applied_uri", chosen).putString("video_uri", chosen).apply()
+                changed = true
+            }
+            if (!pending.isNullOrBlank()) {
+                pendingApplyUri = null
+                if (showToast) Toast.makeText(this, "Wallpaper applied", Toast.LENGTH_SHORT).show()
+                changed = true
+            }
+        } else {
             if (!prefs.getString("applied_uri", null).isNullOrBlank()) {
                 prefs.edit().remove("applied_uri").apply()
+                changed = true
             }
             if (!pending.isNullOrBlank() && showToast) {
                 pendingApplyUri = null
                 Toast.makeText(this, "Not applied — live wallpaper was not set", Toast.LENGTH_SHORT).show()
+                changed = true
             }
-            if (showToast && currentTab == "library") renderLibrary()
+        }
+        val curApplied = prefs.getString("applied_uri", null)
+        if (lastKnownActive != active || lastKnownAppliedUri != curApplied) {
+            lastKnownActive = active
+            lastKnownAppliedUri = curApplied
+            changed = true
+        }
+        if (changed) {
+            when (currentTab) {
+                "library" -> renderLibrary()
+                "settings" -> {
+                    content.removeAllViews()
+                    renderSettings()
+                }
+            }
         }
     }
 
@@ -1977,11 +2005,12 @@ class MainActivity : Activity() {
         private val dstRect = RectF()
         private val bmpPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
         private var drawing = false
-        private val scale = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) 0.14f else 0.10f
+        private val scale = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) 0.25f else 0.14f
 
         init {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                setRenderEffect(RenderEffect.createBlurEffect(20f, 20f, Shader.TileMode.CLAMP))
+                // 0.25x downscale * 6px blur = ~24px silky liquid-glass blur (keeps real vivid shapes/colors!)
+                setRenderEffect(RenderEffect.createBlurEffect(6f, 6f, Shader.TileMode.CLAMP))
             }
         }
 
