@@ -108,34 +108,147 @@
     transition-duration: 140ms;
 }
 
+.purrallax-glass .popup-menu-boxpointer {
+    -arrow-background-color: transparent !important;
+    -arrow-border-color: transparent !important;
+    -arrow-border-width: 0 !important;
+    box-shadow: none !important;
+}
+
 .purrallax-glass .popup-menu-item:hover,
 .purrallax-glass .popup-menu-item:focus,
-.purrallax-glass .popup-menu-item:active,
-.purrallax-glass .quick-toggle:hover,
-.purrallax-glass .quick-menu-toggle .quick-toggle:hover,
-.purrallax-glass .quick-menu-toggle .quick-toggle-arrow:hover {
+.purrallax-glass .popup-menu-item:active {
     background-color: rgba(255, 255, 255, 0.12) !important;
     transition-duration: 120ms;
 }
 
+/* Quick Settings / Control Panel — cohesive monochrome frosted controls */
+.purrallax-glass .quick-settings .icon-button,
+.purrallax-glass .quick-settings .power-status,
 .purrallax-glass .quick-toggle,
 .purrallax-glass .quick-menu-toggle .quick-toggle,
 .purrallax-glass .quick-menu-toggle .quick-toggle-arrow {
-    background-color: rgba(255, 255, 255, 0.08) !important;
+    background-color: rgba(255, 255, 255, 0.09) !important;
+    border: 1px solid rgba(255, 255, 255, 0.08) !important;
+    box-shadow: none !important;
+    color: #f2f2f5 !important;
+    transition-duration: 120ms;
+}
+
+.purrallax-glass .quick-settings .icon-button:hover,
+.purrallax-glass .quick-toggle:hover,
+.purrallax-glass .quick-menu-toggle .quick-toggle:hover,
+.purrallax-glass .quick-menu-toggle .quick-toggle-arrow:hover {
+    background-color: rgba(255, 255, 255, 0.16) !important;
+    border-color: rgba(255, 255, 255, 0.14) !important;
 }
 
 .purrallax-glass .quick-toggle:checked,
-.purrallax-glass .quick-menu-toggle .quick-toggle:checked {
+.purrallax-glass .quick-menu-toggle .quick-toggle:checked,
+.purrallax-glass .quick-menu-toggle .quick-toggle-arrow:checked {
     background-color: rgba(255, 255, 255, 0.24) !important;
-    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.18) !important;
+    border-color: rgba(255, 255, 255, 0.20) !important;
+    color: #ffffff !important;
+    box-shadow: none !important;
+}
+
+.purrallax-glass .quick-toggle:checked:hover,
+.purrallax-glass .quick-menu-toggle .quick-toggle:checked:hover,
+.purrallax-glass .quick-menu-toggle .quick-toggle-arrow:checked:hover {
+    background-color: rgba(255, 255, 255, 0.30) !important;
+    border-color: rgba(255, 255, 255, 0.26) !important;
+}
+
+.purrallax-glass .quick-settings .quick-slider .slider,
+.purrallax-glass .slider {
+    -barlevel-background-color: rgba(255, 255, 255, 0.18) !important;
+    -barlevel-active-background-color: rgba(255, 255, 255, 0.88) !important;
+    -barlevel-border-color: transparent !important;
+    -barlevel-active-border-color: transparent !important;
+    -barlevel-overdrive-color: #ffffff !important;
+    -slider-handle-border-color: transparent !important;
+    color: #ffffff !important;
+}
+
+/* Calendar & Notification Center — remove opaque Yaru circles and solid cards */
+.purrallax-glass .datemenu-popover,
+.purrallax-glass .datemenu-calendar-column,
+.purrallax-glass .datemenu-displays-section,
+.purrallax-glass .datemenu-displays-box,
+.purrallax-glass .calendar,
+.purrallax-glass .message-list,
+.purrallax-glass .message-list-sections,
+.purrallax-glass .message-list-section-list,
+.purrallax-glass .message-list-placeholder {
+    background-color: transparent !important;
+    box-shadow: none !important;
+}
+
+.purrallax-glass .datemenu-calendar-column {
+    border-left-color: rgba(255, 255, 255, 0.10) !important;
+}
+
+.purrallax-glass .datemenu-today-button,
+.purrallax-glass .calendar-month-header .pager-button,
+.purrallax-glass .calendar-month-header .calendar-month-label,
+.purrallax-glass .events-button,
+.purrallax-glass .world-clocks-button,
+.purrallax-glass .weather-button,
+.purrallax-glass .message,
+.purrallax-glass .message-list-clear-button {
+    background-color: rgba(255, 255, 255, 0.08) !important;
+    border: 1px solid rgba(255, 255, 255, 0.09) !important;
+    box-shadow: none !important;
+    transition-duration: 120ms;
+}
+
+.purrallax-glass .datemenu-today-button:hover,
+.purrallax-glass .calendar-month-header .pager-button:hover,
+.purrallax-glass .events-button:hover,
+.purrallax-glass .world-clocks-button:hover,
+.purrallax-glass .weather-button:hover,
+.purrallax-glass .message:hover,
+.purrallax-glass .message-list-clear-button:hover,
+.purrallax-glass .button:hover {
+    background-color: rgba(255, 255, 255, 0.15) !important;
+    border-color: rgba(255, 255, 255, 0.16) !important;
+}
+
+.purrallax-glass .calendar .calendar-day,
+.purrallax-glass .calendar .calendar-day-base,
+.purrallax-glass .calendar .calendar-nonwork-day,
+.purrallax-glass .calendar .calendar-weekend,
+.purrallax-glass .calendar .calendar-weekday,
+.purrallax-glass .calendar .calendar-other-month,
+.purrallax-glass .calendar .calendar-other-month-day {
+    background-color: transparent !important;
+    border: none !important;
+    box-shadow: none !important;
+}
+
+.purrallax-glass .calendar .calendar-other-month,
+.purrallax-glass .calendar .calendar-other-month-day {
+    color: rgba(255, 255, 255, 0.36) !important;
 }
 
 .purrallax-glass .calendar .calendar-day:hover,
-.purrallax-glass .calendar .calendar-day:focus {
-    background-color: rgba(255, 255, 255, 0.14) !important;
+.purrallax-glass .calendar .calendar-day:focus,
+.purrallax-glass .calendar .calendar-day-base:hover,
+.purrallax-glass .calendar .calendar-day-base:focus {
+    background-color: rgba(255, 255, 255, 0.15) !important;
+    color: #ffffff !important;
 }
 
-.purrallax-glass .message-list-clear-button:hover,
-.purrallax-glass .button:hover {
-    background-color: rgba(255, 255, 255, 0.14) !important;
+.purrallax-glass .calendar .calendar-today,
+.purrallax-glass .calendar .calendar-today:hover,
+.purrallax-glass .calendar .calendar-today:focus,
+.purrallax-glass .calendar .calendar-today:selected {
+    background-color: rgba(255, 255, 255, 0.90) !important;
+    color: #131315 !important;
+    font-weight: 700 !important;
+    box-shadow: none !important;
+}
+
+.purrallax-glass .calendar .calendar-day-with-events {
+    background-image: none !important;
 }

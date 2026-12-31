@@ -37,9 +37,9 @@ const DOCK_BG_TRANSPARENT_STYLE =
 const DOCK_BG_TRANS_ONLY_STYLE =
     'background-color: transparent; border: 1px solid rgba(255, 255, 255, 0.08); box-shadow: none; transition-duration: 0ms;';
 const POPUP_TRANS_STYLE =
-    'background-color: rgba(18, 18, 24, 0.54); border: 1px solid rgba(255, 255, 255, 0.10); box-shadow: none; transition-duration: 0ms;';
-const POPUP_BLUR_STYLE =
-    'background-color: rgba(20, 20, 28, 0.36); border: 1px solid rgba(255, 255, 255, 0.14); box-shadow: none; transition-duration: 0ms;';
+    'background-color: rgba(18, 18, 24, 0.56); border: 1px solid rgba(255, 255, 255, 0.10); box-shadow: none; transition-duration: 0ms;';
+const POPUP_BLUR_OVERLAY_STYLE =
+    'background-color: transparent; border: 1px solid rgba(255, 255, 255, 0.12); box-shadow: none; transition-duration: 0ms;';
 const POPUP_TARGET_CLASSES = new Set([
     'popup-menu-content',
     'quick-settings',
@@ -142,6 +142,7 @@ export default class PurrallaxAnchorExtension extends Extension {
         this._popupActors = new Map(); // popup actor -> { origStyle, destroyId }
         this._popupQueue = new Set();
         this._popupQueueId = 0;
+        this._popupPulseTimer = 0;
         this._applyingBarStyles = false;
         this._overviewBackdrop = null;
         this._overviewBgManagers = [];
@@ -552,6 +553,7 @@ export default class PurrallaxAnchorExtension extends Extension {
             }
         }
         this._updateAllDockBackdropGeometry();
+        this._updateAllPopupBackdropGeometry();
         for (const [win, entry] of this._entries) {
             const actor = win.get_compositor_private();
             if (!actor)
@@ -886,6 +888,133 @@ export default class PurrallaxAnchorExtension extends Extension {
         return false;
     }
 
+    _findPopupUiAnchor(actor) {
+        let cur = actor;
+        while (cur) {
+            const p = cur.get_parent?.();
+            if (!p)
+                return null;
+            if (p === Main.uiGroup)
+                return { anchor: cur, parent: Main.uiGroup };
+            cur = p;
+        }
+        return null;
+    }
+
+    _effectiveOpacity(actor, anchor) {
+        let op = 1.0;
+        let cur = actor;
+        for (let i = 0; i < 10 && cur; i++) {
+            const v = cur.opacity;
+            if (typeof v === 'number')
+                op *= Math.max(0, Math.min(255, v)) / 255;
+            if (cur === anchor)
+                break;
+            cur = cur.get_parent?.();
+        }
+        return op;
+    }
+
+    _updatePopupBackdropGeometry(rec) {
+        if (!rec?.bd || !rec?.actor || !rec?.anchor || !rec?.parent)
+            return;
+        try {
+            const blur = Boolean(this._dynamicBlur);
+            if (!blur) {
+                if (rec.bd.visible)
+                    rec.bd.visible = false;
+                return;
+            }
+            if (!rec.actor.mapped || !rec.anchor.visible) {
+                if (rec.bd.visible)
+                    rec.bd.visible = false;
+                return;
+            }
+            const [ax, ay] = rec.actor.get_transformed_position();
+            const [aw, ah] = rec.actor.get_transformed_size();
+            const [px, py] = rec.parent.get_transformed_position();
+            const effOp = this._effectiveOpacity(rec.actor, rec.anchor);
+            if (aw <= 4 || ah <= 4 || effOp <= 0.02) {
+                if (rec.bd.visible)
+                    rec.bd.visible = false;
+                return;
+            }
+            const scale = St.ThemeContext.get_for_stage(global.stage).scale_factor || 1;
+            const lx = Math.round((ax - px) / scale);
+            const ly = Math.round((ay - py) / scale);
+            const lw = Math.round(aw / scale);
+            const lh = Math.round(ah / scale);
+            rec.bd.set_position(lx, ly);
+            rec.bd.set_size(lw, lh);
+            rec.bd.opacity = Math.round(effOp * 255);
+            if (rec.bd.get_parent?.() === rec.parent && rec.bd.get_next_sibling?.() !== rec.anchor)
+                rec.parent.set_child_below_sibling(rec.bd, rec.anchor);
+            const node = rec.actor.get_theme_node?.();
+            let rad = 18;
+            if (node) {
+                const rPx = Math.max(
+                    node.get_border_radius(St.Corner.TOPLEFT),
+                    node.get_border_radius(St.Corner.TOPRIGHT),
+                    node.get_border_radius(St.Corner.BOTTOMLEFT),
+                    node.get_border_radius(St.Corner.BOTTOMRIGHT),
+                );
+                if (rPx > 0)
+                    rad = Math.round(rPx / scale);
+            }
+            const wantStyle = `background-color: rgba(20, 20, 28, 0.42); border-radius: ${rad}px;`;
+            if (rec.bd.get_style?.() !== wantStyle)
+                rec.bd.set_style(wantStyle);
+            if (!rec.bd.visible)
+                rec.bd.visible = true;
+        } catch (_e) {}
+    }
+
+    _updateAllPopupBackdropGeometry() {
+        if (!this._popupActors)
+            return;
+        for (const rec of this._popupActors.values())
+            this._updatePopupBackdropGeometry(rec);
+    }
+
+    _pulsePopupSync(durationMs = 260) {
+        if (this._popupPulseTimer) {
+            try { GLib.source_remove(this._popupPulseTimer); } catch (_e) {}
+            this._popupPulseTimer = 0;
+        }
+        const deadline = GLib.get_monotonic_time() + durationMs * 1000;
+        this._popupPulseTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 16, () => {
+            if (!this._popupActors || (!this._dynamicBlur && !this._translucentBars)) {
+                this._popupPulseTimer = 0;
+                return GLib.SOURCE_REMOVE;
+            }
+            this._updateAllPopupBackdropGeometry();
+            if (GLib.get_monotonic_time() >= deadline) {
+                this._popupPulseTimer = 0;
+                return GLib.SOURCE_REMOVE;
+            }
+            return GLib.SOURCE_CONTINUE;
+        });
+    }
+
+    _destroyPopupBackdrop(rec) {
+        if (!rec)
+            return;
+        for (const [obj, id] of rec.sigs || []) {
+            try { obj.disconnect(id); } catch (_e) {}
+        }
+        rec.sigs = [];
+        if (rec.bd) {
+            try {
+                rec.bd.remove_effect_by_name(BLUR_EFFECT_NAME);
+                const p = rec.bd.get_parent?.();
+                if (p)
+                    p.remove_child(rec.bd);
+                rec.bd.destroy();
+            } catch (_e) {}
+            rec.bd = null;
+        }
+    }
+
     _stylePopupActor(actor) {
         if (!actor || !this._popupActors)
             return;
@@ -896,6 +1025,15 @@ export default class PurrallaxAnchorExtension extends Extension {
         const blur = Boolean(this._dynamicBlur);
         if (!trans && !blur)
             return;
+
+        // Avoid double-blurring nested popup children (e.g. notification inside calendar).
+        let p = actor.get_parent?.();
+        for (let i = 0; i < 6 && p; i++) {
+            if (this._popupActors.has(p))
+                return;
+            p = p.get_parent?.();
+        }
+
         let rec = this._popupActors.get(actor);
         if (!rec) {
             let origStyle = null;
@@ -903,19 +1041,75 @@ export default class PurrallaxAnchorExtension extends Extension {
             let destroyId = 0;
             try {
                 destroyId = actor.connect('destroy', () => {
+                    const r = this._popupActors?.get(actor);
+                    if (r)
+                        this._destroyPopupBackdrop(r);
                     this._popupActors?.delete(actor);
                     this._blurredActors?.delete(actor);
                 });
             } catch (_e) {}
-            rec = { origStyle, destroyId };
+            rec = { actor, origStyle, destroyId, bd: null, anchor: null, parent: null, sigs: [] };
             this._popupActors.set(actor, rec);
         }
+
+        // Never leave direct Shell.BlurEffect on the popup content container itself —
+        // GNOME 51 skips/breaks BACKGROUND blur on animated containers with children.
         try {
-            const wantStyle = blur ? POPUP_BLUR_STYLE : POPUP_TRANS_STYLE;
+            actor.remove_effect_by_name(BLUR_EFFECT_NAME);
+            this._blurredActors?.delete(actor);
+        } catch (_e) {}
+
+        const wantStyle = blur ? POPUP_BLUR_OVERLAY_STYLE : POPUP_TRANS_STYLE;
+        try {
             if (actor.get_style?.() !== wantStyle)
                 actor.set_style(wantStyle);
         } catch (_e) {}
-        this._setActorBlur(actor, blur, 34, 0.78);
+
+        if (blur) {
+            const found = this._findPopupUiAnchor(actor);
+            if (found && (!rec.bd || rec.bd.get_parent?.() !== found.parent)) {
+                this._destroyPopupBackdrop(rec);
+                const bd = new St.Widget({
+                    name: 'purrallax-popup-blur',
+                    reactive: false,
+                    visible: false,
+                });
+                try {
+                    found.parent.insert_child_below(bd, found.anchor);
+                } catch (_e) {
+                    found.parent.insert_child_at_index(bd, 0);
+                }
+                rec.bd = bd;
+                rec.anchor = found.anchor;
+                rec.parent = found.parent;
+                this._setActorBlur(bd, true, 44, 0.72);
+                const bind = (obj, sig, fn) => {
+                    try {
+                        const id = obj.connect(sig, fn);
+                        rec.sigs.push([obj, id]);
+                    } catch (_e) {}
+                };
+                const onGeom = () => this._updatePopupBackdropGeometry(rec);
+                const onAnim = () => {
+                    this._updatePopupBackdropGeometry(rec);
+                    this._pulsePopupSync(260);
+                };
+                bind(actor, 'notify::allocation', onGeom);
+                bind(actor, 'notify::opacity', onGeom);
+                bind(actor, 'notify::visible', onAnim);
+                bind(actor, 'notify::mapped', onAnim);
+                bind(found.anchor, 'notify::allocation', onGeom);
+                bind(found.anchor, 'notify::opacity', onGeom);
+                bind(found.anchor, 'notify::visible', onAnim);
+                bind(found.anchor, 'notify::translation-x', onGeom);
+                bind(found.anchor, 'notify::translation-y', onGeom);
+            } else if (rec.bd) {
+                this._setActorBlur(rec.bd, true, 44, 0.72);
+            }
+            this._updatePopupBackdropGeometry(rec);
+        } else {
+            this._destroyPopupBackdrop(rec);
+        }
     }
 
     _scanPopupTree(root, depth = 0) {
@@ -985,6 +1179,10 @@ export default class PurrallaxAnchorExtension extends Extension {
     }
 
     _restorePopupActors() {
+        if (this._popupPulseTimer) {
+            try { GLib.source_remove(this._popupPulseTimer); } catch (_e) {}
+            this._popupPulseTimer = 0;
+        }
         if (this._popupQueueId) {
             try { GLib.source_remove(this._popupQueueId); } catch (_e) {}
             this._popupQueueId = 0;
@@ -993,6 +1191,7 @@ export default class PurrallaxAnchorExtension extends Extension {
         if (!this._popupActors)
             return;
         for (const [actor, rec] of this._popupActors) {
+            this._destroyPopupBackdrop(rec);
             try {
                 if (rec.destroyId)
                     actor.disconnect(rec.destroyId);
