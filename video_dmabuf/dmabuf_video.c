@@ -96,6 +96,7 @@ static AVCodecContext *g_dec = NULL;
 static AVBufferRef *g_hw_dev = NULL;
 static AVPacket *g_pkt = NULL;
 static AVFrame *g_tmp_frame = NULL;
+static AVFrame *g_last_frame = NULL;
 static int g_stream_idx = -1;
 static enum AVPixelFormat g_hw_pix_fmt = AV_PIX_FMT_NONE;
 
@@ -107,8 +108,114 @@ static int g_nv12_seen = 0;
 static int32_t g_live_fps = 0;
 static int32_t g_cap_fps = 0; // 0 = uncapped native source FPS
 static double g_src_fps = 30.0;
+static double g_time_base = 1.0 / 30.0;
+static double g_base_pts_sec = -1.0;
+static int64_t g_base_mono_ns = 0;
+static int64_t g_last_pts_us = -1;
+static int64_t g_seek_target_us = -1;
 static int64_t g_next_due_ns = 0;
+static char g_video_path[1024] = "";
 static volatile sig_atomic_t g_stop = 0;
+
+static void resolve_runtime_file(const char *name, char *out, size_t cap) {
+    const char *xdg = getenv("XDG_RUNTIME_DIR");
+    if (xdg && xdg[0] != '\0') {
+        snprintf(out, cap, "%s/%s", xdg, name);
+    } else {
+        snprintf(out, cap, "/tmp/%s-%ld", name, (long)getuid());
+    }
+}
+
+static void load_resume_state(const char *video_path) {
+    g_seek_target_us = -1;
+    char path[512];
+    resolve_runtime_file("purrallax-resume.state", path, sizeof(path));
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char line1[64], line2[1024];
+    if (fgets(line1, sizeof(line1), f) && fgets(line2, sizeof(line2), f)) {
+        line2[strcspn(line2, "\r\n")] = '\0';
+        long long pts_us = atoll(line1);
+        if (pts_us > 0 && strcmp(line2, video_path) == 0) {
+            g_seek_target_us = (int64_t)pts_us;
+        }
+    }
+    fclose(f);
+}
+
+static void save_paused_ppm(void) {
+    if (!g_last_frame) return;
+    AVFrame *src = g_last_frame;
+    AVFrame *sw = NULL;
+    if (src->format == AV_PIX_FMT_VAAPI) {
+        sw = av_frame_alloc();
+        if (!sw) return;
+        if (av_hwframe_transfer_data(sw, src, 0) < 0) {
+            av_frame_free(&sw);
+            return;
+        }
+        src = sw;
+    }
+    int fw = src->width, fh = src->height;
+    if (fw <= 0 || fh <= 0) {
+        if (sw) av_frame_free(&sw);
+        return;
+    }
+    int dw = fw, dh = fh;
+    if (dw > 1920) {
+        dh = (int)(((double)fh * 1920.0) / (double)fw);
+        dw = 1920;
+        if (dh < 2) dh = 2;
+    }
+    struct SwsContext *ctx = sws_getContext(fw, fh, (enum AVPixelFormat)src->format,
+                                            dw, dh, AV_PIX_FMT_RGB24, SWS_BILINEAR, NULL, NULL, NULL);
+    if (!ctx) {
+        if (sw) av_frame_free(&sw);
+        return;
+    }
+    size_t row = (size_t)dw * 3;
+    uint8_t *rgb = (uint8_t *)malloc(row * (size_t)dh);
+    if (rgb) {
+        uint8_t *dst_d[4] = { rgb, NULL, NULL, NULL };
+        int dst_l[4] = { (int)row, 0, 0, 0 };
+        sws_scale(ctx, (const uint8_t *const *)src->data, src->linesize, 0, fh, dst_d, dst_l);
+        char out[512], tmp[560];
+        resolve_runtime_file("purrallax-paused.ppm", out, sizeof(out));
+        snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", out, (long)getpid());
+        FILE *f = fopen(tmp, "wb");
+        if (f) {
+            fprintf(f, "P6\n%d %d\n255\n", dw, dh);
+            (void)fwrite(rgb, 1, row * (size_t)dh, f);
+            fclose(f);
+            rename(tmp, out);
+        }
+        free(rgb);
+    }
+    sws_freeContext(ctx);
+    if (sw) av_frame_free(&sw);
+}
+
+static void save_resume_state(void) {
+    if (g_video_path[0] == '\0' || g_last_pts_us < 0) return;
+    char out[512], tmp[560];
+    resolve_runtime_file("purrallax-resume.state", out, sizeof(out));
+    snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", out, (long)getpid());
+    FILE *f = fopen(tmp, "w");
+    if (f) {
+        fprintf(f, "%lld\n%s\n", (long long)g_last_pts_us, g_video_path);
+        fclose(f);
+        rename(tmp, out);
+    }
+    save_paused_ppm();
+}
+
+static double frame_pts_sec(const AVFrame *fr) {
+    if (!fr) return -1.0;
+    int64_t ts = fr->best_effort_timestamp;
+    if (ts == AV_NOPTS_VALUE) ts = fr->pts;
+    if (ts == AV_NOPTS_VALUE) return -1.0;
+    return (double)ts * g_time_base;
+}
 
 static void read_display_conf(void) {
     strcpy(g_arrange, "duplicate");
@@ -476,16 +583,32 @@ int32_t purr_dmabuf_init(const char *video_path) {
     else if (st->r_frame_rate.num > 0 && st->r_frame_rate.den > 0)
         fps = av_q2d(st->r_frame_rate);
     g_src_fps = (fps >= 1.0 && fps <= 240.0) ? fps : 30.0;
+    g_time_base = (st->time_base.num > 0 && st->time_base.den > 0)
+        ? av_q2d(st->time_base)
+        : (1.0 / g_src_fps);
+    g_base_pts_sec = -1.0;
+    g_base_mono_ns = 0;
+    g_last_pts_us = -1;
     g_next_due_ns = 0;
+    strncpy(g_video_path, video_path, sizeof(g_video_path) - 1);
+    g_video_path[sizeof(g_video_path) - 1] = '\0';
+    load_resume_state(g_video_path);
 
     g_use_shm = 0;
     if (try_open_vaapi(codec, st) != 0) {
         if (open_sw_decoder(codec, st) != 0) return -10;
     }
 
+    if (g_seek_target_us > 0 && g_time_base > 0.0) {
+        int64_t target_tb = (int64_t)(((double)g_seek_target_us / 1000000.0) / g_time_base);
+        av_seek_frame(g_fmt, g_stream_idx, target_tb, AVSEEK_FLAG_BACKWARD);
+        avcodec_flush_buffers(g_dec);
+    }
+
     g_pkt = av_packet_alloc();
     g_tmp_frame = av_frame_alloc();
-    if (!g_pkt || !g_tmp_frame) return -12;
+    g_last_frame = av_frame_alloc();
+    if (!g_pkt || !g_tmp_frame || !g_last_frame) return -12;
     for (int i = 0; i < RING_SIZE; i++) {
         g_ring[i].frame = av_frame_alloc();
         if (!g_ring[i].frame) return -12;
@@ -565,17 +688,63 @@ int32_t purr_dmabuf_present_next(void) {
     }
 
     int got = 0;
-    for (int tries = 0; tries < 256; tries++) {
+    int wrapped = 0;
+    int max_iters = (g_seek_target_us > 0) ? 1024 : 256;
+    int skips = 0;
+    double target_pts_sec = -1.0;
+    if (g_seek_target_us <= 0 && g_base_pts_sec >= 0.0) {
+        double elapsed = (double)(now - g_base_mono_ns) / 1000000000.0;
+        if (elapsed > 0.0) target_pts_sec = g_base_pts_sec + elapsed;
+    }
+    for (int tries = 0; tries < max_iters; tries++) {
         int r = avcodec_receive_frame(g_dec, g_tmp_frame);
-        if (r == 0) { got = 1; break; }
+        if (r == 0) {
+            double pts = frame_pts_sec(g_tmp_frame);
+            // Resume from exact paused frame: drop frames before g_seek_target_us.
+            if (g_seek_target_us > 0 && pts >= 0.0) {
+                int64_t pts_us = (int64_t)(pts * 1000000.0);
+                if (pts_us + 2000 < g_seek_target_us && !wrapped && skips < 320) {
+                    av_frame_unref(g_tmp_frame);
+                    skips++;
+                    continue;
+                }
+                g_seek_target_us = -1;
+                g_base_pts_sec = pts;
+                g_base_mono_ns = now;
+            } else if (pts >= 0.0 && target_pts_sec >= 0.0) {
+                // Keep exact 1.0x speed under any FPS cap by dropping frames behind schedule.
+                if (pts < g_base_pts_sec - 0.5 || pts > target_pts_sec + 1.5) {
+                    g_base_pts_sec = pts;
+                    g_base_mono_ns = now;
+                } else if (pts + 0.004 < target_pts_sec && skips < 16) {
+                    av_frame_unref(g_tmp_frame);
+                    skips++;
+                    continue;
+                }
+            } else if (pts >= 0.0 && g_base_pts_sec < 0.0) {
+                g_base_pts_sec = pts;
+                g_base_mono_ns = now;
+            }
+            if (pts >= 0.0) g_last_pts_us = (int64_t)(pts * 1000000.0);
+            got = 1;
+            break;
+        }
         if (r == AVERROR_EOF) {
             av_seek_frame(g_fmt, g_stream_idx, 0, AVSEEK_FLAG_BACKWARD);
             avcodec_flush_buffers(g_dec);
+            g_base_pts_sec = -1.0;
+            g_seek_target_us = -1;
+            target_pts_sec = -1.0;
+            wrapped = 1;
             continue;
         }
         if (av_read_frame(g_fmt, g_pkt) < 0) {
             av_seek_frame(g_fmt, g_stream_idx, 0, AVSEEK_FLAG_BACKWARD);
             avcodec_flush_buffers(g_dec);
+            g_base_pts_sec = -1.0;
+            g_seek_target_us = -1;
+            target_pts_sec = -1.0;
+            wrapped = 1;
             continue;
         }
         if (g_pkt->stream_index == g_stream_idx) {
@@ -584,6 +753,10 @@ int32_t purr_dmabuf_present_next(void) {
         av_packet_unref(g_pkt);
     }
     if (!got) return -3;
+    if (g_last_frame) {
+        av_frame_unref(g_last_frame);
+        (void)av_frame_ref(g_last_frame, g_tmp_frame);
+    }
 
     if (g_use_shm) {
         int fw = g_tmp_frame->width;
@@ -774,10 +947,12 @@ int32_t purr_dmabuf_wait(int32_t timeout_ms) {
                 if (f == 0) {
                     g_live_fps = 0;
                     g_cap_fps = 0;
+                    g_base_pts_sec = -1.0;
                     g_next_due_ns = mono_ns();
                 } else if (f >= 15 && f <= 240) {
                     g_live_fps = f;
                     g_cap_fps = f;
+                    g_base_pts_sec = -1.0;
                     g_next_due_ns = mono_ns();
                 }
             }
@@ -791,6 +966,8 @@ int32_t purr_dmabuf_live_fps(void) { return g_live_fps; }
 uint64_t purr_dmabuf_frames(void) { return g_frames; }
 
 void purr_dmabuf_shutdown(void) {
+    save_resume_state();
+    if (g_last_frame) av_frame_free(&g_last_frame);
     for (int i = 0; i < RING_SIZE; i++) {
         release_slot(&g_ring[i]);
         if (g_ring[i].frame) av_frame_free(&g_ring[i].frame);

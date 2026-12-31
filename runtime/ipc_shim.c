@@ -284,6 +284,38 @@ int32_t purr_ipc_send_worker(const uint8_t *buf, uint64_t len) {
     return n > 0 ? (int32_t)n : -1;
 }
 
+static void resolve_runtime_file(const char *name, char *out, size_t cap) {
+    const char *xdg = getenv("XDG_RUNTIME_DIR");
+    if (xdg && xdg[0] != '\0') {
+        snprintf(out, cap, "%s/%s", xdg, name);
+    } else {
+        snprintf(out, cap, "/tmp/%s-%ld", name, (long)getuid());
+    }
+}
+
+void purr_ipc_clear_resume(void) {
+    char p[512];
+    resolve_runtime_file("purrallax-resume.state", p, sizeof(p));
+    unlink(p);
+    resolve_runtime_file("purrallax-paused.ppm", p, sizeof(p));
+    unlink(p);
+}
+
+int32_t purr_shm_commit_ppm(const char *ppm_path);
+
+int32_t purr_ipc_shm_commit_best(const char *fallback_ppm) {
+    char paused[512];
+    resolve_runtime_file("purrallax-paused.ppm", paused, sizeof(paused));
+    struct stat st;
+    if (stat(paused, &st) == 0 && st.st_size > 16) {
+        if (purr_shm_commit_ppm(paused) == 0) return 0;
+    }
+    if (fallback_ppm && fallback_ppm[0] != '\0') {
+        return purr_shm_commit_ppm(fallback_ppm);
+    }
+    return -1;
+}
+
 void purr_ipc_stop_worker(void) {
     if (g_worker_stdin >= 0) {
         const char *q = "quit\n";
@@ -293,7 +325,7 @@ void purr_ipc_stop_worker(void) {
     }
     if (g_worker_pid > 0) {
         int status = 0;
-        for (int i = 0; i < 20; i++) {
+        for (int i = 0; i < 60; i++) {
             if (waitpid(g_worker_pid, &status, WNOHANG) == g_worker_pid) {
                 g_worker_pid = -1;
                 return;

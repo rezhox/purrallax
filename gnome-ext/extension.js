@@ -89,6 +89,7 @@ export default class PurrallaxAnchorExtension extends Extension {
             };
         }
         this._lastFullscreen = null;
+        this._lastOccluded = null;
         this._lastLock = null;
         this._socketPresent = false;
 
@@ -377,25 +378,64 @@ export default class PurrallaxAnchorExtension extends Extension {
         return false;
     }
 
-    _detectFullscreen() {
+    _detectCoverState() {
+        let fullscreen = false;
+        const coveredMons = new Set();
+        const monitors = Main.layoutManager?.monitors || [];
         try {
             const activeWs = global.workspace_manager.get_active_workspace();
             for (const actor of global.get_window_actors()) {
                 const win = actor?.meta_window ?? actor?.get_meta_window?.();
                 if (!win || this._isWorker(win))
                     continue;
-                if (win.get_window_type() === Meta.WindowType.DESKTOP)
+                const wtype = win.get_window_type();
+                if (wtype === Meta.WindowType.DESKTOP || wtype === Meta.WindowType.DOCK)
                     continue;
+                try {
+                    if (win.is_skip_taskbar?.())
+                        continue;
+                } catch (_e) {}
                 if (win.minimized || !win.showing_on_its_workspace())
                     continue;
                 if (activeWs && !win.is_on_all_workspaces?.() &&
                     !win.located_on_workspace?.(activeWs))
                     continue;
-                if (win.is_fullscreen())
-                    return true;
+                const monIdx = (() => {
+                    try { return win.get_monitor(); } catch (_e) { return 0; }
+                })();
+                const mon = (monIdx >= 0 && monIdx < monitors.length) ? monitors[monIdx] : null;
+                let covers = false;
+                let isFs = false;
+                try { isFs = Boolean(win.is_fullscreen()); } catch (_e) {}
+                let isMax = false;
+                try {
+                    isMax = Boolean(win.is_maximized?.() || win.get_maximized?.() === Meta.MaximizeFlags.BOTH);
+                } catch (_e) {}
+                if (!isFs && mon) {
+                    try {
+                        const f = win.get_frame_rect();
+                        if (f.x <= mon.x + 2 && f.y <= mon.y + 2 &&
+                            f.x + f.width >= mon.x + mon.width - 2 &&
+                            f.y + f.height >= mon.y + mon.height - 2) {
+                            isFs = true;
+                            covers = true;
+                        }
+                    } catch (_e) {}
+                }
+                if (isFs) {
+                    fullscreen = true;
+                    covers = true;
+                } else if (isMax) {
+                    covers = true;
+                }
+                if (covers && monIdx >= 0)
+                    coveredMons.add(monIdx);
             }
         } catch (_e) {}
-        return false;
+        const occluded = monitors.length > 0
+            ? (coveredMons.size >= monitors.length)
+            : fullscreen;
+        return { fullscreen, occluded };
     }
 
     _sendIpc(cmd) {
@@ -422,7 +462,7 @@ export default class PurrallaxAnchorExtension extends Extension {
     }
 
     _syncDaemonState() {
-        const fs = this._detectFullscreen();
+        const { fullscreen: fs, occluded: occ } = this._detectCoverState();
         const locked = Boolean(Main.screenShield?.locked);
 
         const rt = GLib.getenv('XDG_RUNTIME_DIR');
@@ -431,6 +471,7 @@ export default class PurrallaxAnchorExtension extends Extension {
         if (!present) {
             this._socketPresent = false;
             this._lastFullscreen = null;
+            this._lastOccluded = null;
             this._lastLock = null;
             return;
         }
@@ -444,6 +485,15 @@ export default class PurrallaxAnchorExtension extends Extension {
             } else {
                 this._lastFullscreen = null;
                 this._debug('ipc fullscreen failed');
+            }
+        }
+        if (reconnect || this._lastOccluded !== occ) {
+            if (this._sendIpc(`occluded ${occ ? 'on' : 'off'}`)) {
+                this._lastOccluded = occ;
+                this._debug(`occluded=${occ}`);
+            } else {
+                this._lastOccluded = null;
+                this._debug('ipc occluded failed');
             }
         }
         if (reconnect || this._lastLock !== locked) {
@@ -1419,6 +1469,7 @@ export default class PurrallaxAnchorExtension extends Extension {
 
         try {
             this._sendIpc('fullscreen off');
+            this._sendIpc('occluded off');
         } catch (_e) {}
         this._entries = null;
     }

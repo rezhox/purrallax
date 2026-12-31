@@ -19,6 +19,8 @@ extern service Ipc {
     fn worker_pid() -> i32 = "purr_ipc_worker_pid"
     fn close() = "purr_ipc_close"
     fn shm_commit_ppm(path: std.ffi.CStr) -> i32 = "purr_shm_commit_ppm"
+    fn shm_commit_best(path: std.ffi.CStr) -> i32 = "purr_ipc_shm_commit_best"
+    fn clear_resume() = "purr_ipc_clear_resume"
     fn shm_clear() = "purr_shm_clear"
     fn write_config(name: std.ffi.CStr, buf: [u8]) -> i32 = "purr_ipc_write_config"
     fn read_config(name: std.ffi.CStr, mut buf: [u8]) -> i32 = "purr_ipc_read_config"
@@ -192,11 +194,13 @@ fn apply_actions(
             .RequestFrame => {}
             .UploadShmStatic => {
                 let sp = if poster.is_empty() { media } else { poster }
-                if !sp.is_empty() && sp.ends_with(".ppm") {
-                    provide { std.mem.Arena } {
-                        let p_c = std.ffi.CStr.from_str(sp) catch { std.Malformed => c"" }
-                        let _ = Ipc.shm_commit_ppm(p_c)
+                provide { std.mem.Arena } {
+                    let p_c = if !sp.is_empty() && sp.ends_with(".ppm") {
+                        std.ffi.CStr.from_str(sp) catch { std.Malformed => c"" }
+                    } else {
+                        c""
                     }
+                    let _ = Ipc.shm_commit_best(p_c)
                 }
             }
             .StartGpuParallax => {
@@ -383,6 +387,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError
                             depth = ""
                             poster = ""
                             Ipc.stop_worker()
+                            Ipc.clear_resume()
                             st.worker = .Stopped
                             pending_sig = .Some(.WallpaperChanged(.Static))
                         } else {
@@ -404,6 +409,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError
                             depth = parts[3].clone()
                             poster = ""
                             Ipc.stop_worker()
+                            Ipc.clear_resume()
                             st.worker = .Stopped
                             pending_sig = .Some(.WallpaperChanged(.Parallax))
                         } else {
@@ -425,6 +431,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError
                             depth = ""
                             poster = if parts.len() > 3 { parts[3].clone() } else { "" }
                             Ipc.stop_worker()
+                            Ipc.clear_resume()
                             st.worker = .Stopped
                             pending_sig = .Some(.WallpaperChanged(.Video))
                         } else {
