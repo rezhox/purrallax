@@ -12,9 +12,12 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
+import android.graphics.RenderEffect
+import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
@@ -31,9 +34,12 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewOutlineProvider
 import android.view.Window
 import android.view.WindowInsets
 import android.view.WindowInsetsController
+import android.view.animation.DecelerateInterpolator
+import android.view.animation.OvershootInterpolator
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -61,9 +67,23 @@ class MainActivity : Activity() {
     private val aspectCache = mutableMapOf<String, Pair<Int, Int>>()
 
     private lateinit var content: LinearLayout
+    private lateinit var scroll: ScrollView
+    private lateinit var headerContainer: FrameLayout
+    private lateinit var headerBlur: FrostedBlurView
+    private lateinit var headerDivider: View
     private lateinit var headerAddBtn: TextView
+    private lateinit var pillWrapper: FrameLayout
+    private lateinit var pillBlur: FrostedBlurView
+    private lateinit var pillBubble: View
+    private lateinit var tabRow: LinearLayout
     private lateinit var navItems: Map<String, Pair<LinearLayout, Pair<NavIconView, TextView>>>
+    private val tabKeys = listOf("library", "community", "settings")
+    private var topInsetPx = 0
+    private var bottomInsetPx = 0
+    private var leftInsetPx = 0
+    private var rightInsetPx = 0
     private var currentTab = "library"
+    private var bubblePositioned = false
     private var selectedFile: File? = null
     private var heroVideoView: VideoView? = null
     private var pendingApplyUri: String? = null
@@ -83,16 +103,33 @@ class MainActivity : Activity() {
         configureSystemBars()
 
         val overlay = FrameLayout(this).apply { setBackgroundColor(BG) }
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(BG)
-        }
+        val root = FrameLayout(this).apply { setBackgroundColor(BG) }
 
-        // Brand header matching Linux Studio sidebar header + single "+ Add" button
+        // Scrollable content fills behind BOTH the frosted header and floating pill navbar
+        scroll = ScrollView(this).apply {
+            isFillViewport = true
+            isVerticalScrollBarEnabled = false
+            clipToPadding = false
+            overScrollMode = View.OVER_SCROLL_ALWAYS
+        }
+        content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(74), dp(16), dp(112))
+        }
+        scroll.addView(content)
+        root.addView(scroll, FrameLayout.LayoutParams(MATCH, MATCH))
+
+        // Top header with scroll-triggered frosted blur backdrop
+        headerContainer = FrameLayout(this)
+        headerBlur = FrostedBlurView(this, scroll, Color.parseColor("#A6131315")).apply {
+            alpha = 0f
+        }
+        headerContainer.addView(headerBlur, FrameLayout.LayoutParams(MATCH, MATCH))
+
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(18), dp(14), dp(18), dp(12))
+            setPadding(dp(18), dp(12), dp(18), dp(12))
             addView(ImageView(this@MainActivity).apply {
                 setImageResource(R.mipmap.ic_launcher)
                 layoutParams = LinearLayout.LayoutParams(dp(26), dp(26)).apply { rightMargin = dp(10) }
@@ -120,113 +157,159 @@ class MainActivity : Activity() {
             }
             addView(headerAddBtn)
         }
-        root.addView(header)
+        headerContainer.addView(header, FrameLayout.LayoutParams(MATCH, WRAP))
 
-        // Subtle header divider matching Linux Studio surfaces
-        root.addView(View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(MATCH, 1)
-            setBackgroundColor(BORDER)
-        })
-
-        val scroll = ScrollView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(MATCH, 0, 1f)
-            isFillViewport = true
-            isVerticalScrollBarEnabled = false
+        headerDivider = View(this).apply {
+            setBackgroundColor(Color.parseColor("#24FFFFFF"))
+            alpha = 0f
         }
-        content = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(14), dp(16), dp(20))
-        }
-        scroll.addView(content)
-        root.addView(scroll)
+        headerContainer.addView(headerDivider, FrameLayout.LayoutParams(MATCH, 1, Gravity.BOTTOM))
+        root.addView(headerContainer, FrameLayout.LayoutParams(MATCH, WRAP, Gravity.TOP))
 
-        // Bottom divider + Studio navigation bar with matching vector icons
-        root.addView(View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(MATCH, 1)
-            setBackgroundColor(BORDER)
-        })
-        val bar = LinearLayout(this).apply {
+        // Floating frosted pill navbar with iOS liquid-glass sliding bubble indicator
+        pillWrapper = FrameLayout(this).apply {
+            clipToOutline = true
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    val r = view.height / 2f
+                    outline.setRoundRect(0, 0, view.width, view.height, r)
+                }
+            }
+            elevation = dp(10).toFloat()
+        }
+        pillBlur = FrostedBlurView(this, scroll, Color.parseColor("#B81B1B1D"))
+        pillWrapper.addView(pillBlur, FrameLayout.LayoutParams(MATCH, MATCH))
+
+        // Subtle glass rim + top specular sheen
+        pillWrapper.addView(View(this).apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(Color.parseColor("#24FFFFFF"), Color.parseColor("#08FFFFFF"), Color.parseColor("#10000000")),
+            ).apply {
+                cornerRadius = dp(999).toFloat()
+                setStroke(dp(1), Color.parseColor("#2EFFFFFF"))
+            }
+        }, FrameLayout.LayoutParams(MATCH, MATCH))
+
+        val pillContent = FrameLayout(this).apply {
+            setPadding(dp(5), dp(5), dp(5), dp(5))
+        }
+        // Sliding liquid-glass bubble indicator behind active tab
+        pillBubble = View(this).apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(Color.parseColor("#38FFFFFF"), Color.parseColor("#22FFFFFF")),
+            ).apply {
+                cornerRadius = dp(999).toFloat()
+                setStroke(dp(1), Color.parseColor("#44FFFFFF"))
+            }
+            visibility = View.INVISIBLE
+        }
+        pillContent.addView(pillBubble, FrameLayout.LayoutParams(dp(96), MATCH, Gravity.START or Gravity.CENTER_VERTICAL))
+
+        tabRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setBackgroundColor(SURFACE)
-            setPadding(dp(12), dp(8), dp(12), dp(10))
+            gravity = Gravity.CENTER_VERTICAL
         }
         val items = mutableMapOf<String, Pair<LinearLayout, Pair<NavIconView, TextView>>>()
         for ((key, label) in listOf("library" to "Library", "community" to "Community", "settings" to "Settings")) {
             val icon = NavIconView(this, key)
             val tv = TextView(this).apply {
                 text = label
-                textSize = 11f
+                textSize = 10.5f
                 typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                setPadding(0, dp(3), 0, 0)
+                setPadding(0, dp(2), 0, 0)
             }
             val item = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
-                setPadding(dp(8), dp(8), dp(8), dp(8))
-                layoutParams = LinearLayout.LayoutParams(0, WRAP, 1f).apply {
-                    leftMargin = dp(4)
-                    rightMargin = dp(4)
-                }
+                setPadding(dp(6), dp(8), dp(6), dp(8))
+                layoutParams = LinearLayout.LayoutParams(0, WRAP, 1f)
                 addView(icon, LinearLayout.LayoutParams(dp(18), dp(18)))
                 addView(tv)
                 setOnClickListener { switchTab(key) }
             }
-            bar.addView(item)
+            tabRow.addView(item)
             items[key] = item to (icon to tv)
         }
         navItems = items
-        root.addView(bar)
+        pillContent.addView(tabRow, FrameLayout.LayoutParams(MATCH, WRAP))
+        pillWrapper.addView(pillContent, FrameLayout.LayoutParams(MATCH, WRAP))
+
+        val pillLp = FrameLayout.LayoutParams(MATCH, WRAP, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
+            leftMargin = dp(24)
+            rightMargin = dp(24)
+            bottomMargin = dp(16)
+        }
+        root.addView(pillWrapper, pillLp)
+
+        // Update frosted blur backdrops and header scroll frosting in real time
+        scroll.setOnScrollChangeListener { _, _, scrollY, _, _ ->
+            val p = (scrollY.toFloat() / dp(36)).coerceIn(0f, 1f)
+            headerBlur.alpha = p
+            headerDivider.alpha = p
+            headerBlur.refresh()
+            pillBlur.refresh()
+        }
 
         // Respect Android 15+ edge-to-edge status bar, display cutout, and gesture navigation bar
         root.setOnApplyWindowInsetsListener { _, insets ->
-            val topInset: Int
-            val bottomInset: Int
-            val leftInset: Int
-            val rightInset: Int
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 val sys = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
-                topInset = sys.top
-                bottomInset = sys.bottom
-                leftInset = sys.left
-                rightInset = sys.right
+                topInsetPx = sys.top
+                bottomInsetPx = sys.bottom
+                leftInsetPx = sys.left
+                rightInsetPx = sys.right
             } else {
                 @Suppress("DEPRECATION")
-                topInset = insets.systemWindowInsetTop
+                topInsetPx = insets.systemWindowInsetTop
                 @Suppress("DEPRECATION")
-                bottomInset = insets.systemWindowInsetBottom
+                bottomInsetPx = insets.systemWindowInsetBottom
                 @Suppress("DEPRECATION")
-                leftInset = insets.systemWindowInsetLeft
+                leftInsetPx = insets.systemWindowInsetLeft
                 @Suppress("DEPRECATION")
-                rightInset = insets.systemWindowInsetRight
+                rightInsetPx = insets.systemWindowInsetRight
             }
-            header.setPadding(dp(18) + leftInset, dp(12) + topInset, dp(18) + rightInset, dp(12))
-            content.setPadding(dp(16) + leftInset, dp(14), dp(16) + rightInset, dp(20))
-            bar.setPadding(dp(12) + leftInset, dp(8), dp(12) + rightInset, dp(10) + bottomInset)
+            header.setPadding(dp(18) + leftInsetPx, dp(12) + topInsetPx, dp(18) + rightInsetPx, dp(12))
+            content.setPadding(dp(16) + leftInsetPx, topInsetPx + dp(70), dp(16) + rightInsetPx, bottomInsetPx + dp(104))
+            val lp = pillWrapper.layoutParams as FrameLayout.LayoutParams
+            lp.leftMargin = dp(24) + leftInsetPx
+            lp.rightMargin = dp(24) + rightInsetPx
+            lp.bottomMargin = dp(14) + bottomInsetPx
+            pillWrapper.layoutParams = lp
+            refreshBlurs()
             insets
         }
 
         overlay.addView(root, FrameLayout.LayoutParams(MATCH, MATCH))
 
-        // Animated logo splash overlay
+        // Animated logo splash overlay matching Linux PurrallaxLogoLoader (held for ~2 full wave cycles)
         val splash = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
             setBackgroundColor(BG)
-            val loader = LogoLoaderView(this@MainActivity, dp(64), true).also { it.start() }
+            val loader = LogoLoaderView(this@MainActivity, dp(72), true)
             addView(loader)
             addView(TextView(this@MainActivity).apply {
                 text = "Purrallax"
-                textSize = 15f
+                textSize = 16f
                 typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
                 setTextColor(FG)
-                setPadding(0, dp(10), 0, 0)
+                setPadding(0, dp(12), 0, 0)
             })
+            post { loader.start() }
             ui.postDelayed({
-                animate().alpha(0f).setDuration(200L).withEndAction {
-                    loader.stop()
-                    visibility = View.GONE
-                }.start()
-            }, 380L)
+                animate()
+                    .alpha(0f)
+                    .scaleX(1.03f)
+                    .scaleY(1.03f)
+                    .setDuration(260L)
+                    .setInterpolator(DecelerateInterpolator())
+                    .withEndAction {
+                        loader.stop()
+                        visibility = View.GONE
+                    }.start()
+            }, 1080L)
         }
         overlay.addView(splash, FrameLayout.LayoutParams(MATCH, MATCH))
 
@@ -234,6 +317,59 @@ class MainActivity : Activity() {
         root.requestApplyInsets()
         syncAppliedStatus(showToast = false)
         switchTab("library")
+    }
+
+    private fun refreshBlurs() {
+        headerContainer.post {
+            headerBlur.refresh()
+            pillBlur.refresh()
+        }
+    }
+
+    private fun animatePillBubble(tab: String, animate: Boolean) {
+        val idx = tabKeys.indexOf(tab).coerceAtLeast(0)
+        tabRow.post {
+            val totalW = tabRow.width
+            val rowH = tabRow.height
+            if (totalW <= 0 || rowH <= 0) return@post
+            val slotW = totalW.toFloat() / tabKeys.size
+            val lp = pillBubble.layoutParams as FrameLayout.LayoutParams
+            lp.width = slotW.toInt()
+            lp.height = rowH
+            pillBubble.layoutParams = lp
+            pillBubble.visibility = View.VISIBLE
+            val targetX = idx * slotW
+            if (!animate || !bubblePositioned) {
+                pillBubble.translationX = targetX
+                pillBubble.scaleX = 1f
+                pillBubble.scaleY = 1f
+                bubblePositioned = true
+            } else {
+                pillBubble.animate().cancel()
+                val startX = pillBubble.translationX
+                pillBubble.animate()
+                    .scaleX(1.08f)
+                    .scaleY(0.93f)
+                    .setDuration(135L)
+                    .setInterpolator(DecelerateInterpolator())
+                    .withEndAction {
+                        pillBubble.animate()
+                            .scaleX(1f)
+                            .scaleY(1f)
+                            .setDuration(190L)
+                            .setInterpolator(OvershootInterpolator(1.25f))
+                            .start()
+                    }
+                    .start()
+                // Smooth liquid-glass spring slide across tabs
+                ValueAnimator.ofFloat(startX, targetX).apply {
+                    duration = 300L
+                    interpolator = OvershootInterpolator(0.95f)
+                    addUpdateListener { pillBubble.translationX = it.animatedValue as Float }
+                    start()
+                }
+            }
+        }
     }
 
     private fun configureSystemBars() {
@@ -308,22 +444,27 @@ class MainActivity : Activity() {
 
     private fun switchTab(tab: String) {
         stopHeroVideo()
+        val firstBuild = !bubblePositioned
         currentTab = tab
         headerAddBtn.visibility = if (tab == "library") View.VISIBLE else View.GONE
         for ((k, pair) in navItems) {
             val active = k == tab
-            val (container, iconLabel) = pair
+            val (_, iconLabel) = pair
             val (icon, tv) = iconLabel
-            container.background = if (active) rounded(PILL, 6) else null
             icon.setActive(active)
             tv.setTextColor(if (active) WHITE else MUTED)
         }
+        animatePillBubble(tab, animate = !firstBuild)
+        scroll.scrollTo(0, 0)
+        headerBlur.alpha = 0f
+        headerDivider.alpha = 0f
         content.removeAllViews()
         when (tab) {
             "library" -> renderLibrary()
             "community" -> renderCommunity()
             "settings" -> renderSettings()
         }
+        refreshBlurs()
     }
 
     private fun libraryFiles(): List<File> {
@@ -700,18 +841,21 @@ class MainActivity : Activity() {
             loader.visibility = View.GONE
             applyCommunityView()
         } else {
+            val fetchStart = System.currentTimeMillis()
             loader.start()
             status.text = "Loading wallpapers…"
             io.execute {
                 try {
                     val items = community.list()
-                    ui.post {
-                        if (currentTab != "community") return@post
+                    val waitMs = (600L - (System.currentTimeMillis() - fetchStart)).coerceAtLeast(0L)
+                    ui.postDelayed({
+                        if (currentTab != "community") return@postDelayed
                         commRaw = items
                         loader.stop()
                         loader.visibility = View.GONE
                         applyCommunityView()
-                    }
+                        refreshBlurs()
+                    }, waitMs)
                 } catch (e: Exception) {
                     ui.post {
                         if (currentTab != "community") return@post
@@ -1024,7 +1168,10 @@ class MainActivity : Activity() {
             val bmp = downloadBitmap(url)
             if (bmp != null) {
                 thumbCache[url] = bmp
-                ui.post { img.setImageBitmap(bmp) }
+                ui.post {
+                    img.setImageBitmap(bmp)
+                    refreshBlurs()
+                }
             }
         }
     }
@@ -1401,6 +1548,84 @@ class MainActivity : Activity() {
                 }
             }
             canvas.restore()
+        }
+    }
+
+    /**
+     * Real-content frosted glass backdrop sampling a sibling `source` view at 1/6 scale.
+     * Uses GPU `RenderEffect.createBlurEffect` on Android 12+ (API 31+) and bilinear
+     * downsampled box blur fallback on Android 9-11. Zero recursion since `source` is a sibling.
+     */
+    private class FrostedBlurView(
+        context: Context,
+        private val source: View,
+        private val tintColor: Int,
+    ) : View(context) {
+        private var cacheBmp: Bitmap? = null
+        private var cacheCanvas: Canvas? = null
+        private val srcLoc = IntArray(2)
+        private val myLoc = IntArray(2)
+        private val dstRect = RectF()
+        private val bmpPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+        private var drawing = false
+        private val scale = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) 0.16f else 0.08f
+
+        init {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                setRenderEffect(RenderEffect.createBlurEffect(10f, 10f, Shader.TileMode.CLAMP))
+            }
+        }
+
+        fun refresh() {
+            if (alpha > 0.01f && width > 0 && height > 0) {
+                invalidate()
+            }
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            if (drawing || width <= 0 || height <= 0) return
+            if (source.width <= 0 || source.height <= 0) {
+                canvas.drawColor(tintColor)
+                return
+            }
+            val bw = (width * scale).toInt().coerceAtLeast(8)
+            val bh = (height * scale).toInt().coerceAtLeast(8)
+            if (cacheBmp == null || cacheBmp?.width != bw || cacheBmp?.height != bh) {
+                cacheBmp?.recycle()
+                cacheBmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
+                cacheCanvas = Canvas(cacheBmp!!)
+            }
+            val bmp = cacheBmp ?: return
+            val c = cacheCanvas ?: return
+
+            drawing = true
+            try {
+                source.getLocationInWindow(srcLoc)
+                getLocationInWindow(myLoc)
+                val dx = (srcLoc[0] - myLoc[0]).toFloat()
+                val dy = (srcLoc[1] - myLoc[1]).toFloat()
+                c.save()
+                c.drawColor(BG)
+                c.scale(scale, scale)
+                c.translate(dx, dy)
+                source.draw(c)
+                c.restore()
+            } catch (_: Throwable) {
+                c.drawColor(BG)
+            } finally {
+                drawing = false
+            }
+
+            dstRect.set(0f, 0f, width.toFloat(), height.toFloat())
+            canvas.drawBitmap(bmp, null, dstRect, bmpPaint)
+            canvas.drawColor(tintColor)
+        }
+
+        override fun onDetachedFromWindow() {
+            cacheBmp?.recycle()
+            cacheBmp = null
+            cacheCanvas = null
+            super.onDetachedFromWindow()
         }
     }
 
