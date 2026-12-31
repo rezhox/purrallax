@@ -3,12 +3,16 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import queue
 import re
 import shutil
 import socket
 import subprocess
+import threading
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -16,11 +20,14 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Gio, GLib, Gtk
+gi.require_version("Pango", "1.0")
+from gi.repository import Gio, GLib, Gtk, Pango
 
 CONFIG_PATH = Path.home() / ".config" / "purrallax" / "widgets.conf"
 META_OVERRIDES_PATH = Path.home() / ".config" / "purrallax" / "widgets_meta.json"
+PREVIEW_CACHE_DIR = Path.home() / ".cache" / "purrallax" / "widget_previews"
 USER_SKINS_DIR = Path.home() / ".local" / "share" / "purrallax" / "widgets" / "skins"
+USER_FONTS_DIR = Path.home() / ".local" / "share" / "fonts"
 SYS_SKINS_DIR = Path("/usr/share/purrallax/widgets/skins")
 REPO_SKINS_DIR = Path(__file__).resolve().parent.parent.parent / "widgets" / "skins"
 
@@ -147,6 +154,79 @@ def _read_ini_text(path: Path) -> str:
     return raw.decode("utf-8", errors="replace")
 
 
+def import_rmskin_archive(archive_path: Path) -> tuple[bool, str, Path | None]:
+    """One-click safe importer for Rainmeter .rmskin / .zip skin packs.
+
+    Extracts Skins/<Pack>/... into ~/.local/share/purrallax/widgets/skins/ (blocking zip-slip),
+    installs bundled .ttf/.otf fonts into ~/.local/share/fonts/, and runs fc-cache -f.
+    """
+    if not archive_path.is_file():
+        return False, "File not found", None
+    USER_SKINS_DIR.mkdir(parents=True, exist_ok=True)
+    USER_FONTS_DIR.mkdir(parents=True, exist_ok=True)
+    skin_count = 0
+    font_count = 0
+    first_ini: Path | None = None
+    pack_names: set[str] = set()
+
+    try:
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            names = zf.namelist()
+            has_skins_prefix = any(n.replace("\\", "/").lstrip("/").lower().startswith("skins/") for n in names)
+            fallback_pack = re.sub(r"[^A-Za-z0-9._-]+", "_", archive_path.stem).strip("_") or "Imported"
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                norm = info.filename.replace("\\", "/").lstrip("/")
+                if not norm or ".." in Path(norm).parts:
+                    continue
+                lower = norm.lower()
+                # Skip Windows executables & layout files cleanly
+                if lower.endswith((".exe", ".dll", ".bat", ".ps1", ".vbs")) or lower in {"rmskin.bmp", "rmskin.ini"}:
+                    continue
+                if has_skins_prefix:
+                    if not lower.startswith("skins/"):
+                        continue
+                    rel_parts = Path(norm).parts[1:]
+                else:
+                    rel_parts = (fallback_pack,) + Path(norm).parts
+                if not rel_parts or ".." in rel_parts:
+                    continue
+                pack_names.add(rel_parts[0])
+                dst = USER_SKINS_DIR.joinpath(*rel_parts)
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info, "r") as src_f, open(dst, "wb") as out_f:
+                    shutil.copyfileobj(src_f, out_f)
+                if lower.endswith(".ini"):
+                    skin_count += 1
+                    if first_ini is None:
+                        first_ini = dst
+                elif lower.endswith((".ttf", ".otf")):
+                    fdst = USER_FONTS_DIR / dst.name
+                    try:
+                        shutil.copy2(dst, fdst)
+                        font_count += 1
+                    except OSError:
+                        pass
+    except (zipfile.BadZipFile, OSError) as exc:
+        return False, f"Invalid .rmskin archive: {exc}", None
+
+    if font_count > 0 and shutil.which("fc-cache"):
+        try:
+            subprocess.Popen(
+                ["fc-cache", "-f", str(USER_FONTS_DIR)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            pass
+
+    if skin_count == 0:
+        return False, "No .ini skins found inside archive", None
+    packs_lbl = ", ".join(sorted(pack_names)) if pack_names else archive_path.stem
+    font_lbl = f", {font_count} font{'s' if font_count != 1 else ''}" if font_count else ""
+    return True, f"Imported {packs_lbl} ({skin_count} skin{'s' if skin_count != 1 else ''}{font_lbl})", first_ini
+
+
 def parse_skin_meta(path: Path) -> dict:
     meta = {
         "name": path.stem,
@@ -211,6 +291,8 @@ class WidgetRowState:
     monitor: int = -1
     opacity_pct: int = 95
     scale_pct: int = 100
+    scale_x_pct: int = 100
+    scale_y_pct: int = 100
     click_through: bool = True
     pause_fullscreen: bool = True
     refresh_override_ms: int = 0
@@ -246,6 +328,12 @@ class WidgetsManager:
         self.edit_mode = False
         self.rows: dict[str, WidgetRowState] = {}
         self._card_refs: dict[str, Gtk.Box] = {}
+        self._thumb_refs: dict[str, Gtk.Picture] = {}
+        self._preview_paths: dict[str, Path] = {}
+        self._preview_queue: queue.Queue[tuple[str, Path, Path]] = queue.Queue()
+        self._preview_inflight: set[str] = set()
+        self._preview_worker_started = False
+        self._sel_aspect = 1.0  # scale_y_pct / scale_x_pct for drift-free uniform scaling
         self.selected_id: str | None = None
         self._suppress_sync = False
         self._page = self._build_page()
@@ -282,6 +370,9 @@ class WidgetsManager:
                 if len(parts) < 12:
                     continue
                 wid = parts[0]
+                sc_uniform = max(50, min(400, int(parts[7])))
+                sc_x = max(50, min(400, int(parts[12]))) if len(parts) >= 13 and parts[12] else sc_uniform
+                sc_y = max(50, min(400, int(parts[13]))) if len(parts) >= 14 and parts[13] else sc_uniform
                 saved[wid] = WidgetRowState(
                     wid=wid,
                     enabled=parts[1] == "1",
@@ -290,7 +381,9 @@ class WidgetsManager:
                     anchor=parts[4] or "top_left",
                     monitor=int(parts[5]),
                     opacity_pct=max(10, min(100, int(parts[6]))),
-                    scale_pct=max(50, min(200, int(parts[7]))),
+                    scale_pct=sc_uniform,
+                    scale_x_pct=sc_x,
+                    scale_y_pct=sc_y,
                     click_through=parts[8] == "1",
                     pause_fullscreen=parts[9] == "1",
                     refresh_override_ms=int(parts[10]),
@@ -311,7 +404,7 @@ class WidgetsManager:
                 f"{w.wid}\t{1 if w.enabled else 0}\t{w.x}\t{w.y}\t{w.anchor}\t"
                 f"{w.monitor}\t{w.opacity_pct}\t{w.scale_pct}\t"
                 f"{1 if w.click_through else 0}\t{1 if w.pause_fullscreen else 0}\t"
-                f"{w.refresh_override_ms}\t{w.skin_path}"
+                f"{w.refresh_override_ms}\t{w.skin_path}\t{w.scale_x_pct}\t{w.scale_y_pct}"
             )
         tmp = CONFIG_PATH.with_suffix(".conf.tmp")
         tmp.write_text("\n".join(lines) + "\n", "utf-8")
@@ -378,6 +471,7 @@ class WidgetsManager:
         imp_btn = Gtk.Button(label="Import Skin")
         imp_btn.add_css_class("purr-primary")
         imp_btn.set_valign(Gtk.Align.CENTER)
+        imp_btn.set_tooltip_text("One-click import for Rainmeter .rmskin packs or single .ini files")
         imp_btn.connect("clicked", self._on_import_skin)
         hdr.append(imp_btn)
 
@@ -438,6 +532,24 @@ class WidgetsManager:
         self.insp_unsup = Gtk.Label(label="", xalign=0, wrap=True)
         self.insp_unsup.add_css_class("purr-brand-sub")
         in_pad.append(self.insp_name)
+
+        # Transparent live preview banner (rendered natively by C Cairo/Pango)
+        insp_prev_frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        insp_prev_frame.add_css_class("purr-checker")
+        insp_prev_frame.set_size_request(-1, 132)
+        insp_prev_frame.set_overflow(Gtk.Overflow.HIDDEN)
+        self.insp_preview = Gtk.Picture()
+        self.insp_preview.set_content_fit(Gtk.ContentFit.CONTAIN)
+        self.insp_preview.set_can_shrink(True)
+        self.insp_preview.set_hexpand(True)
+        self.insp_preview.set_vexpand(True)
+        self.insp_preview.set_margin_top(10)
+        self.insp_preview.set_margin_bottom(10)
+        self.insp_preview.set_margin_start(10)
+        self.insp_preview.set_margin_end(10)
+        insp_prev_frame.append(self.insp_preview)
+        in_pad.append(insp_prev_frame)
+
         in_pad.append(self.insp_meta)
         in_pad.append(self.insp_unsup)
 
@@ -494,12 +606,44 @@ class WidgetsManager:
         self.scale_opacity.connect("value-changed", self._on_insp_changed)
         in_pad.append(self.scale_opacity)
 
-        # Scale
-        in_pad.append(self._lbl("Scale (%)"))
-        self.scale_size = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 50, 200, 5)
-        self.scale_size.set_draw_value(True)
-        self.scale_size.connect("value-changed", self._on_insp_changed)
+        # Scale (uniform + independent W/H stretch for aspect ratio)
+        sc_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        sc_lbl = self._lbl("Scale (%)")
+        sc_lbl.set_hexpand(True)
+        sc_hdr.append(sc_lbl)
+        self.ratio_pill = Gtk.Label(label="100%")
+        self.ratio_pill.add_css_class("purr-w-ratio-pill")
+        sc_hdr.append(self.ratio_pill)
+        in_pad.append(sc_hdr)
+
+        self.scale_size = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 50, 300, 5)
+        self.scale_size.set_draw_value(False)
+        self.scale_size.set_margin_top(0)
+        self.scale_size.set_margin_bottom(0)
+        self.scale_size.connect("value-changed", self._on_uniform_scale_changed)
         in_pad.append(self.scale_size)
+
+        wh_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        wcol = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        wcol.set_hexpand(True)
+        wcol.append(self._lbl("Width (%)"))
+        self.spin_sx = Gtk.SpinButton.new_with_range(50, 400, 5)
+        self.spin_sx.connect("value-changed", self._on_stretch_changed)
+        wcol.append(self.spin_sx)
+        hcol = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        hcol.set_hexpand(True)
+        hcol.append(self._lbl("Height (%)"))
+        self.spin_sy = Gtk.SpinButton.new_with_range(50, 400, 5)
+        self.spin_sy.connect("value-changed", self._on_stretch_changed)
+        hcol.append(self.spin_sy)
+        wh_row.append(wcol)
+        wh_row.append(hcol)
+        in_pad.append(wh_row)
+
+        self.reset_ratio_btn = Gtk.Button(label="Reset Aspect Ratio")
+        self.reset_ratio_btn.add_css_class("purr-secondary")
+        self.reset_ratio_btn.connect("clicked", self._on_reset_ratio)
+        in_pad.append(self.reset_ratio_btn)
 
         # Refresh
         in_pad.append(self._lbl("Refresh interval"))
@@ -588,13 +732,85 @@ class WidgetsManager:
         self._rebuild_list()
         self._sync_inspector()
 
+    def _preview_cache_path(self, skin_path: str) -> Path:
+        p = Path(skin_path)
+        try:
+            st = p.stat()
+            sig = f"v1:{p.resolve()}:{st.st_mtime_ns}:{st.st_size}"
+        except OSError:
+            sig = f"v1:{skin_path}"
+        digest = hashlib.sha1(sig.encode("utf-8", errors="replace")).hexdigest()[:20]
+        PREVIEW_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        return PREVIEW_CACHE_DIR / f"{digest}.png"
+
+    def _ensure_preview_worker(self) -> None:
+        if self._preview_worker_started:
+            return
+        self._preview_worker_started = True
+
+        def worker() -> None:
+            wbin = _find_widgets_bin(self.bin_dir)
+            while True:
+                wid, skin_p, out_p = self._preview_queue.get()
+                try:
+                    if wbin is None:
+                        continue
+                    tmp_p = out_p.with_suffix(".tmp.png")
+                    res = subprocess.run(
+                        [str(wbin), "--preview", str(skin_p), str(tmp_p)],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=6.0,
+                    )
+                    if res.returncode == 0 and tmp_p.is_file() and tmp_p.stat().st_size > 0:
+                        os.replace(tmp_p, out_p)
+                        GLib.idle_add(self._on_preview_ready, wid, str(out_p))
+                    else:
+                        tmp_p.unlink(missing_ok=True)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                finally:
+                    self._preview_inflight.discard(str(out_p))
+                    self._preview_queue.task_done()
+
+        t = threading.Thread(target=worker, daemon=True, name="purr-widget-previews")
+        t.start()
+
+    def _on_preview_ready(self, wid: str, out_path_str: str) -> bool:
+        p = Path(out_path_str)
+        if not p.is_file():
+            return False
+        self._preview_paths[wid] = p
+        pic = self._thumb_refs.get(wid)
+        if pic is not None:
+            pic.set_filename(out_path_str)
+        if wid == self.selected_id:
+            self.insp_preview.set_filename(out_path_str)
+        return False
+
+    def _request_preview(self, w: WidgetRowState, target_pic: Gtk.Picture | None = None) -> None:
+        cache_p = self._preview_cache_path(w.skin_path)
+        if cache_p.is_file() and cache_p.stat().st_size > 0:
+            self._preview_paths[w.wid] = cache_p
+            if target_pic is not None:
+                target_pic.set_filename(str(cache_p))
+            return
+        key = str(cache_p)
+        if key in self._preview_inflight:
+            return
+        self._preview_inflight.add(key)
+        self._ensure_preview_worker()
+        self._preview_queue.put((w.wid, Path(w.skin_path), cache_p))
+
     def _rebuild_list(self) -> None:
         self._card_refs.clear()
+        self._thumb_refs.clear()
         while (ch := self.list_box.get_first_child()) is not None:
             self.list_box.remove(ch)
 
         if not self.rows:
-            empty = Gtk.Label(label="No skins found. Click Import Skin to add any Rainmeter .ini skin.", xalign=0)
+            empty = Gtk.Label(label="No skins found. Click Import Skin to add any Rainmeter .rmskin or .ini skin.", xalign=0)
             empty.add_css_class("purr-brand-sub")
             self.list_box.append(empty)
             return
@@ -606,48 +822,96 @@ class WidgetsManager:
         for gname, items in groups.items():
             gl = Gtk.Label(label=f"{gname.upper()} · {len(items)}", xalign=0)
             gl.add_css_class("purr-brand-sub")
-            gl.set_margin_top(6)
+            gl.set_margin_top(8)
+            gl.set_margin_bottom(2)
             self.list_box.append(gl)
+
+            grid = Gtk.FlowBox()
+            grid.set_selection_mode(Gtk.SelectionMode.NONE)
+            grid.set_homogeneous(True)
+            grid.set_row_spacing(12)
+            grid.set_column_spacing(12)
+            grid.set_min_children_per_line(2)
+            grid.set_max_children_per_line(4)
+            grid.set_valign(Gtk.Align.START)
+
             for w in items:
-                card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-                card.add_css_class("purr-card")
-                card.add_css_class("purr-widget-row")
+                card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+                card.add_css_class("purr-w-grid-card")
                 if w.wid == self.selected_id:
                     card.add_css_class("selected")
-                card.set_margin_bottom(2)
+                card.set_size_request(210, -1)
 
-                btn = Gtk.Button()
-                btn.add_css_class("purr-row-hit")
-                btn.set_hexpand(True)
-                inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-                inner.set_margin_top(10)
-                inner.set_margin_bottom(10)
-                inner.set_margin_start(14)
+                # Transparent preview stage (clickable to select card)
+                hit = Gtk.Button()
+                hit.add_css_class("purr-row-hit")
+                hit.set_hexpand(True)
+
+                prev_wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+                prev_wrap.add_css_class("purr-checker")
+                prev_wrap.set_size_request(-1, 112)
+                prev_wrap.set_margin_top(10)
+                prev_wrap.set_margin_start(10)
+                prev_wrap.set_margin_end(10)
+                prev_wrap.set_overflow(Gtk.Overflow.HIDDEN)
+
+                pic = Gtk.Picture()
+                pic.set_content_fit(Gtk.ContentFit.CONTAIN)
+                pic.set_can_shrink(True)
+                pic.set_hexpand(True)
+                pic.set_vexpand(True)
+                pic.set_margin_top(8)
+                pic.set_margin_bottom(8)
+                pic.set_margin_start(8)
+                pic.set_margin_end(8)
+                prev_wrap.append(pic)
+                hit.set_child(prev_wrap)
+                hit.connect("clicked", lambda _b, wid=w.wid: self._select(wid))
+                card.append(hit)
+
+                # Bottom info + toggle row
+                foot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                foot.set_margin_top(10)
+                foot.set_margin_bottom(10)
+                foot.set_margin_start(12)
+                foot.set_margin_end(12)
+
+                info_hit = Gtk.Button()
+                info_hit.add_css_class("purr-row-hit")
+                info_hit.set_hexpand(True)
+                info_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
                 name_lbl = Gtk.Label(label=w.meta.get("name", w.wid), xalign=0)
                 name_lbl.add_css_class("purr-item-title")
-                sub_parts = [
-                    w.meta.get("author") or "Purrallax",
-                    f"{w.meta.get('measures', 0)} measures · {w.meta.get('meters', 0)} meters",
-                ]
-                if w.meta.get("unsupported"):
-                    sub_parts.append(f"{len(w.meta['unsupported'])} skipped DLL/plugin")
+                name_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+                sub_parts = [w.meta.get("author") or "Purrallax"]
+                if w.scale_x_pct != w.scale_y_pct:
+                    sub_parts.append(f"{w.scale_x_pct}×{w.scale_y_pct}%")
+                elif w.meta.get("unsupported"):
+                    sub_parts.append(f"{len(w.meta['unsupported'])} skipped")
+                else:
+                    sub_parts.append(f"{w.meta.get('meters', 0)} meters")
                 sub_lbl = Gtk.Label(label=" · ".join(sub_parts), xalign=0)
                 sub_lbl.add_css_class("purr-brand-sub")
-                inner.append(name_lbl)
-                inner.append(sub_lbl)
-                btn.set_child(inner)
-                btn.connect("clicked", lambda _b, wid=w.wid: self._select(wid))
-                card.append(btn)
+                sub_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+                info_col.append(name_lbl)
+                info_col.append(sub_lbl)
+                info_hit.set_child(info_col)
+                info_hit.connect("clicked", lambda _b, wid=w.wid: self._select(wid))
+                foot.append(info_hit)
 
                 sw = Gtk.Switch()
                 sw.set_active(w.enabled)
                 sw.set_valign(Gtk.Align.CENTER)
-                sw.set_margin_end(12)
                 sw.connect("state-set", lambda _s, val, wid=w.wid: self._on_toggle_widget(wid, val))
-                card.append(sw)
+                foot.append(sw)
 
-                self.list_box.append(card)
+                card.append(foot)
+                grid.append(card)
                 self._card_refs[w.wid] = card
+                self._thumb_refs[w.wid] = pic
+                self._request_preview(w, pic)
+
+            self.list_box.append(grid)
 
     def _select(self, wid: str) -> None:
         self.selected_id = wid
@@ -665,7 +929,8 @@ class WidgetsManager:
         for wg in (
             self.title_entry, self.group_entry, self.save_meta_btn,
             self.anchor_dd, self.spin_x, self.spin_y, self.scale_opacity,
-            self.scale_size, self.refresh_dd, self.sw_click, self.sw_pause_fs,
+            self.scale_size, self.spin_sx, self.spin_sy, self.reset_ratio_btn,
+            self.refresh_dd, self.sw_click, self.sw_pause_fs,
             self.edit_ini_btn, self.remove_btn,
         ):
             wg.set_sensitive(enabled)
@@ -674,6 +939,8 @@ class WidgetsManager:
             self.insp_name.set_label("Select a widget")
             self.insp_meta.set_label("")
             self.insp_unsup.set_label("")
+            self.insp_preview.set_filename(None)
+            self.ratio_pill.set_label("—")
             self.title_entry.set_text("")
             self.group_entry.set_text("")
             self._suppress_sync = False
@@ -683,6 +950,8 @@ class WidgetsManager:
         self.insp_name.set_label(f"{w.meta.get('name', w.wid)}{ver}")
         self.title_entry.set_text(w.meta.get("name", w.wid))
         self.group_entry.set_text(w.group)
+        self.insp_preview.set_filename(None)
+        self._request_preview(w, self.insp_preview)
         info_lines = [f"Author: {w.meta.get('author', 'Unknown')}"]
         if w.meta.get("info"):
             info_lines.append(w.meta["info"])
@@ -698,13 +967,99 @@ class WidgetsManager:
         self.spin_x.set_value(w.x)
         self.spin_y.set_value(w.y)
         self.scale_opacity.set_value(w.opacity_pct)
-        self.scale_size.set_value(w.scale_pct)
+        self.scale_size.set_value(max(50, min(300, w.scale_pct)))
+        self.spin_sx.set_value(w.scale_x_pct)
+        self.spin_sy.set_value(w.scale_y_pct)
+        self._sel_aspect = float(w.scale_y_pct) / max(1.0, float(w.scale_x_pct))
+        self._update_ratio_pill(w)
         ridx = next((i for i, (ms, _) in enumerate(REFRESH_OPTS) if ms == w.refresh_override_ms), 0)
         self.refresh_dd.set_selected(ridx)
         self.sw_click.set_active(w.click_through)
         self.sw_pause_fs.set_active(w.pause_fullscreen)
         self.remove_btn.set_sensitive(w.is_user)
         self._suppress_sync = False
+
+    def _update_ratio_pill(self, w: WidgetRowState) -> None:
+        if w.scale_x_pct == w.scale_y_pct:
+            self.ratio_pill.set_label(f"{w.scale_x_pct}%")
+        else:
+            self.ratio_pill.set_label(f"{w.scale_x_pct}% × {w.scale_y_pct}%")
+        self.reset_ratio_btn.set_sensitive(w.scale_x_pct != w.scale_y_pct)
+
+    def _on_uniform_scale_changed(self, _scale) -> None:
+        if self._suppress_sync:
+            return
+        w = self.rows.get(self.selected_id or "")
+        if not w:
+            return
+        val = max(50, min(400, int(self.scale_size.get_value())))
+        # Preserve exact stretch ratio (drift-free across repeated slider ticks)
+        r = self._sel_aspect if self._sel_aspect > 0 else 1.0
+        if abs(r - 1.0) < 1e-4:
+            nx = val
+            ny = val
+        else:
+            # Solve so (nx + ny) / 2 ~= val and ny / nx ~= r
+            nx_f = (2.0 * val) / (1.0 + r)
+            ny_f = nx_f * r
+            clamp_r = min(1.0, 400.0 / max(nx_f, ny_f, 1.0))
+            if min(nx_f, ny_f) * clamp_r < 50.0:
+                scale_up = 50.0 / max(min(nx_f, ny_f), 1.0)
+                nx_f *= scale_up
+                ny_f *= scale_up
+            else:
+                nx_f *= clamp_r
+                ny_f *= clamp_r
+            nx = max(50, min(400, int(round(nx_f))))
+            ny = max(50, min(400, int(round(ny_f))))
+        w.scale_pct = val
+        w.scale_x_pct = nx
+        w.scale_y_pct = ny
+        self._suppress_sync = True
+        self.spin_sx.set_value(nx)
+        self.spin_sy.set_value(ny)
+        self._update_ratio_pill(w)
+        self._suppress_sync = False
+        self._save_conf()
+        if w.enabled:
+            self._ensure_daemon_state()
+
+    def _on_stretch_changed(self, _spin) -> None:
+        if self._suppress_sync:
+            return
+        w = self.rows.get(self.selected_id or "")
+        if not w:
+            return
+        w.scale_x_pct = max(50, min(400, int(self.spin_sx.get_value())))
+        w.scale_y_pct = max(50, min(400, int(self.spin_sy.get_value())))
+        w.scale_pct = max(50, min(400, int((w.scale_x_pct + w.scale_y_pct) / 2)))
+        self._sel_aspect = float(w.scale_y_pct) / max(1.0, float(w.scale_x_pct))
+        self._suppress_sync = True
+        self.scale_size.set_value(max(50, min(300, w.scale_pct)))
+        self._update_ratio_pill(w)
+        self._suppress_sync = False
+        self._save_conf()
+        if w.enabled:
+            self._ensure_daemon_state()
+
+    def _on_reset_ratio(self, _btn) -> None:
+        w = self.rows.get(self.selected_id or "")
+        if not w:
+            return
+        avg = max(50, min(400, int(round((w.scale_x_pct + w.scale_y_pct) / 2.0))))
+        w.scale_pct = avg
+        w.scale_x_pct = avg
+        w.scale_y_pct = avg
+        self._sel_aspect = 1.0
+        self._suppress_sync = True
+        self.scale_size.set_value(max(50, min(300, avg)))
+        self.spin_sx.set_value(avg)
+        self.spin_sy.set_value(avg)
+        self._update_ratio_pill(w)
+        self._suppress_sync = False
+        self._save_conf()
+        if w.enabled:
+            self._ensure_daemon_state()
 
     def _on_save_meta(self) -> None:
         w = self.rows.get(self.selected_id or "")
@@ -749,7 +1104,6 @@ class WidgetsManager:
         w.x = int(self.spin_x.get_value())
         w.y = int(self.spin_y.get_value())
         w.opacity_pct = int(self.scale_opacity.get_value())
-        w.scale_pct = int(self.scale_size.get_value())
         w.refresh_override_ms = REFRESH_OPTS[self.refresh_dd.get_selected()][0]
         w.click_through = bool(self.sw_click.get_active())
         w.pause_fullscreen = bool(self.sw_pause_fs.get_active())
@@ -775,7 +1129,7 @@ class WidgetsManager:
         ok, _ = _send_widget_ipc("edit on" if self.edit_mode else "edit off")
         if not ok and any(w.enabled for w in self.rows.values()):
             self._ensure_daemon_state()
-        self.toast("Edit Mode ON — drag widgets on your desktop" if self.edit_mode else "Edit Mode OFF — positions locked")
+        self.toast("Edit Mode ON — drag widgets, right/bottom edges stretch, corner scales" if self.edit_mode else "Edit Mode OFF — positions locked")
 
     def _reload_all(self) -> None:
         self.refresh()
@@ -816,13 +1170,25 @@ class WidgetsManager:
         self.toast("Removed imported skin")
 
     def _on_import_skin(self, _btn) -> None:
-        dlg = Gtk.FileDialog(title="Import Rainmeter Skin (.ini)")
-        flt = Gtk.FileFilter()
-        flt.set_name("Rainmeter Skin (*.ini)")
-        flt.add_pattern("*.ini")
-        flt.add_pattern("*.INI")
+        dlg = Gtk.FileDialog(title="Import Rainmeter Skin (.rmskin or .ini)")
+        flt_all = Gtk.FileFilter()
+        flt_all.set_name("Rainmeter Skins (*.rmskin, *.ini)")
+        flt_all.add_pattern("*.rmskin")
+        flt_all.add_pattern("*.RMSKIN")
+        flt_all.add_pattern("*.ini")
+        flt_all.add_pattern("*.INI")
+        flt_rm = Gtk.FileFilter()
+        flt_rm.set_name("Rainmeter Package (*.rmskin)")
+        flt_rm.add_pattern("*.rmskin")
+        flt_rm.add_pattern("*.RMSKIN")
+        flt_ini = Gtk.FileFilter()
+        flt_ini.set_name("Rainmeter Skin (*.ini)")
+        flt_ini.add_pattern("*.ini")
+        flt_ini.add_pattern("*.INI")
         store = Gio.ListStore.new(Gtk.FileFilter)
-        store.append(flt)
+        store.append(flt_all)
+        store.append(flt_rm)
+        store.append(flt_ini)
         dlg.set_filters(store)
 
         def on_done(source: Gtk.FileDialog, res) -> None:
@@ -833,6 +1199,18 @@ class WidgetsManager:
             src = Path(gf.get_path() or "")
             if not src.is_file():
                 return
+            if src.suffix.lower() == ".rmskin":
+                ok, msg, first_ini = import_rmskin_archive(src)
+                if not ok:
+                    self.toast(msg)
+                    return
+                self.refresh()
+                if first_ini is not None:
+                    self.selected_id = _skin_id(first_ini)
+                    self._sync_inspector()
+                self.toast(msg)
+                return
+
             USER_SKINS_DIR.mkdir(parents=True, exist_ok=True)
             pack_name = src.parent.name if src.parent.name else src.stem
             dst_dir = USER_SKINS_DIR / re.sub(r"[^A-Za-z0-9._-]+", "_", pack_name)

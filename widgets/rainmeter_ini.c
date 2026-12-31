@@ -280,6 +280,25 @@ static double expr_primary(ExprCtx *c) {
         while ((isalnum((unsigned char)*c->p) || *c->p == '_') && n + 1 < sizeof(name))
             name[n++] = *c->p++;
         name[n] = '\0';
+        expr_ws(c);
+        // Math functions used in Rainmeter Calc formulas (Trunc, Floor, Ceil, Round, Abs, Min, Max)
+        if (*c->p == '(') {
+            c->p++;
+            double arg1 = expr_add(c);
+            double arg2 = 0.0;
+            int has2 = 0;
+            expr_ws(c);
+            if (*c->p == ',') { c->p++; arg2 = expr_add(c); has2 = 1; expr_ws(c); }
+            if (*c->p == ')') c->p++;
+            if (strcasecmp(name, "Trunc") == 0) return trunc(arg1);
+            if (strcasecmp(name, "Floor") == 0) return floor(arg1);
+            if (strcasecmp(name, "Ceil") == 0) return ceil(arg1);
+            if (strcasecmp(name, "Round") == 0) return round(arg1);
+            if (strcasecmp(name, "Abs") == 0) return fabs(arg1);
+            if (strcasecmp(name, "Min") == 0 && has2) return arg1 < arg2 ? arg1 : arg2;
+            if (strcasecmp(name, "Max") == 0 && has2) return arg1 > arg2 ? arg1 : arg2;
+            return arg1;
+        }
         const RmMeasure *m = find_measure_const(c->skin, name);
         if (m) return m->num_val;
         const char *v = get_var(c->skin, name);
@@ -317,12 +336,51 @@ static double expr_add(ExprCtx *c) {
     return v;
 }
 
+void rm_expand_measures(const RmSkin *skin, const char *in, char *out, size_t out_sz) {
+    if (!in || !out || out_sz == 0) return;
+    size_t o = 0;
+    for (size_t i = 0; in[i] && o + 1 < out_sz; ) {
+        if (in[i] == '[') {
+            const char *end = strchr(in + i + 1, ']');
+            if (end && end > in + i + 1 && (size_t)(end - (in + i + 1)) < 64) {
+                char mname[64];
+                size_t mn = (size_t)(end - (in + i + 1));
+                memcpy(mname, in + i + 1, mn);
+                mname[mn] = '\0';
+                const RmMeasure *m = find_measure_const(skin, mname);
+                if (m) {
+                    // Use text_val when non-empty & non-pure-number if caller wants image path,
+                    // otherwise num_val inside arithmetic expressions (detected by surrounding * / + -).
+                    int prev_op = (i > 0 && (in[i - 1] == '(' || in[i - 1] == '*' || in[i - 1] == '/' || in[i - 1] == '+' || in[i - 1] == '-'));
+                    int next_op = (end[1] == '*' || end[1] == '/' || end[1] == '+' || end[1] == '-' || end[1] == ')');
+                    char rep[RM_MAX_STR];
+                    if (prev_op || next_op) {
+                        snprintf(rep, sizeof(rep), "%.6f", m->num_val);
+                    } else {
+                        copy_str(rep, sizeof(rep), m->text_val[0] ? m->text_val : "0");
+                    }
+                    size_t rn = strlen(rep);
+                    if (o + rn >= out_sz) rn = out_sz - 1 - o;
+                    memcpy(out + o, rep, rn);
+                    o += rn;
+                    i = (size_t)(end - in) + 1;
+                    continue;
+                }
+            }
+        }
+        out[o++] = in[i++];
+    }
+    out[o] = '\0';
+}
+
 double rm_eval_expr(const char *expr, const RmSkin *skin) {
     if (!expr || !*expr) return 0.0;
+    char step1[RM_MAX_LONG];
+    if (skin) expand_vars(skin, expr, step1, sizeof(step1));
+    else copy_str(step1, sizeof(step1), expr);
     char expanded[RM_MAX_LONG];
-    if (skin) expand_vars(skin, expr, expanded, sizeof(expanded));
-    else copy_str(expanded, sizeof(expanded), expr);
-    // Strip optional enclosing (...)
+    if (skin) rm_expand_measures(skin, step1, expanded, sizeof(expanded));
+    else copy_str(expanded, sizeof(expanded), step1);
     ExprCtx ctx = { .p = expanded, .skin = skin };
     return expr_add(&ctx);
 }
@@ -340,6 +398,59 @@ static void resolve_rel_path(const char *base_dir, const char *rel, char *out, s
         copy_str(out, out_sz, norm);
     } else {
         snprintf(out, out_sz, "%s/%s", base_dir, norm);
+    }
+}
+
+void rm_resolve_path(const char *base_dir, const char *rel, char *out, size_t out_sz) {
+    resolve_rel_path(base_dir, rel, out, out_sz);
+}
+
+static void parse_substitutes(RmMeasure *ms, const char *spec) {
+    ms->num_subs = 0;
+    const char *p = spec;
+    while (*p && ms->num_subs < RM_MAX_SUBS) {
+        while (*p == ' ' || *p == '\t' || *p == ',') p++;
+        if (*p != '"') break;
+        p++;
+        char *dst_f = ms->subs[ms->num_subs].from;
+        size_t fi = 0;
+        while (*p && *p != '"' && fi + 1 < sizeof(ms->subs[0].from)) dst_f[fi++] = *p++;
+        dst_f[fi] = '\0';
+        if (*p == '"') p++;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p != ':') break;
+        p++;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p != '"') break;
+        p++;
+        char *dst_t = ms->subs[ms->num_subs].to;
+        size_t ti = 0;
+        while (*p && *p != '"' && ti + 1 < sizeof(ms->subs[0].to)) dst_t[ti++] = *p++;
+        dst_t[ti] = '\0';
+        if (*p == '"') p++;
+        ms->num_subs++;
+    }
+}
+
+static void apply_substitutes(const RmMeasure *ms, char *text, size_t sz) {
+    if (ms->num_subs <= 0 || !text) return;
+    for (int i = 0; i < ms->num_subs; i++) {
+        const char *f = ms->subs[i].from;
+        const char *t = ms->subs[i].to;
+        if (ms->regexp_sub) {
+            // Common Rainmeter zero-pad regex: "^(.)$":"0\1"
+            if (strcmp(f, "^(.)$") == 0 && strcmp(t, "0\\1") == 0 && strlen(text) == 1) {
+                char buf[RM_MAX_STR];
+                snprintf(buf, sizeof(buf), "0%s", text);
+                copy_str(text, sz, buf);
+                return;
+            }
+        } else {
+            if (strcmp(text, f) == 0) {
+                copy_str(text, sz, t);
+                return;
+            }
+        }
     }
 }
 
@@ -396,20 +507,19 @@ static void init_default_meter(RmMeter *m) {
 static void apply_kv(RmSkin *skin, const char *sec, const char *key, const char *raw_val,
                      int screen_w, int screen_h, int depth) {
     char val[RM_MAX_LONG];
-    if (strcasecmp(sec, "Variables") == 0) {
-        expand_vars(skin, raw_val, val, sizeof(val));
-        set_var(skin, key, val);
-        return;
-    }
-
     expand_vars(skin, raw_val, val, sizeof(val));
 
+    // Handle @include in any section (including [Variables], as used by Mond & most .rmskin packs).
     if (strncasecmp(key, "@include", 8) == 0) {
-        // Reject parent traversal outside skin directory
         if (strstr(val, "..") != NULL) return;
         char inc_path[RM_MAX_LONG];
         resolve_rel_path(skin->skin_dir, val, inc_path, sizeof(inc_path));
         parse_ini_file(skin, inc_path, screen_w, screen_h, depth + 1);
+        return;
+    }
+
+    if (strcasecmp(sec, "Variables") == 0) {
+        set_var(skin, key, val);
         return;
     }
 
@@ -423,6 +533,8 @@ static void apply_kv(RmSkin *skin, const char *sec, const char *key, const char 
             skin->bg_mode = atoi(val);
         } else if (strcasecmp(key, "SolidColor") == 0) {
             if (rm_parse_color(val, &skin->solid_color) == 0) skin->has_solid = 1;
+        } else if (strcasecmp(key, "Author") == 0 && !skin->meta_author[0]) {
+            copy_str(skin->meta_author, sizeof(skin->meta_author), val);
         }
         return;
     }
@@ -488,6 +600,10 @@ static void apply_kv(RmSkin *skin, const char *sec, const char *key, const char 
             }
         } else if (strcasecmp(key, "PlayerType") == 0) {
             copy_str(ms->media_type, sizeof(ms->media_type), val);
+        } else if (strcasecmp(key, "Substitute") == 0) {
+            parse_substitutes(ms, val);
+        } else if (strcasecmp(key, "RegExpSubstitute") == 0) {
+            ms->regexp_sub = atoi(val) != 0;
         }
         return;
     }
@@ -542,6 +658,24 @@ static void apply_kv(RmSkin *skin, const char *sec, const char *key, const char 
     else if (strcasecmp(key, "StringStyle") == 0) {
         mt->bold = strcasestr(val, "Bold") != NULL;
         mt->italic = strcasestr(val, "Italic") != NULL;
+    } else if (strncasecmp(key, "InlineSetting", 13) == 0) {
+        if (strncasecmp(val, "CharacterSpacing", 16) == 0) {
+            const char *bar = strchr(val, '|');
+            if (bar) {
+                bar++;
+                const char *bar2 = strchr(bar, '|');
+                char expr[64];
+                if (bar2) {
+                    size_t en = (size_t)(bar2 - bar);
+                    if (en >= sizeof(expr)) en = sizeof(expr) - 1;
+                    memcpy(expr, bar, en);
+                    expr[en] = '\0';
+                } else {
+                    copy_str(expr, sizeof(expr), bar);
+                }
+                mt->char_spacing = rm_eval_expr(expr, skin);
+            }
+        }
     } else if (strcasecmp(key, "StringCase") == 0) {
         if (strcasecmp(val, "Upper") == 0) mt->str_case = 1;
         else if (strcasecmp(val, "Lower") == 0) mt->str_case = 2;
@@ -578,9 +712,27 @@ static void apply_kv(RmSkin *skin, const char *sec, const char *key, const char 
     else if (strcasecmp(key, "LineColor") == 0) rm_parse_color(val, &mt->line_color);
     else if (strcasecmp(key, "Solid") == 0) mt->solid_round = atoi(val) != 0;
     else if (strcasecmp(key, "PrimaryColor") == 0) rm_parse_color(val, &mt->primary_color);
-    else if (strcasecmp(key, "Shape") == 0) copy_str(mt->shape_spec, sizeof(mt->shape_spec), val);
-    else if (strcasecmp(key, "ImageName") == 0) {
-        if (strstr(val, "..") == NULL) resolve_rel_path(skin->skin_dir, val, mt->image_path, sizeof(mt->image_path));
+    else if (strcasecmp(key, "Shape") == 0 || (strncasecmp(key, "Shape", 5) == 0 && isdigit((unsigned char)key[5]))) {
+        int si = (key[5] == '\0') ? 0 : (atoi(key + 5) - 1);
+        if (si >= 0 && si < RM_MAX_SHAPES) {
+            copy_str(mt->shape_specs[si], sizeof(mt->shape_specs[0]), val);
+            if (si + 1 > mt->num_shapes) mt->num_shapes = si + 1;
+        }
+    } else if (strcasecmp(key, "ImageName") == 0) {
+        copy_str(mt->image_expr, sizeof(mt->image_expr), val);
+        if (val[0] != '[' && strstr(val, "..") == NULL)
+            resolve_rel_path(skin->skin_dir, val, mt->image_path, sizeof(mt->image_path));
+    } else if (strcasecmp(key, "ImageTint") == 0) {
+        if (rm_parse_color(val, &mt->image_tint) == 0) mt->has_tint = 1;
+    } else if (strcasecmp(key, "LeftMouseUpAction") == 0) {
+        copy_str(mt->mouse_action, sizeof(mt->mouse_action), val);
+        if (strcasestr(val, "SetPosition")) mt->action_kind = 7;
+        else if (strcasestr(val, "Previous")) mt->action_kind = 1;
+        else if (strcasestr(val, "Next")) mt->action_kind = 2;
+        else if (strcasestr(val, "PlayPause")) mt->action_kind = 3;
+        else if (strcasestr(val, "Pause")) mt->action_kind = 5;
+        else if (strcasestr(val, "Play")) mt->action_kind = 4;
+        else if (strcasestr(val, "Stop")) mt->action_kind = 6;
     } else if (strcasecmp(key, "ImageAlpha") == 0) {
         double a = strtod(val, NULL);
         mt->image_alpha = (a > 1.0) ? (a / 255.0) : a;
@@ -612,10 +764,29 @@ int rm_load_skin(const char *ini_path, int screen_w, int screen_h, RmSkin *out) 
         copy_str(out->meta_name, sizeof(out->meta_name), ini_path);
     }
 
-    // Built-in Rainmeter variables
-    char buf[64];
+    // Built-in Rainmeter variables (including #@# -> nearest @Resources/ folder)
+    char buf[RM_MAX_LONG];
     set_var(out, "CURRENTPATH", out->skin_dir);
     set_var(out, "CURRENTFILE", ini_path);
+    {
+        char probe[RM_MAX_LONG];
+        copy_str(probe, sizeof(probe), out->skin_dir);
+        for (int up = 0; up < 4; up++) {
+            char cand[RM_MAX_LONG];
+            struct stat rst;
+            snprintf(cand, sizeof(cand), "%s/@Resources", probe);
+            if (stat(cand, &rst) == 0 && S_ISDIR(rst.st_mode)) {
+                snprintf(buf, sizeof(buf), "%s/", cand);
+                set_var(out, "@", buf);
+                snprintf(buf, sizeof(buf), "%s/", probe);
+                set_var(out, "ROOTCONFIGPATH", buf);
+                break;
+            }
+            char *sl = strrchr(probe, '/');
+            if (!sl || sl == probe) break;
+            *sl = '\0';
+        }
+    }
     snprintf(buf, sizeof(buf), "%d", screen_w > 0 ? screen_w : 1920);
     set_var(out, "SCREENAREAWIDTH", buf);
     set_var(out, "WORKAREAWIDTH", buf);
@@ -743,13 +914,23 @@ void rm_update_skin(RmSkin *skin, const RmMetrics *metrics, int screen_w, int sc
                 else
                     copy_str(m->text_val, sizeof(m->text_val), "AC");
                 break;
-            case RM_M_CALC:
-                m->num_val = rm_eval_expr(m->formula, skin);
-                snprintf(m->text_val, sizeof(m->text_val), "%.1f", m->num_val);
+            case RM_M_CALC: {
+                double v = rm_eval_expr(m->formula, skin);
+                // Guard negative zero on remaining-time countdown formulas
+                if (fabs(v) < 0.0001) v = 0.0;
+                if (v < 0.0 && strcasestr(m->name, "Remain")) v = 0.0;
+                m->num_val = v;
+                if (fabs(v - round(v)) < 1e-4)
+                    snprintf(m->text_val, sizeof(m->text_val), "%.0f", round(v));
+                else
+                    snprintf(m->text_val, sizeof(m->text_val), "%.1f", v);
+                apply_substitutes(m, m->text_val, sizeof(m->text_val));
                 break;
+            }
             case RM_M_STRING:
                 copy_str(m->text_val, sizeof(m->text_val), m->str_val);
                 m->num_val = strtod(m->str_val, NULL);
+                apply_substitutes(m, m->text_val, sizeof(m->text_val));
                 break;
             case RM_M_MEDIA: {
                 const char *pt = m->media_type[0] ? m->media_type : "Title";
@@ -761,6 +942,14 @@ void rm_update_skin(RmSkin *skin, const RmMetrics *metrics, int screen_w, int sc
                 } else if (strcasecmp(pt, "Status") == 0) {
                     copy_str(m->text_val, sizeof(m->text_val),
                              metrics->has_media ? metrics->media_status : "Stopped");
+                } else if (strcasecmp(pt, "State") == 0) {
+                    int st_code = 0;
+                    if (metrics->has_media) {
+                        if (strcasecmp(metrics->media_status, "Playing") == 0) st_code = 1;
+                        else if (strcasecmp(metrics->media_status, "Paused") == 0) st_code = 2;
+                    }
+                    m->num_val = (double)st_code;
+                    snprintf(m->text_val, sizeof(m->text_val), "%d", st_code);
                 } else if (strcasecmp(pt, "Progress") == 0) {
                     m->num_val = metrics->media_progress * 100.0;
                     m->min_val = 0.0;
@@ -769,15 +958,16 @@ void rm_update_skin(RmSkin *skin, const RmMetrics *metrics, int screen_w, int sc
                 } else if (strcasecmp(pt, "Position") == 0) {
                     long s = (long)metrics->media_pos_sec;
                     snprintf(m->text_val, sizeof(m->text_val), "%ld:%02ld", s / 60, s % 60);
-                    m->num_val = metrics->media_pos_sec;
+                    m->num_val = (double)s;
                 } else if (strcasecmp(pt, "Duration") == 0) {
                     long s = (long)metrics->media_len_sec;
                     snprintf(m->text_val, sizeof(m->text_val), "%ld:%02ld", s / 60, s % 60);
-                    m->num_val = metrics->media_len_sec;
+                    m->num_val = (double)s;
                 } else {
                     copy_str(m->text_val, sizeof(m->text_val),
                              metrics->has_media && metrics->media_title[0] ? metrics->media_title : "Nothing playing");
                 }
+                apply_substitutes(m, m->text_val, sizeof(m->text_val));
                 break;
             }
             default:

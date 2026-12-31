@@ -243,13 +243,41 @@ export default class PurrallaxAnchorExtension extends Extension {
         return false;
     }
 
+    _widgetsInteractive() {
+        // Reactive & above ding when Edit Mode is on OR any enabled widget has click_through == 0
+        // (Wayland wl_surface_set_input_region still limits clicks strictly to active buttons/bars).
+        if (this._widgetsEditMode())
+            return true;
+        try {
+            const xdg = GLib.getenv('XDG_CONFIG_HOME');
+            const base = (xdg && xdg.length > 0) ? xdg : GLib.build_filenamev([GLib.get_home_dir(), '.config']);
+            const path = GLib.build_filenamev([base, 'purrallax', 'widgets.conf']);
+            if (!GLib.file_test(path, GLib.FileTest.EXISTS))
+                return false;
+            const [ok, raw] = GLib.file_get_contents(path);
+            if (!ok || !raw)
+                return false;
+            const text = new TextDecoder().decode(raw);
+            for (const line of text.split('\n')) {
+                const t = line.trim();
+                if (!t || t.startsWith('#') || t.startsWith('@'))
+                    continue;
+                const p = t.split('\t');
+                if (p.length >= 12 && p[1] === '1' && p[8] === '0')
+                    return true;
+            }
+        } catch (_e) {}
+        return false;
+    }
+
     _restackDesktopLayers() {
         // Exact bottom -> top stack below normal app windows:
         //   wallpaper workers (lowest) -> widgets -> desktop icons/selection rect (ding)
-        // In Edit Mode, widgets sit above ding (still below all normal apps) so dragging works everywhere.
+        // In Edit Mode or when interactive widgets opt out of click-through, widgets sit above ding
+        // (still strictly below all normal apps); empty Wayland input region keeps the rest clickable.
         if (!this._entries)
             return;
-        const editMode = this._widgetsEditMode();
+        const editMode = this._widgetsInteractive();
         const workers = [];
         const widgets = [];
         for (const [w] of this._entries) {
@@ -413,7 +441,7 @@ export default class PurrallaxAnchorExtension extends Extension {
         } catch (_e) {}
 
         const isWidget = this._isWidget(win);
-        const widgetEdit = isWidget ? this._widgetsEditMode() : false;
+        const widgetEdit = isWidget ? this._widgetsInteractive() : false;
         const actor = win.get_compositor_private();
         try {
             if (actor && actor.mapped)
@@ -756,7 +784,7 @@ export default class PurrallaxAnchorExtension extends Extension {
         if (this._entries.size > 0) {
             const hasWidget = Array.from(this._entries.keys()).some(w => this._isWidget(w));
             if (hasWidget) {
-                const em = this._widgetsEditMode();
+                const em = this._widgetsInteractive();
                 if (this._lastWidgetEdit !== em) {
                     this._lastWidgetEdit = em;
                     editChanged = true;

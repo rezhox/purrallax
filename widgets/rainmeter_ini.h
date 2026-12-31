@@ -14,6 +14,8 @@ extern "C" {
 #define RM_MAX_MEASURES 64
 #define RM_MAX_METERS 96
 #define RM_MAX_UNSUP 16
+#define RM_MAX_SHAPES 8
+#define RM_MAX_SUBS 8
 #define RM_HIST_LEN 64
 #define RM_MAX_STR 256
 #define RM_MAX_LONG 512
@@ -45,6 +47,11 @@ typedef enum {
 } RmMeasureKind;
 
 typedef struct {
+    char from[96];
+    char to[192];
+} RmSub;
+
+typedef struct {
     char name[64];
     RmMeasureKind kind;
     char format[128];
@@ -58,6 +65,9 @@ typedef struct {
     int total;
     int percent;
     int max_value_set;
+    int regexp_sub;
+    RmSub subs[RM_MAX_SUBS];
+    int num_subs;
     double min_val;
     double max_val;
     double num_val;
@@ -111,6 +121,7 @@ typedef struct {
     RmColor font_color;
     int bold;
     int italic;
+    double char_spacing;
     int str_case; // 0=none, 1=upper, 2=lower, 3=proper
     int num_decimals;
     int autoscale;
@@ -145,16 +156,25 @@ typedef struct {
     int hist_head;
     int hist_count;
 
-    // Shape
-    char shape_spec[RM_MAX_LONG];
+    // Shape (supports Shape=, Shape2=, ..., Shape8= with dynamic [Measure] refs)
+    char shape_specs[RM_MAX_SHAPES][RM_MAX_LONG];
+    int num_shapes;
 
-    // Image
+    // Image (supports dynamic ImageName=[MeasureName] and ImageTint)
+    char image_expr[RM_MAX_LONG];
     char image_path[RM_MAX_LONG];
     double image_alpha;
     int preserve_aspect;
+    int has_tint;
+    RmColor image_tint;
 
-    // Last rendered bounds (for relative r/R positioning)
+    // Click action (supports MPRIS Previous/Next/PlayPause/Play/Pause/Stop/SetPosition)
+    char mouse_action[RM_MAX_STR];
+    int action_kind; // 0=none, 1=prev, 2=next, 3=playpause, 4=play, 5=pause, 6=stop, 7=seek
+
+    // Last rendered bounds (for relative r/R positioning & hit testing)
     double last_x, last_y, last_w, last_h;
+    double hit_x, hit_y, hit_w, hit_h;
 } RmMeter;
 
 typedef struct {
@@ -226,6 +246,8 @@ int rm_load_skin(const char *ini_path, int screen_w, int screen_h, RmSkin *out);
 void rm_update_skin(RmSkin *skin, const RmMetrics *metrics, int screen_w, int screen_h);
 void rm_format_bytes(double bytes, int decimals, char *buf, size_t len);
 double rm_eval_expr(const char *expr, const RmSkin *skin);
+void rm_expand_measures(const RmSkin *skin, const char *in, char *out, size_t out_sz);
+void rm_resolve_path(const char *base_dir, const char *rel, char *out, size_t out_sz);
 const RmMeasure *rm_find_measure(const RmSkin *skin, const char *name);
 void rm_apply_str_case(char *s, int mode);
 

@@ -48,6 +48,8 @@ typedef struct {
     int monitor;
     int opacity_pct;
     int scale_pct;
+    int scale_x_pct;
+    int scale_y_pct;
     int click_through;
     int pause_fullscreen;
     int refresh_override_ms;
@@ -105,10 +107,18 @@ static int g_paused = 0;
 static int g_dirty = 1;
 static int g_input_dirty = 1;
 
-// Dragging state (Edit Mode)
+// Dragging & resizing state (Edit Mode)
+// g_resize_mode: 0=move, 1=corner uniform, 2=right edge (width), 3=bottom edge (height)
 static double g_ptr_x = 0, g_ptr_y = 0;
 static int g_drag_idx = -1;
+static int g_resize_mode = 0;
 static double g_drag_off_x = 0, g_drag_off_y = 0;
+static double g_resize_start_x = 0, g_resize_start_y = 0;
+static double g_resize_pin_x = 0, g_resize_pin_y = 0;
+static int g_resize_start_sx = 100, g_resize_start_sy = 100;
+static double g_bbox_min_x = 0, g_bbox_min_y = 0, g_bbox_max_x = 0, g_bbox_max_y = 0;
+static char g_mpris_bus[192] = "";
+static char g_mpris_obj_path[192] = "";
 
 // System metrics sampling state
 static RmMetrics g_metrics;
@@ -170,10 +180,13 @@ static void save_conf(void) {
     fprintf(fp, "@edit %d\n", g_edit_mode ? 1 : 0);
     for (int i = 0; i < g_num_widgets; i++) {
         const WidgetInst *w = &g_widgets[i];
-        fprintf(fp, "%s\t%d\t%d\t%d\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%s\n",
+        int sx = w->scale_x_pct > 0 ? w->scale_x_pct : w->scale_pct;
+        int sy = w->scale_y_pct > 0 ? w->scale_y_pct : w->scale_pct;
+        fprintf(fp, "%s\t%d\t%d\t%d\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%s\t%d\t%d\n",
                 w->id, w->enabled ? 1 : 0, w->x, w->y, w->anchor, w->monitor,
                 w->opacity_pct, w->scale_pct, w->click_through ? 1 : 0,
-                w->pause_fullscreen ? 1 : 0, w->refresh_override_ms, w->skin_path);
+                w->pause_fullscreen ? 1 : 0, w->refresh_override_ms, w->skin_path,
+                sx, sy);
     }
     fclose(fp);
     rename(tmp, g_conf_path);
@@ -205,10 +218,10 @@ static void load_conf(void) {
             g_edit_mode = atoi(line + 6) != 0;
             continue;
         }
-        char *fields[12];
+        char *fields[14];
         int nf = 0;
         char *p = line;
-        while (nf < 12 && p) {
+        while (nf < 14 && p) {
             fields[nf++] = p;
             char *tab = strchr(p, '\t');
             if (!tab) break;
@@ -230,7 +243,13 @@ static void load_conf(void) {
         if (w->opacity_pct > 100) w->opacity_pct = 100;
         w->scale_pct = atoi(fields[7]);
         if (w->scale_pct < 50) w->scale_pct = 50;
-        if (w->scale_pct > 200) w->scale_pct = 200;
+        if (w->scale_pct > 400) w->scale_pct = 400;
+        w->scale_x_pct = (nf >= 13 && fields[12][0]) ? atoi(fields[12]) : w->scale_pct;
+        w->scale_y_pct = (nf >= 14 && fields[13][0]) ? atoi(fields[13]) : w->scale_pct;
+        if (w->scale_x_pct < 50) w->scale_x_pct = 50;
+        if (w->scale_x_pct > 400) w->scale_x_pct = 400;
+        if (w->scale_y_pct < 50) w->scale_y_pct = 50;
+        if (w->scale_y_pct > 400) w->scale_y_pct = 400;
         w->click_through = atoi(fields[8]) != 0;
         w->pause_fullscreen = atoi(fields[9]) != 0;
         w->refresh_override_ms = atoi(fields[10]);
@@ -435,7 +454,13 @@ static void sample_mpris(void) {
     }
     g_variant_iter_free(iter);
     g_variant_unref(names_ret);
-    if (!chosen[0]) return;
+    if (!chosen[0]) {
+        g_mpris_bus[0] = '\0';
+        g_mpris_obj_path[0] = '\0';
+        return;
+    }
+    copy_cstr(g_mpris_bus, sizeof(g_mpris_bus), chosen);
+    copy_cstr(g_mpris_obj_path, sizeof(g_mpris_obj_path), "/org/mpris/MediaPlayer2");
 
     GVariant *props_ret = g_dbus_connection_call_sync(
         g_dbus, chosen, "/org/mpris/MediaPlayer2", "org.freedesktop.DBus.Properties",
@@ -610,13 +635,66 @@ static double measure_fraction(const RmSkin *skin, const RmMeter *mt) {
     return f;
 }
 
-static void draw_shape_spec(cairo_t *cr, const char *spec, double ox, double oy, double *out_w, double *out_h) {
+static void mpris_action(int kind, double seek_frac) {
+    if (!g_dbus || !g_mpris_bus[0]) return;
+    if (kind == 7) {
+        if (g_metrics.media_len_sec <= 0.1) return;
+        if (seek_frac < 0.0) seek_frac = 0.0;
+        if (seek_frac > 1.0) seek_frac = 1.0;
+        gint64 target_us = (gint64)(seek_frac * g_metrics.media_len_sec * 1000000.0);
+        gint64 cur_us = (gint64)(g_metrics.media_pos_sec * 1000000.0);
+        gint64 delta = target_us - cur_us;
+        GVariant *r = g_dbus_connection_call_sync(
+            g_dbus, g_mpris_bus, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player",
+            "Seek", g_variant_new("(x)", delta), NULL, G_DBUS_CALL_FLAGS_NONE, 150, NULL, NULL);
+        if (r) g_variant_unref(r);
+        g_next_mpris_ms = 0;
+        return;
+    }
+    const char *method = NULL;
+    if (kind == 1) method = "Previous";
+    else if (kind == 2) method = "Next";
+    else if (kind == 3) method = "PlayPause";
+    else if (kind == 4) method = "Play";
+    else if (kind == 5) method = "Pause";
+    else if (kind == 6) method = "Stop";
+    if (!method) return;
+    GVariant *r = g_dbus_connection_call_sync(
+        g_dbus, g_mpris_bus, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player",
+        method, NULL, NULL, G_DBUS_CALL_FLAGS_NONE, 150, NULL, NULL);
+    if (r) g_variant_unref(r);
+    g_next_mpris_ms = 0;
+}
+
+static int parse_shape_args(const char *s, const RmSkin *sk, double *args, int max_args) {
+    int n = 0;
+    const char *p = s;
+    while (*p && n < max_args) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        char tok[160];
+        int depth = 0;
+        size_t len = 0;
+        while (*p && len + 1 < sizeof(tok)) {
+            if (*p == '(') depth++;
+            else if (*p == ')') { if (depth > 0) depth--; }
+            else if (*p == ',' && depth == 0) break;
+            tok[len++] = *p++;
+        }
+        tok[len] = '\0';
+        args[n++] = rm_eval_expr(tok, sk);
+        if (*p == ',') p++;
+    }
+    return n;
+}
+
+static void draw_shape_spec(cairo_t *cr, const RmSkin *sk, const char *spec, double ox, double oy, double *out_w, double *out_h) {
     if (!spec || !spec[0]) return;
     char buf[RM_MAX_LONG];
-    copy_cstr(buf, sizeof(buf), spec);
+    rm_expand_measures(sk, spec, buf, sizeof(buf));
 
     int is_rect = 0, is_ellipse = 0, is_line = 0;
-    double a=0, b=0, c=0, d=0, r=0;
+    double vals[5] = {0};
     RmColor fill = { 0, 0, 0, 0 };
     int has_fill = 0;
     RmColor stroke = { 1, 1, 1, 0.2 };
@@ -626,28 +704,24 @@ static void draw_shape_spec(cairo_t *cr, const char *spec, double ox, double oy,
     for (char *tok = strtok_r(buf, "|", &save); tok; tok = strtok_r(NULL, "|", &save)) {
         while (*tok == ' ' || *tok == '\t') tok++;
         if (strncasecmp(tok, "Rectangle", 9) == 0) {
-            is_rect = 1;
-            int n = sscanf(tok + 9, " %lf , %lf , %lf , %lf , %lf", &a, &b, &c, &d, &r);
-            if (n < 4) is_rect = 0;
+            is_rect = (parse_shape_args(tok + 9, sk, vals, 5) >= 4);
         } else if (strncasecmp(tok, "Ellipse", 7) == 0) {
-            is_ellipse = 1;
-            int n = sscanf(tok + 7, " %lf , %lf , %lf , %lf", &a, &b, &c, &d);
-            if (n == 3) d = c;
-            if (n < 3) is_ellipse = 0;
+            int n = parse_shape_args(tok + 7, sk, vals, 4);
+            if (n == 3) vals[3] = vals[2];
+            is_ellipse = (n >= 3);
         } else if (strncasecmp(tok, "Line", 4) == 0) {
-            is_line = 1;
-            if (sscanf(tok + 4, " %lf , %lf , %lf , %lf", &a, &b, &c, &d) < 4) is_line = 0;
+            is_line = (parse_shape_args(tok + 4, sk, vals, 4) >= 4);
         } else if (strncasecmp(tok, "Fill Color", 10) == 0) {
             if (rm_parse_color(tok + 10, &fill) == 0) has_fill = 1;
         } else if (strncasecmp(tok, "Stroke Color", 12) == 0) {
             rm_parse_color(tok + 12, &stroke);
         } else if (strncasecmp(tok, "StrokeWidth", 11) == 0) {
-            stroke_w = strtod(tok + 11, NULL);
+            stroke_w = rm_eval_expr(tok + 11, sk);
         }
     }
 
     if (is_rect) {
-        round_rect(cr, ox + a, oy + b, c, d, r);
+        round_rect(cr, ox + vals[0], oy + vals[1], vals[2], vals[3], vals[4]);
         if (has_fill) {
             cairo_set_source_rgba(cr, fill.r, fill.g, fill.b, fill.a);
             if (stroke_w > 0) cairo_fill_preserve(cr);
@@ -658,12 +732,12 @@ static void draw_shape_spec(cairo_t *cr, const char *spec, double ox, double oy,
             cairo_set_line_width(cr, stroke_w);
             cairo_stroke(cr);
         }
-        if (out_w) *out_w = a + c;
-        if (out_h) *out_h = b + d;
+        if (out_w && vals[0] + vals[2] > *out_w) *out_w = vals[0] + vals[2];
+        if (out_h && vals[1] + vals[3] > *out_h) *out_h = vals[1] + vals[3];
     } else if (is_ellipse) {
         cairo_save(cr);
-        cairo_translate(cr, ox + a, oy + b);
-        cairo_scale(cr, c, d);
+        cairo_translate(cr, ox + vals[0], oy + vals[1]);
+        cairo_scale(cr, fmax(0.5, vals[2]), fmax(0.5, vals[3]));
         cairo_arc(cr, 0, 0, 1.0, 0, 2.0 * M_PI);
         cairo_restore(cr);
         if (has_fill) {
@@ -676,23 +750,40 @@ static void draw_shape_spec(cairo_t *cr, const char *spec, double ox, double oy,
             cairo_set_line_width(cr, stroke_w);
             cairo_stroke(cr);
         }
-        if (out_w) *out_w = a + c;
-        if (out_h) *out_h = b + d;
+        if (out_w && vals[0] + vals[2] > *out_w) *out_w = vals[0] + vals[2];
+        if (out_h && vals[1] + vals[3] > *out_h) *out_h = vals[1] + vals[3];
     } else if (is_line) {
-        cairo_move_to(cr, ox + a, oy + b);
-        cairo_line_to(cr, ox + c, oy + d);
+        cairo_move_to(cr, ox + vals[0], oy + vals[1]);
+        cairo_line_to(cr, ox + vals[2], oy + vals[3]);
         cairo_set_source_rgba(cr, stroke.r, stroke.g, stroke.b, stroke.a);
         cairo_set_line_width(cr, stroke_w > 0 ? stroke_w : 1.0);
         cairo_stroke(cr);
-        if (out_w) *out_w = fmax(a, c);
-        if (out_h) *out_h = fmax(b, d);
+        if (out_w && fmax(vals[0], vals[2]) > *out_w) *out_w = fmax(vals[0], vals[2]);
+        if (out_h && fmax(vals[1], vals[3]) > *out_h) *out_h = fmax(vals[1], vals[3]);
     }
+}
+
+static int clamp_scale_pct(int v) {
+    if (v < 50) return 50;
+    if (v > 400) return 400;
+    return v;
+}
+
+static void widget_scales(const WidgetInst *w, double *sx, double *sy) {
+    int ix = w->scale_x_pct > 0 ? w->scale_x_pct : (w->scale_pct > 0 ? w->scale_pct : 100);
+    int iy = w->scale_y_pct > 0 ? w->scale_y_pct : (w->scale_pct > 0 ? w->scale_pct : 100);
+    if (sx) *sx = (double)clamp_scale_pct(ix) / 100.0;
+    if (sy) *sy = (double)clamp_scale_pct(iy) / 100.0;
 }
 
 static void layout_and_draw_skin(cairo_t *cr, WidgetInst *w, int draw) {
     RmSkin *sk = &w->skin;
     double prev_x = 0, prev_y = 0, prev_w = 0, prev_h = 0;
     double max_x = 120.0, max_y = 48.0;
+    double bmin_x = 1e9, bmin_y = 1e9, bmax_x = -1e9, bmax_y = -1e9;
+    int any_bounds = 0;
+    double sc_x = 1.0, sc_y = 1.0;
+    widget_scales(w, &sc_x, &sc_y);
 
     if (draw && sk->bg_mode == 2 && sk->has_solid && sk->canvas_w > 0 && sk->canvas_h > 0) {
         cairo_set_source_rgba(cr, sk->solid_color.r, sk->solid_color.g, sk->solid_color.b, sk->solid_color.a);
@@ -712,13 +803,17 @@ static void layout_and_draw_skin(cairo_t *cr, WidgetInst *w, int draw) {
         switch (mt->kind) {
             case RM_T_SHAPE: {
                 double sw = 0, sh = 0;
-                if (draw) draw_shape_spec(cr, mt->shape_spec, mx, my, &sw, &sh);
-                else {
-                    cairo_save(cr);
-                    cairo_push_group(cr);
-                    draw_shape_spec(cr, mt->shape_spec, mx, my, &sw, &sh);
-                    cairo_pattern_destroy(cairo_pop_group(cr));
-                    cairo_restore(cr);
+                for (int si = 0; si < mt->num_shapes; si++) {
+                    if (!mt->shape_specs[si][0]) continue;
+                    if (draw) {
+                        draw_shape_spec(cr, sk, mt->shape_specs[si], mx, my, &sw, &sh);
+                    } else {
+                        cairo_save(cr);
+                        cairo_push_group(cr);
+                        draw_shape_spec(cr, sk, mt->shape_specs[si], mx, my, &sw, &sh);
+                        cairo_pattern_destroy(cairo_pop_group(cr));
+                        cairo_restore(cr);
+                    }
                 }
                 if (sw > mw) mw = sw;
                 if (sh > mh) mh = sh;
@@ -738,6 +833,12 @@ static void layout_and_draw_skin(cairo_t *cr, WidgetInst *w, int draw) {
                 pango_layout_set_font_description(layout, desc);
                 pango_font_description_free(desc);
                 pango_layout_set_text(layout, text, -1);
+                if (fabs(mt->char_spacing) > 0.05) {
+                    PangoAttrList *attrs = pango_attr_list_new();
+                    pango_attr_list_insert(attrs, pango_attr_letter_spacing_new((int)(mt->char_spacing * PANGO_SCALE)));
+                    pango_layout_set_attributes(layout, attrs);
+                    pango_attr_list_unref(attrs);
+                }
                 if (mt->has_w && mt->w > 0 && mt->clip_string) {
                     pango_layout_set_width(layout, (int)(mt->w * PANGO_SCALE));
                     pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
@@ -767,6 +868,11 @@ static void layout_and_draw_skin(cairo_t *cr, WidgetInst *w, int draw) {
                 g_object_unref(layout);
                 mw = fmax(mw, tw);
                 mh = fmax(mh, th);
+                if (draw_x < bmin_x) bmin_x = draw_x;
+                if (draw_y < bmin_y) bmin_y = draw_y;
+                if (draw_x + tw > bmax_x) bmax_x = draw_x + tw;
+                if (draw_y + th > bmax_y) bmax_y = draw_y + th;
+                any_bounds = 1;
                 if (draw_x + tw > max_x) max_x = draw_x + tw;
                 if (draw_y + th > max_y) max_y = draw_y + th;
                 break;
@@ -855,19 +961,34 @@ static void layout_and_draw_skin(cairo_t *cr, WidgetInst *w, int draw) {
                 break;
             }
             case RM_T_IMAGE: {
-                if (mt->image_path[0]) {
-                    cairo_surface_t *img = cairo_image_surface_create_from_png(mt->image_path);
+                char resolved[RM_MAX_LONG] = "";
+                if (mt->image_expr[0] == '[') {
+                    char exp[RM_MAX_LONG];
+                    rm_expand_measures(sk, mt->image_expr, exp, sizeof(exp));
+                    if (exp[0] && strstr(exp, "..") == NULL)
+                        rm_resolve_path(sk->skin_dir, exp, resolved, sizeof(resolved));
+                } else {
+                    copy_cstr(resolved, sizeof(resolved), mt->image_path);
+                }
+                if (resolved[0]) {
+                    cairo_surface_t *img = cairo_image_surface_create_from_png(resolved);
                     if (cairo_surface_status(img) == CAIRO_STATUS_SUCCESS) {
                         int iw = cairo_image_surface_get_width(img);
                         int ih = cairo_image_surface_get_height(img);
-                        double dw = mt->has_w ? mt->w : iw;
-                        double dh = mt->has_h ? mt->h : ih;
+                        double dw = mt->has_w ? mt->w : (double)iw;
+                        double dh = mt->has_h ? mt->h : (mt->has_w && iw > 0 ? ((double)ih * (dw / (double)iw)) : (double)ih);
                         if (draw && dw > 0 && dh > 0 && iw > 0 && ih > 0) {
                             cairo_save(cr);
                             cairo_translate(cr, mx, my);
                             cairo_scale(cr, dw / (double)iw, dh / (double)ih);
-                            cairo_set_source_surface(cr, img, 0, 0);
-                            cairo_paint_with_alpha(cr, mt->image_alpha);
+                            if (mt->has_tint) {
+                                cairo_set_source_rgba(cr, mt->image_tint.r, mt->image_tint.g,
+                                                      mt->image_tint.b, mt->image_tint.a * mt->image_alpha);
+                                cairo_mask_surface(cr, img, 0, 0);
+                            } else {
+                                cairo_set_source_surface(cr, img, 0, 0);
+                                cairo_paint_with_alpha(cr, mt->image_alpha);
+                            }
                             cairo_restore(cr);
                         }
                         mw = dw; mh = dh;
@@ -884,6 +1005,23 @@ static void layout_and_draw_skin(cairo_t *cr, WidgetInst *w, int draw) {
         mt->last_y = my;
         mt->last_w = mw;
         mt->last_h = mh;
+        if (mw > 0 && mh > 0) {
+            double bx0 = (mt->kind == RM_T_SHAPE) ? mx : mx;
+            if (mt->kind != RM_T_STRING) {
+                if (bx0 < bmin_x) bmin_x = bx0;
+                if (my < bmin_y) bmin_y = my;
+                if (bx0 + mw > bmax_x) bmax_x = bx0 + mw;
+                if (my + mh > bmax_y) bmax_y = my + mh;
+                any_bounds = 1;
+            }
+        }
+        if (mt->action_kind > 0) {
+            double pad = (mt->action_kind == 7) ? 8.0 : 4.0;
+            mt->hit_x = w->box_x + (mx - pad) * sc_x;
+            mt->hit_y = w->box_y + (my - pad) * sc_y;
+            mt->hit_w = (mw + pad * 2.0) * sc_x;
+            mt->hit_h = (mh + pad * 2.0) * sc_y;
+        }
         prev_x = mx; prev_y = my; prev_w = mw; prev_h = mh;
         if (mx + mw > max_x) max_x = mx + mw;
         if (my + mh > max_y) max_y = my + mh;
@@ -892,13 +1030,25 @@ static void layout_and_draw_skin(cairo_t *cr, WidgetInst *w, int draw) {
     if (!draw) {
         sk->canvas_w = max_x;
         sk->canvas_h = max_y;
+        if (any_bounds && bmax_x > bmin_x && bmax_y > bmin_y) {
+            g_bbox_min_x = bmin_x;
+            g_bbox_min_y = bmin_y;
+            g_bbox_max_x = bmax_x;
+            g_bbox_max_y = bmax_y;
+        } else {
+            g_bbox_min_x = 0.0;
+            g_bbox_min_y = 0.0;
+            g_bbox_max_x = max_x;
+            g_bbox_max_y = max_y;
+        }
     }
 }
 
 static void compute_widget_box(WidgetInst *w) {
-    double sc = (double)w->scale_pct / 100.0;
-    double bw = w->skin.canvas_w * sc;
-    double bh = w->skin.canvas_h * sc;
+    double sc_x = 1.0, sc_y = 1.0;
+    widget_scales(w, &sc_x, &sc_y);
+    double bw = w->skin.canvas_w * sc_x;
+    double bh = w->skin.canvas_h * sc_y;
     double bx = (double)w->x;
     double by = (double)w->y;
     if (strcmp(w->anchor, "top_right") == 0) {
@@ -916,6 +1066,27 @@ static void compute_widget_box(WidgetInst *w) {
     w->box_y = by;
     w->box_w = bw;
     w->box_h = bh;
+}
+
+static void set_anchor_pos_from_topleft(WidgetInst *w, double tlx, double tly) {
+    compute_widget_box(w);
+    if (strcmp(w->anchor, "top_right") == 0) {
+        w->x = (int)round((double)g_win_w - w->box_w - tlx);
+        w->y = (int)round(tly);
+    } else if (strcmp(w->anchor, "bottom_left") == 0) {
+        w->x = (int)round(tlx);
+        w->y = (int)round((double)g_win_h - w->box_h - tly);
+    } else if (strcmp(w->anchor, "bottom_right") == 0) {
+        w->x = (int)round((double)g_win_w - w->box_w - tlx);
+        w->y = (int)round((double)g_win_h - w->box_h - tly);
+    } else if (strcmp(w->anchor, "center") == 0) {
+        w->x = (int)round(tlx - ((double)g_win_w - w->box_w) * 0.5);
+        w->y = (int)round(tly - ((double)g_win_h - w->box_h) * 0.5);
+    } else {
+        w->x = (int)round(tlx);
+        w->y = (int)round(tly);
+    }
+    compute_widget_box(w);
 }
 
 // ---------------------------------------------------------------------------
@@ -965,12 +1136,28 @@ static void update_input_region(void) {
     if (!g_comp || !g_surf) return;
     struct wl_region *reg = wl_compositor_create_region(g_comp);
     if (!reg) return;
-    if (g_edit_mode && !g_paused) {
-        for (int i = 0; i < g_num_widgets; i++) {
-            WidgetInst *w = &g_widgets[i];
-            if (!w->loaded) continue;
-            wl_region_add(reg, (int32_t)floor(w->box_x) - 6, (int32_t)floor(w->box_y) - 6,
-                          (int32_t)ceil(w->box_w) + 12, (int32_t)ceil(w->box_h) + 12);
+    if (!g_paused) {
+        if (g_edit_mode) {
+            for (int i = 0; i < g_num_widgets; i++) {
+                WidgetInst *w = &g_widgets[i];
+                if (!w->loaded) continue;
+                wl_region_add(reg, (int32_t)floor(w->box_x) - 10, (int32_t)floor(w->box_y) - 26,
+                              (int32_t)ceil(w->box_w) + 28, (int32_t)ceil(w->box_h) + 44);
+            }
+        } else {
+            // Normal mode: empty input region everywhere EXCEPT interactive media buttons / seek bars
+            // on widgets where the user turned off click-through (click_through == 0).
+            for (int i = 0; i < g_num_widgets; i++) {
+                WidgetInst *w = &g_widgets[i];
+                if (!w->loaded || w->click_through) continue;
+                for (int j = 0; j < w->skin.num_meters; j++) {
+                    RmMeter *mt = &w->skin.meters[j];
+                    if (mt->action_kind > 0 && mt->hit_w > 0 && mt->hit_h > 0) {
+                        wl_region_add(reg, (int32_t)floor(mt->hit_x), (int32_t)floor(mt->hit_y),
+                                      (int32_t)ceil(mt->hit_w), (int32_t)ceil(mt->hit_h));
+                    }
+                }
+            }
         }
     }
     wl_surface_set_input_region(g_surf, reg);
@@ -996,6 +1183,12 @@ static void render_frame(void) {
         sb->ptr, CAIRO_FORMAT_ARGB32, g_win_w, g_win_h, g_win_w * 4);
     cairo_t *cr = cairo_create(cs);
 
+    // Grayscale antialiasing prevents RGB subpixel color fringes on transparent surfaces
+    cairo_font_options_t *fopts = cairo_font_options_create();
+    cairo_font_options_set_antialias(fopts, CAIRO_ANTIALIAS_GRAY);
+    cairo_set_font_options(cr, fopts);
+    cairo_font_options_destroy(fopts);
+
     // Clear transparent
     cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
     cairo_paint(cr);
@@ -1010,11 +1203,12 @@ static void render_frame(void) {
             layout_and_draw_skin(cr, w, 0);
             compute_widget_box(w);
 
-            double sc = (double)w->scale_pct / 100.0;
+            double sc_x = 1.0, sc_y = 1.0;
+            widget_scales(w, &sc_x, &sc_y);
             double alpha = (double)w->opacity_pct / 100.0;
             cairo_save(cr);
             cairo_translate(cr, w->box_x, w->box_y);
-            cairo_scale(cr, sc, sc);
+            cairo_scale(cr, sc_x, sc_y);
             if (alpha < 0.995) {
                 cairo_push_group(cr);
                 layout_and_draw_skin(cr, w, 1);
@@ -1034,16 +1228,48 @@ static void render_frame(void) {
                 round_rect(cr, w->box_x - 3, w->box_y - 3, w->box_w + 6, w->box_h + 6, 10);
                 cairo_stroke(cr);
                 cairo_set_dash(cr, NULL, 0, 0);
-                // Small drag label pill
-                const char *lbl = w->skin.meta_name[0] ? w->skin.meta_name : w->id;
+                // Small drag label pill (shows W%xH% when stretched)
+                char lbl_buf[180];
+                const char *base_lbl = w->skin.meta_name[0] ? w->skin.meta_name : w->id;
+                int ix = w->scale_x_pct > 0 ? w->scale_x_pct : w->scale_pct;
+                int iy = w->scale_y_pct > 0 ? w->scale_y_pct : w->scale_pct;
+                if (ix == iy) {
+                    snprintf(lbl_buf, sizeof(lbl_buf), "%s · %d%%", base_lbl, ix);
+                } else {
+                    snprintf(lbl_buf, sizeof(lbl_buf), "%s · %d%%×%d%%", base_lbl, ix, iy);
+                }
                 cairo_set_source_rgba(cr, 0.08, 0.09, 0.12, 0.88);
-                round_rect(cr, w->box_x - 2, w->box_y - 22, strlen(lbl) * 6.8 + 14, 18, 5);
+                round_rect(cr, w->box_x - 2, w->box_y - 22, strlen(lbl_buf) * 6.5 + 14, 18, 5);
                 cairo_fill(cr);
                 cairo_set_source_rgba(cr, 0.92, 0.94, 0.98, 0.95);
                 cairo_select_font_face(cr, "Inter", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
                 cairo_set_font_size(cr, 10.5);
                 cairo_move_to(cr, w->box_x + 5, w->box_y - 9);
-                cairo_show_text(cr, lbl);
+                cairo_show_text(cr, lbl_buf);
+
+                // Right-edge width stretch grip (6x20)
+                double rx = w->box_x + w->box_w + 0;
+                double ry = w->box_y + w->box_h * 0.5 - 10;
+                int r_act = (g_drag_idx == i && g_resize_mode == 2);
+                cairo_set_source_rgba(cr, r_act ? 1.0 : 0.56, r_act ? 1.0 : 0.78, 1.0, r_act ? 1.0 : 0.88);
+                round_rect(cr, rx, ry, 6, 20, 3);
+                cairo_fill(cr);
+
+                // Bottom-edge height stretch grip (20x6)
+                double bx_h = w->box_x + w->box_w * 0.5 - 10;
+                double by_h = w->box_y + w->box_h + 0;
+                int b_act = (g_drag_idx == i && g_resize_mode == 3);
+                cairo_set_source_rgba(cr, b_act ? 1.0 : 0.56, b_act ? 1.0 : 0.78, 1.0, b_act ? 1.0 : 0.88);
+                round_rect(cr, bx_h, by_h, 20, 6, 3);
+                cairo_fill(cr);
+
+                // Bottom-right uniform resize grip handle (12x12)
+                double hx = w->box_x + w->box_w - 4;
+                double hy = w->box_y + w->box_h - 4;
+                int c_act = (g_drag_idx == i && g_resize_mode == 1);
+                cairo_set_source_rgba(cr, c_act ? 1.0 : 0.56, c_act ? 1.0 : 0.78, 1.0, 0.96);
+                round_rect(cr, hx, hy, 12, 12, 3);
+                cairo_fill(cr);
                 cairo_restore(cr);
             }
         }
@@ -1131,60 +1357,152 @@ static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, 
     g_ptr_y = wl_fixed_to_double(y);
     if (g_edit_mode && g_drag_idx >= 0 && g_drag_idx < g_num_widgets) {
         WidgetInst *w = &g_widgets[g_drag_idx];
+        if (g_resize_mode != 0) {
+            double base_w = fmax(24.0, w->skin.canvas_w);
+            double base_h = fmax(24.0, w->skin.canvas_h);
+            double dx = g_ptr_x - g_resize_start_x;
+            double dy = g_ptr_y - g_resize_start_y;
+            if (g_resize_mode == 2) {
+                // Right edge: stretch width only
+                int nx_pct = clamp_scale_pct((int)round((double)g_resize_start_sx + (dx / base_w) * 100.0));
+                w->scale_x_pct = nx_pct;
+            } else if (g_resize_mode == 3) {
+                // Bottom edge: stretch height only
+                int ny_pct = clamp_scale_pct((int)round((double)g_resize_start_sy + (dy / base_h) * 100.0));
+                w->scale_y_pct = ny_pct;
+            } else {
+                // Bottom-right corner: uniform scale preserving current aspect ratio
+                double start_bw = base_w * ((double)g_resize_start_sx / 100.0);
+                double start_bh = base_h * ((double)g_resize_start_sy / 100.0);
+                double rx = (start_bw + dx) / fmax(1.0, start_bw);
+                double ry = (start_bh + dy) / fmax(1.0, start_bh);
+                double ratio = (fabs(rx - 1.0) >= fabs(ry - 1.0)) ? rx : ry;
+                if (ratio < 0.1) ratio = 0.1;
+                double max_r = fmin(400.0 / fmax(1.0, (double)g_resize_start_sx),
+                                    400.0 / fmax(1.0, (double)g_resize_start_sy));
+                double min_r = fmax(50.0 / fmax(1.0, (double)g_resize_start_sx),
+                                    50.0 / fmax(1.0, (double)g_resize_start_sy));
+                if (ratio > max_r) ratio = max_r;
+                if (ratio < min_r) ratio = min_r;
+                w->scale_x_pct = clamp_scale_pct((int)round((double)g_resize_start_sx * ratio));
+                w->scale_y_pct = clamp_scale_pct((int)round((double)g_resize_start_sy * ratio));
+            }
+            w->scale_pct = clamp_scale_pct((w->scale_x_pct + w->scale_y_pct) / 2);
+            // Keep top-left screen position pinned regardless of anchor
+            set_anchor_pos_from_topleft(w, g_resize_pin_x, g_resize_pin_y);
+            g_dirty = 1;
+            g_input_dirty = 1;
+            return;
+        }
         double nx = g_ptr_x - g_drag_off_x;
         double ny = g_ptr_y - g_drag_off_y;
         // Snap to 16px grid
         nx = round(nx / SNAP_GRID) * SNAP_GRID;
         ny = round(ny / SNAP_GRID) * SNAP_GRID;
-        // Store back relative to widget anchor
-        if (strcmp(w->anchor, "top_right") == 0) {
-            w->x = (int)round((double)g_win_w - w->box_w - nx);
-        } else if (strcmp(w->anchor, "bottom_left") == 0) {
-            w->x = (int)round(nx);
-            w->y = (int)round((double)g_win_h - w->box_h - ny);
-        } else if (strcmp(w->anchor, "bottom_right") == 0) {
-            w->x = (int)round((double)g_win_w - w->box_w - nx);
-            w->y = (int)round((double)g_win_h - w->box_h - ny);
-        } else if (strcmp(w->anchor, "center") == 0) {
-            w->x = (int)round(nx - ((double)g_win_w - w->box_w) * 0.5);
-            w->y = (int)round(ny - ((double)g_win_h - w->box_h) * 0.5);
-        } else {
-            w->x = (int)round(nx);
-            w->y = (int)round(ny);
-        }
-        if (strcmp(w->anchor, "bottom_left") != 0 && strcmp(w->anchor, "bottom_right") != 0 &&
-            strcmp(w->anchor, "center") != 0) {
-            w->y = (int)round(ny);
-        }
+        set_anchor_pos_from_topleft(w, nx, ny);
         g_dirty = 1;
         g_input_dirty = 1;
     }
 }
 static void ptr_button(void *d, struct wl_pointer *p, uint32_t s, uint32_t t, uint32_t btn, uint32_t state) {
     (void)d; (void)p; (void)s; (void)t;
-    if (btn != BTN_LEFT || !g_edit_mode) return;
+    if (btn != BTN_LEFT) return;
+
+    // Normal mode: dispatch clickable widget buttons / progress seek bars (MPRIS)
+    if (!g_edit_mode) {
+        if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
+            for (int i = g_num_widgets - 1; i >= 0; i--) {
+                WidgetInst *w = &g_widgets[i];
+                if (!w->loaded || w->click_through) continue;
+                for (int j = w->skin.num_meters - 1; j >= 0; j--) {
+                    RmMeter *mt = &w->skin.meters[j];
+                    if (mt->action_kind > 0 &&
+                        g_ptr_x >= mt->hit_x && g_ptr_x <= mt->hit_x + mt->hit_w &&
+                        g_ptr_y >= mt->hit_y && g_ptr_y <= mt->hit_y + mt->hit_h) {
+                        double frac = (mt->hit_w > 1.0) ? ((g_ptr_x - mt->hit_x) / mt->hit_w) : 0.0;
+                        mpris_action(mt->action_kind, frac);
+                        return;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
         for (int i = g_num_widgets - 1; i >= 0; i--) {
             WidgetInst *w = &g_widgets[i];
             if (!w->loaded) continue;
-            if (g_ptr_x >= w->box_x - 6 && g_ptr_x <= w->box_x + w->box_w + 6 &&
-                g_ptr_y >= w->box_y - 24 && g_ptr_y <= w->box_y + w->box_h + 6) {
+            // 1. Bottom-right uniform resize handle
+            double hx = w->box_x + w->box_w - 8;
+            double hy = w->box_y + w->box_h - 8;
+            // 2. Right-edge width stretch handle
+            double rx = w->box_x + w->box_w - 6;
+            double ry = w->box_y + w->box_h * 0.5 - 16;
+            // 3. Bottom-edge height stretch handle
+            double bx_h = w->box_x + w->box_w * 0.5 - 16;
+            double by_h = w->box_y + w->box_h - 6;
+            int mode = -1;
+            if (g_ptr_x >= hx && g_ptr_x <= hx + 22 && g_ptr_y >= hy && g_ptr_y <= hy + 22) {
+                mode = 1;
+            } else if (g_ptr_x >= rx && g_ptr_x <= rx + 18 && g_ptr_y >= ry && g_ptr_y <= ry + 32) {
+                mode = 2;
+            } else if (g_ptr_x >= bx_h && g_ptr_x <= bx_h + 32 && g_ptr_y >= by_h && g_ptr_y <= by_h + 18) {
+                mode = 3;
+            } else if (g_ptr_x >= w->box_x - 6 && g_ptr_x <= w->box_x + w->box_w + 6 &&
+                       g_ptr_y >= w->box_y - 24 && g_ptr_y <= w->box_y + w->box_h + 6) {
+                mode = 0;
+            }
+            if (mode >= 0) {
                 g_drag_idx = i;
-                g_drag_off_x = g_ptr_x - w->box_x;
-                g_drag_off_y = g_ptr_y - w->box_y;
+                g_resize_mode = mode;
+                if (mode > 0) {
+                    g_resize_start_x = g_ptr_x;
+                    g_resize_start_y = g_ptr_y;
+                    g_resize_pin_x = w->box_x;
+                    g_resize_pin_y = w->box_y;
+                    g_resize_start_sx = w->scale_x_pct > 0 ? w->scale_x_pct : w->scale_pct;
+                    g_resize_start_sy = w->scale_y_pct > 0 ? w->scale_y_pct : w->scale_pct;
+                } else {
+                    g_drag_off_x = g_ptr_x - w->box_x;
+                    g_drag_off_y = g_ptr_y - w->box_y;
+                }
                 g_dirty = 1;
                 break;
             }
         }
     } else if (g_drag_idx >= 0) {
         g_drag_idx = -1;
+        g_resize_mode = 0;
         save_conf();
         g_dirty = 1;
         g_input_dirty = 1;
     }
 }
 static void ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t a, wl_fixed_t v) {
-    (void)d; (void)p; (void)t; (void)a; (void)v;
+    (void)d; (void)p; (void)t;
+    if (!g_edit_mode || a != WL_POINTER_AXIS_VERTICAL_SCROLL) return;
+    double dv = wl_fixed_to_double(v);
+    int step = dv < 0 ? 5 : -5;
+    for (int i = g_num_widgets - 1; i >= 0; i--) {
+        WidgetInst *w = &g_widgets[i];
+        if (!w->loaded) continue;
+        if (g_ptr_x >= w->box_x - 6 && g_ptr_x <= w->box_x + w->box_w + 6 &&
+            g_ptr_y >= w->box_y - 24 && g_ptr_y <= w->box_y + w->box_h + 6) {
+            double pin_x = w->box_x;
+            double pin_y = w->box_y;
+            int cur_x = w->scale_x_pct > 0 ? w->scale_x_pct : w->scale_pct;
+            int cur_y = w->scale_y_pct > 0 ? w->scale_y_pct : w->scale_pct;
+            w->scale_x_pct = clamp_scale_pct(cur_x + step);
+            w->scale_y_pct = clamp_scale_pct(cur_y + step);
+            w->scale_pct = clamp_scale_pct((w->scale_x_pct + w->scale_y_pct) / 2);
+            set_anchor_pos_from_topleft(w, pin_x, pin_y);
+            save_conf();
+            g_dirty = 1;
+            g_input_dirty = 1;
+            break;
+        }
+    }
 }
 static const struct wl_pointer_listener g_ptr_l = {
     .enter = ptr_enter, .leave = ptr_leave, .motion = ptr_motion,
@@ -1328,7 +1646,119 @@ static void check_mtime_reload(void) {
     }
 }
 
-int main(void) {
+// ---------------------------------------------------------------------------
+// Headless transparent PNG preview mode (--preview <skin.ini> <out.png>)
+// ---------------------------------------------------------------------------
+static int render_skin_preview(const char *ini_path, const char *out_path) {
+    RmMetrics sm;
+    memset(&sm, 0, sizeof(sm));
+    sm.cpu_total = 38.0;
+    sm.num_cores = 4;
+    sm.cpu_cores[0] = 44.0;
+    sm.cpu_cores[1] = 28.0;
+    sm.cpu_cores[2] = 52.0;
+    sm.cpu_cores[3] = 26.0;
+    sm.ram_used_bytes = 8.4 * 1024.0 * 1024.0 * 1024.0;
+    sm.ram_total_bytes = 16.0 * 1024.0 * 1024.0 * 1024.0;
+    sm.swap_used_bytes = 0.6 * 1024.0 * 1024.0 * 1024.0;
+    sm.swap_total_bytes = 4.0 * 1024.0 * 1024.0 * 1024.0;
+    sm.uptime_sec = 3.0 * 3600.0 + 42.0 * 60.0;
+    sm.net_in_bps = 12.4 * 1024.0 * 1024.0;
+    sm.net_out_bps = 2.1 * 1024.0 * 1024.0;
+    sm.battery_pct = 82.0;
+    sm.battery_present = 1;
+    sm.ac_online = 1;
+    sm.has_media = 1;
+    copy_cstr(sm.media_title, sizeof(sm.media_title), "Night Drive");
+    copy_cstr(sm.media_artist, sizeof(sm.media_artist), "Purrallax Audio");
+    copy_cstr(sm.media_album, sizeof(sm.media_album), "Studio");
+    copy_cstr(sm.media_status, sizeof(sm.media_status), "Playing");
+    sm.media_pos_sec = 124.0;
+    sm.media_len_sec = 212.0;
+    sm.media_progress = 124.0 / 212.0;
+
+    WidgetInst w;
+    memset(&w, 0, sizeof(w));
+    w.enabled = 1;
+    w.opacity_pct = 100;
+    w.scale_pct = 100;
+    w.scale_x_pct = 100;
+    w.scale_y_pct = 100;
+    copy_cstr(w.anchor, sizeof(w.anchor), "top_left");
+    copy_cstr(w.skin_path, sizeof(w.skin_path), ini_path);
+
+    if (rm_load_skin(ini_path, 1920, 1080, &w.skin) != 0) {
+        fprintf(stderr, "purrallax-widgets: failed to load skin %s\n", ini_path);
+        return 1;
+    }
+    rm_update_skin(&w.skin, &sm, 1920, 1080);
+
+    // Seed gentle sample wave into any histogram meters so previews look alive
+    for (int i = 0; i < w.skin.num_meters; i++) {
+        RmMeter *mt = &w.skin.meters[i];
+        if (mt->kind == RM_T_HISTOGRAM && mt->hist_count < 2) {
+            int n = 28;
+            for (int k = 0; k < n; k++) {
+                double v = 0.25 + 0.35 * sin((double)k * 0.42) + 0.18 * sin((double)k * 1.1);
+                if (v < 0.08) v = 0.08;
+                if (v > 0.92) v = 0.92;
+                mt->hist[mt->hist_head] = v;
+                mt->hist_head = (mt->hist_head + 1) % RM_HIST_LEN;
+                if (mt->hist_count < RM_HIST_LEN) mt->hist_count++;
+            }
+        }
+    }
+
+    // Measure tight bounds using a 1x1 recording/scratch surface
+    cairo_surface_t *meas = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 4, 4);
+    cairo_t *mcr = cairo_create(meas);
+    layout_and_draw_skin(mcr, &w, 0);
+    cairo_destroy(mcr);
+    cairo_surface_destroy(meas);
+
+    double pad = 16.0;
+    double raw_w = fmax(64.0, (g_bbox_max_x - g_bbox_min_x) + pad * 2.0);
+    double raw_h = fmax(32.0, (g_bbox_max_y - g_bbox_min_y) + pad * 2.0);
+    double ox = pad - g_bbox_min_x;
+    double oy = pad - g_bbox_min_y;
+
+    // Fit oversized skins cleanly within 960x640 max preview size
+    double fit = 1.0;
+    if (raw_w > 960.0) fit = fmin(fit, 960.0 / raw_w);
+    if (raw_h > 640.0) fit = fmin(fit, 640.0 / raw_h);
+    int out_w = (int)ceil(raw_w * fit);
+    int out_h = (int)ceil(raw_h * fit);
+    if (out_w < 32) out_w = 32;
+    if (out_h < 24) out_h = 24;
+
+    cairo_surface_t *cs = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, out_w, out_h);
+    cairo_t *cr = cairo_create(cs);
+    cairo_font_options_t *fopts = cairo_font_options_create();
+    cairo_font_options_set_antialias(fopts, CAIRO_ANTIALIAS_GRAY);
+    cairo_set_font_options(cr, fopts);
+    cairo_font_options_destroy(fopts);
+    cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+    cairo_paint(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+    cairo_scale(cr, fit, fit);
+    cairo_translate(cr, ox, oy);
+    layout_and_draw_skin(cr, &w, 1);
+    cairo_destroy(cr);
+
+    cairo_status_t st = cairo_surface_write_to_png(cs, out_path);
+    cairo_surface_destroy(cs);
+    if (st != CAIRO_STATUS_SUCCESS) {
+        fprintf(stderr, "purrallax-widgets: failed to write preview %s (%s)\n",
+                out_path, cairo_status_to_string(st));
+        return 2;
+    }
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc >= 4 && strcmp(argv[1], "--preview") == 0) {
+        return render_skin_preview(argv[2], argv[3]);
+    }
     signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
     signal(SIGPIPE, SIG_IGN);

@@ -385,6 +385,45 @@ entry.purr-input:focus {
     border-color: #e5e1e4;
 }
 
+.purr-checker {
+    background-color: #141417;
+    background-image:
+        linear-gradient(45deg, #1f1f24 25%, transparent 25%),
+        linear-gradient(-45deg, #1f1f24 25%, transparent 25%),
+        linear-gradient(45deg, transparent 75%, #1f1f24 75%),
+        linear-gradient(-45deg, transparent 75%, #1f1f24 75%);
+    background-size: 16px 16px;
+    background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+    border-radius: 7px;
+    border: 1px solid #26262b;
+}
+
+.purr-w-grid-card {
+    background-color: #1b1b1d;
+    border: 1px solid #2a2a2c;
+    border-radius: 10px;
+    transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.purr-w-grid-card:hover {
+    background-color: #222226;
+    border-color: #444749;
+}
+
+.purr-w-grid-card.selected {
+    border-color: #e5e1e4;
+    background-color: #202024;
+}
+
+.purr-w-ratio-pill {
+    background-color: #232328;
+    color: #c4c7c9;
+    border-radius: 5px;
+    padding: 2px 7px;
+    font-size: 11px;
+    font-weight: 500;
+}
+
 button.purr-row-hit,
 button.purr-row-hit:hover,
 button.purr-row-hit:active,
