@@ -53,6 +53,8 @@ jobs:
             clang pkg-config wayland-protocols dpkg-dev \
             libwayland-dev libegl-dev libgles-dev \
             libva-dev libdrm-dev libx11-dev libxrandr-dev \
+            libcairo2-dev libpango1.0-dev libglib2.0-dev \
+            cmake ninja-build qt6-base-dev qt6-declarative-dev \
             libavformat-dev libavcodec-dev libavutil-dev libswscale-dev
 
       - name: Install Blood 0.0.27
