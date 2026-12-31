@@ -55,7 +55,10 @@ import java.net.URL
 import java.security.MessageDigest
 import java.util.concurrent.Executors
 
-/** Native Android UI matching Purrallax desktop Studio (zero Compose/WebView). */
+/**
+ * Native Android UI for Purrallax — clean dark editorial surfaces inspired by
+ * macOS/iOS liquid glass and Purrallax Desktop Studio (zero Compose/WebView).
+ */
 class MainActivity : Activity() {
     private val io = Executors.newFixedThreadPool(3)
     private val ui = Handler(Looper.getMainLooper())
@@ -71,6 +74,7 @@ class MainActivity : Activity() {
     private lateinit var headerContainer: FrameLayout
     private lateinit var headerBlur: FrostedBlurView
     private lateinit var headerDivider: View
+    private lateinit var headerTitle: TextView
     private lateinit var headerAddBtn: TextView
     private lateinit var pillWrapper: FrameLayout
     private lateinit var pillBlur: FrostedBlurView
@@ -78,12 +82,14 @@ class MainActivity : Activity() {
     private lateinit var tabRow: LinearLayout
     private lateinit var navItems: Map<String, Pair<LinearLayout, Pair<NavIconView, TextView>>>
     private val tabKeys = listOf("library", "community", "settings")
+
     private var topInsetPx = 0
     private var bottomInsetPx = 0
     private var leftInsetPx = 0
     private var rightInsetPx = 0
     private var currentTab = "library"
     private var bubblePositioned = false
+
     private var selectedFile: File? = null
     private var heroVideoView: VideoView? = null
     private var pendingApplyUri: String? = null
@@ -104,7 +110,7 @@ class MainActivity : Activity() {
         val overlay = FrameLayout(this).apply { setBackgroundColor(BG) }
         val root = FrameLayout(this).apply { setBackgroundColor(BG) }
 
-        // Scrollable content fills behind BOTH the frosted header and floating pill navbar
+        // Full-bleed scrollable layer sits underneath BOTH frosted header & floating pill navbar
         scroll = ScrollView(this).apply {
             isFillViewport = true
             isVerticalScrollBarEnabled = false
@@ -113,14 +119,14 @@ class MainActivity : Activity() {
         }
         content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(74), dp(16), dp(112))
+            setPadding(dp(18), dp(80), dp(18), dp(112))
         }
         scroll.addView(content)
         root.addView(scroll, FrameLayout.LayoutParams(MATCH, MATCH))
 
-        // Top header with scroll-triggered frosted blur backdrop
+        // Top editorial header with scroll-triggered real frosted blur
         headerContainer = FrameLayout(this)
-        headerBlur = FrostedBlurView(this, scroll, Color.parseColor("#A6131315")).apply {
+        headerBlur = FrostedBlurView(this, scroll, Color.parseColor("#BA111113")).apply {
             alpha = 0f
         }
         headerContainer.addView(headerBlur, FrameLayout.LayoutParams(MATCH, MATCH))
@@ -128,79 +134,81 @@ class MainActivity : Activity() {
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(18), dp(12), dp(18), dp(12))
+            setPadding(dp(18), dp(12), dp(18), dp(10))
+
             addView(ImageView(this@MainActivity).apply {
                 setImageResource(R.mipmap.ic_launcher)
+                clipToOutline = true
+                outlineProvider = roundRectProvider(7f)
                 layoutParams = LinearLayout.LayoutParams(dp(26), dp(26)).apply { rightMargin = dp(10) }
             })
-            addView(LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.VERTICAL
+
+            headerTitle = TextView(this@MainActivity).apply {
+                text = "Library"
+                textSize = 21f
+                letterSpacing = -0.025f
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                setTextColor(WHITE)
                 layoutParams = LinearLayout.LayoutParams(0, WRAP, 1f)
-                addView(TextView(this@MainActivity).apply {
-                    text = "Purrallax"
-                    textSize = 15f
-                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                    setTextColor(FG)
-                })
-                addView(TextView(this@MainActivity).apply {
-                    text = "Wallpaper Studio"
-                    textSize = 11f
-                    setTextColor(MUTED)
-                })
-            })
-            headerAddBtn = addButton("+ Add") {
-                startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                    addCategory(Intent.CATEGORY_OPENABLE)
-                    type = "video/*"
-                }, REQ_PICK_VIDEO)
+            }
+            addView(headerTitle)
+
+            headerAddBtn = TextView(this@MainActivity).apply {
+                text = "+ Add"
+                textSize = 12.5f
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                setTextColor(FG)
+                background = rounded(Color.parseColor("#1FFFFFFF"), 999)
+                setPadding(dp(14), dp(7), dp(14), dp(7))
+                attachPressScale(this)
+                setOnClickListener { openVideoPicker() }
             }
             addView(headerAddBtn)
         }
         headerContainer.addView(header, FrameLayout.LayoutParams(MATCH, WRAP))
 
         headerDivider = View(this).apply {
-            setBackgroundColor(Color.parseColor("#24FFFFFF"))
+            setBackgroundColor(Color.parseColor("#1AFFFFFF"))
             alpha = 0f
         }
         headerContainer.addView(headerDivider, FrameLayout.LayoutParams(MATCH, 1, Gravity.BOTTOM))
         root.addView(headerContainer, FrameLayout.LayoutParams(MATCH, WRAP, Gravity.TOP))
 
-        // Floating frosted pill navbar with iOS liquid-glass sliding bubble indicator
+        // Floating frosted liquid-glass pill navbar (centered, compact, refined hairline)
         pillWrapper = FrameLayout(this).apply {
             clipToOutline = true
             outlineProvider = object : ViewOutlineProvider() {
                 override fun getOutline(view: View, outline: Outline) {
-                    val r = view.height / 2f
-                    outline.setRoundRect(0, 0, view.width, view.height, r)
+                    outline.setRoundRect(0, 0, view.width, view.height, view.height / 2f)
                 }
             }
-            elevation = dp(10).toFloat()
+            elevation = dp(14).toFloat()
         }
-        pillBlur = FrostedBlurView(this, scroll, Color.parseColor("#B81B1B1D"))
+        pillBlur = FrostedBlurView(this, scroll, Color.parseColor("#C218181B"))
         pillWrapper.addView(pillBlur, FrameLayout.LayoutParams(MATCH, MATCH))
 
-        // Subtle glass rim + top specular sheen
+        // Ultra-subtle specular glass rim (no thick boxy outline)
         pillWrapper.addView(View(this).apply {
             background = GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(Color.parseColor("#24FFFFFF"), Color.parseColor("#08FFFFFF"), Color.parseColor("#10000000")),
+                intArrayOf(Color.parseColor("#16FFFFFF"), Color.parseColor("#04FFFFFF"), Color.parseColor("#14000000")),
             ).apply {
                 cornerRadius = dp(999).toFloat()
-                setStroke(dp(1), Color.parseColor("#2EFFFFFF"))
+                setStroke(1.coerceAtLeast((resources.displayMetrics.density * 0.75f).toInt()), Color.parseColor("#24FFFFFF"))
             }
         }, FrameLayout.LayoutParams(MATCH, MATCH))
 
         val pillContent = FrameLayout(this).apply {
             setPadding(dp(5), dp(5), dp(5), dp(5))
         }
-        // Sliding liquid-glass bubble indicator behind active tab
+        // Sliding liquid-glass bubble indicator
         pillBubble = View(this).apply {
             background = GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(Color.parseColor("#38FFFFFF"), Color.parseColor("#22FFFFFF")),
+                intArrayOf(Color.parseColor("#2BFFFFFF"), Color.parseColor("#18FFFFFF")),
             ).apply {
                 cornerRadius = dp(999).toFloat()
-                setStroke(dp(1), Color.parseColor("#44FFFFFF"))
+                setStroke(1.coerceAtLeast((resources.displayMetrics.density * 0.6f).toInt()), Color.parseColor("#2EFFFFFF"))
             }
             visibility = View.INVISIBLE
         }
@@ -215,15 +223,15 @@ class MainActivity : Activity() {
             val icon = NavIconView(this, key)
             val tv = TextView(this).apply {
                 text = label
-                textSize = 10.5f
+                textSize = 10f
                 gravity = Gravity.CENTER
+                letterSpacing = 0.01f
                 typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
                 setPadding(0, dp(2), 0, 0)
             }
             val item = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
-                setPadding(dp(6), dp(8), dp(6), dp(8))
                 layoutParams = LinearLayout.LayoutParams(0, MATCH, 1f)
                 addView(icon, LinearLayout.LayoutParams(dp(18), dp(18)))
                 addView(tv, LinearLayout.LayoutParams(WRAP, WRAP))
@@ -236,23 +244,21 @@ class MainActivity : Activity() {
         pillContent.addView(tabRow, FrameLayout.LayoutParams(MATCH, MATCH))
         pillWrapper.addView(pillContent, FrameLayout.LayoutParams(MATCH, MATCH))
 
-        val pillLp = FrameLayout.LayoutParams(MATCH, dp(64), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
-            leftMargin = dp(20)
-            rightMargin = dp(20)
-            bottomMargin = dp(14)
+        val pillLp = FrameLayout.LayoutParams(dp(316), dp(58), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
+            bottomMargin = dp(16)
         }
         root.addView(pillWrapper, pillLp)
 
-        // Update frosted blur backdrops and header scroll frosting in real time
+        // Real-time frosted blur refresh on scroll
         scroll.setOnScrollChangeListener { _, _, scrollY, _, _ ->
-            val p = (scrollY.toFloat() / dp(36)).coerceIn(0f, 1f)
+            val p = (scrollY.toFloat() / dp(28)).coerceIn(0f, 1f)
             headerBlur.alpha = p
             headerDivider.alpha = p
             headerBlur.refresh()
             pillBlur.refresh()
         }
 
-        // Respect Android 15+ edge-to-edge status bar, display cutout, and gesture navigation bar
+        // Android 15+ edge-to-edge safe insets
         root.setOnApplyWindowInsetsListener { _, insets ->
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 val sys = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
@@ -270,11 +276,9 @@ class MainActivity : Activity() {
                 @Suppress("DEPRECATION")
                 rightInsetPx = insets.systemWindowInsetRight
             }
-            header.setPadding(dp(18) + leftInsetPx, dp(12) + topInsetPx, dp(18) + rightInsetPx, dp(12))
-            content.setPadding(dp(16) + leftInsetPx, topInsetPx + dp(70), dp(16) + rightInsetPx, bottomInsetPx + dp(104))
+            header.setPadding(dp(18) + leftInsetPx, dp(10) + topInsetPx, dp(18) + rightInsetPx, dp(10))
+            content.setPadding(dp(18) + leftInsetPx, topInsetPx + dp(64), dp(18) + rightInsetPx, bottomInsetPx + dp(100))
             val lp = pillWrapper.layoutParams as FrameLayout.LayoutParams
-            lp.leftMargin = dp(20) + leftInsetPx
-            lp.rightMargin = dp(20) + rightInsetPx
             lp.bottomMargin = dp(14) + bottomInsetPx
             pillWrapper.layoutParams = lp
             refreshBlurs()
@@ -283,7 +287,7 @@ class MainActivity : Activity() {
 
         overlay.addView(root, FrameLayout.LayoutParams(MATCH, MATCH))
 
-        // Animated logo splash overlay matching Linux PurrallaxLogoLoader (held for ~2 full wave cycles)
+        // Sleek centered splash with vsync-locked Purrallax logo animation (~2 wave cycles)
         val splash = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
@@ -296,6 +300,7 @@ class MainActivity : Activity() {
             addView(TextView(this@MainActivity).apply {
                 text = "Purrallax"
                 textSize = 16f
+                letterSpacing = -0.02f
                 gravity = Gravity.CENTER
                 typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
                 setTextColor(FG)
@@ -313,7 +318,7 @@ class MainActivity : Activity() {
                         loader.stop()
                         visibility = View.GONE
                     }.start()
-            }, 1080L)
+            }, 1050L)
         }
         overlay.addView(splash, FrameLayout.LayoutParams(MATCH, MATCH))
 
@@ -322,6 +327,13 @@ class MainActivity : Activity() {
         root.requestApplyInsets()
         syncAppliedStatus(showToast = false)
         switchTab("library")
+    }
+
+    private fun openVideoPicker() {
+        startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "video/*"
+        }, REQ_PICK_VIDEO)
     }
 
     private fun refreshBlurs() {
@@ -353,23 +365,22 @@ class MainActivity : Activity() {
                 pillBubble.animate().cancel()
                 val startX = pillBubble.translationX
                 pillBubble.animate()
-                    .scaleX(1.08f)
+                    .scaleX(1.07f)
                     .scaleY(0.93f)
-                    .setDuration(135L)
+                    .setDuration(130L)
                     .setInterpolator(DecelerateInterpolator())
                     .withEndAction {
                         pillBubble.animate()
                             .scaleX(1f)
                             .scaleY(1f)
-                            .setDuration(190L)
+                            .setDuration(185L)
                             .setInterpolator(OvershootInterpolator(1.25f))
                             .start()
                     }
                     .start()
-                // Smooth liquid-glass spring slide across tabs
                 ValueAnimator.ofFloat(startX, targetX).apply {
-                    duration = 300L
-                    interpolator = OvershootInterpolator(0.95f)
+                    duration = 290L
+                    interpolator = OvershootInterpolator(0.92f)
                     addUpdateListener { pillBubble.translationX = it.animatedValue as Float }
                     start()
                 }
@@ -453,6 +464,11 @@ class MainActivity : Activity() {
         stopHeroVideo()
         val firstBuild = !bubblePositioned
         currentTab = tab
+        headerTitle.text = when (tab) {
+            "library" -> "Library"
+            "community" -> "Community"
+            else -> "Settings"
+        }
         headerAddBtn.visibility = if (tab == "library") View.VISIBLE else View.GONE
         for ((k, pair) in navItems) {
             val active = k == tab
@@ -484,44 +500,49 @@ class MainActivity : Activity() {
         content.removeAllViews()
         val files = libraryFiles()
 
-        // Ensure a valid selection when Library is non-empty
         if (files.isEmpty()) {
             selectedFile = null
-        } else if (selectedFile == null || files.none { it.absolutePath == selectedFile?.absolutePath }) {
-            val applied = prefs.getString("applied_uri", null)
-            selectedFile = files.firstOrNull { Uri.fromFile(it).toString() == applied } ?: files.first()
-        }
-
-        if (files.isEmpty()) {
             val empty = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
                 layoutParams = LinearLayout.LayoutParams(MATCH, 0, 1f)
-                setPadding(dp(24), dp(48), dp(24), dp(48))
+                setPadding(dp(28), dp(24), dp(28), dp(64))
+
+                val mark = LogoLoaderView(this@MainActivity, dp(52), false).apply { alpha = 0.42f }
+                addView(mark, LinearLayout.LayoutParams(dp(52), dp(52)))
+
                 addView(TextView(this@MainActivity).apply {
-                    text = "No wallpapers yet"
-                    textSize = 15f
+                    text = "Your library is empty"
+                    textSize = 17f
+                    letterSpacing = -0.015f
+                    gravity = Gravity.CENTER
                     typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                    setTextColor(FG)
-                    gravity = Gravity.CENTER
-                })
+                    setTextColor(WHITE)
+                    setPadding(0, dp(14), 0, 0)
+                }, LinearLayout.LayoutParams(WRAP, WRAP))
+
                 addView(TextView(this@MainActivity).apply {
-                    text = "Tap + Add or download from Community."
+                    text = "Download wallpapers from Community\nor add a video from your device."
                     textSize = 13f
-                    setTextColor(MUTED)
+                    lineSpacingExtra(dp(3).toFloat())
                     gravity = Gravity.CENTER
-                    setPadding(0, dp(6), 0, dp(18))
-                })
-                addView(secondaryButton("Browse Community", 0f) { switchTab("community") }.apply {
-                    layoutParams = LinearLayout.LayoutParams(WRAP, dp(36))
-                    setPadding(dp(16), 0, dp(16), 0)
-                })
+                    setTextColor(MUTED)
+                    setPadding(0, dp(6), 0, dp(22))
+                }, LinearLayout.LayoutParams(WRAP, WRAP))
+
+                addView(primaryPillButton("Browse Community", heightDp = 42, horizontalPadDp = 24) {
+                    switchTab("community")
+                }, LinearLayout.LayoutParams(WRAP, dp(42)))
             }
             content.addView(empty)
             return
         }
 
-        // Selected Wallpaper Hero (mirrors Linux inspector & Stitch mobile mock — zero redundant Apply buttons)
+        if (selectedFile == null || files.none { it.absolutePath == selectedFile?.absolutePath }) {
+            val applied = prefs.getString("applied_uri", null)
+            selectedFile = files.firstOrNull { Uri.fromFile(it).toString() == applied } ?: files.first()
+        }
+
         val sel = selectedFile ?: files.first()
         val selUri = Uri.fromFile(sel).toString()
         val isServiceActive = isPurrallaxActive()
@@ -529,22 +550,21 @@ class MainActivity : Activity() {
         val isApplied = isServiceActive && appliedUri == selUri
         content.addView(buildHeroCard(sel, isApplied, isServiceActive))
 
-        // Library section header + 2-col aspect-accurate grid
         val hdr = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(18), 0, dp(10))
+            setPadding(dp(2), dp(22), dp(2), dp(10))
             addView(TextView(this@MainActivity).apply {
-                text = "Library"
+                text = "Saved"
                 textSize = 13f
                 typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                setTextColor(Color.parseColor("#c4c7c9"))
+                setTextColor(MUTED)
                 layoutParams = LinearLayout.LayoutParams(0, WRAP, 1f)
             })
             addView(TextView(this@MainActivity).apply {
-                text = if (files.size == 1) "1 item" else "${files.size} items"
+                text = if (files.size == 1) "1 wallpaper" else "${files.size} wallpapers"
                 textSize = 12f
-                setTextColor(MUTED)
+                setTextColor(MUTED_DIM)
             })
         }
         content.addView(hdr)
@@ -552,10 +572,10 @@ class MainActivity : Activity() {
         val portraitFiles = files.filter { isPortraitFile(it) }
         val landscapeFiles = files.filter { !isPortraitFile(it) }
         if (landscapeFiles.isNotEmpty() && portraitFiles.isNotEmpty()) {
-            content.addView(sectionLabel("Desktop"))
-            addLocalGrid(landscapeFiles, portrait = false)
-            content.addView(sectionLabel("Mobile"))
+            content.addView(sectionLabel("MOBILE"))
             addLocalGrid(portraitFiles, portrait = true)
+            content.addView(sectionLabel("DESKTOP"))
+            addLocalGrid(landscapeFiles, portrait = false)
         } else if (portraitFiles.isNotEmpty()) {
             addLocalGrid(portraitFiles, portrait = true)
         } else {
@@ -566,16 +586,17 @@ class MainActivity : Activity() {
     private fun buildHeroCard(file: File, isApplied: Boolean, isServiceActive: Boolean): View {
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = rounded(SURFACE, 8, BORDER)
-            setPadding(dp(14), dp(14), dp(14), dp(14))
+            background = rounded(SURFACE, 18)
+            setPadding(dp(12), dp(12), dp(12), dp(14))
         }
 
         val (vw, vh) = getVideoDimensions(file)
         val isPortrait = vh > vw
-        val boxH = if (isPortrait) dp(290) else dp(180)
+        val boxH = if (isPortrait) dp(300) else dp(188)
         val previewBox = FrameLayout(this).apply {
-            background = rounded(BG, 8, BORDER)
+            background = rounded(BG, 12)
             clipToOutline = true
+            outlineProvider = roundRectProvider(12f)
         }
         val thumb = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
@@ -598,7 +619,7 @@ class MainActivity : Activity() {
                     Gravity.CENTER,
                 )
                 start()
-                animate().alpha(1f).setDuration(180L).start()
+                animate().alpha(1f).setDuration(200L).start()
             }
             setOnErrorListener { _, _, _ -> true }
         }
@@ -606,45 +627,60 @@ class MainActivity : Activity() {
         previewBox.addView(thumb)
         previewBox.addView(video)
         loadLocalThumb(file, thumb)
+
+        // Subtle live status pill inside hero top-left
+        val statusText = when {
+            isApplied -> "Active"
+            isServiceActive -> "Preview"
+            else -> "Not set"
+        }
+        previewBox.addView(TextView(this).apply {
+            text = statusText
+            textSize = 11f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextColor(if (isApplied) BG else FG)
+            background = rounded(if (isApplied) WHITE else Color.parseColor("#B018181B"), 999)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            layoutParams = FrameLayout.LayoutParams(WRAP, WRAP, Gravity.TOP or Gravity.START).apply {
+                leftMargin = dp(10)
+                topMargin = dp(10)
+            }
+        })
         card.addView(previewBox, LinearLayout.LayoutParams(MATCH, boxH).apply { bottomMargin = dp(12) })
 
-        // Title + real status line
-        card.addView(TextView(this).apply {
-            text = file.nameWithoutExtension
-            textSize = 15f
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setTextColor(FG)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        })
-        val statusText = when {
-            isApplied -> "Video · Active on home screen"
-            isServiceActive -> "Video · Not applied"
-            else -> "Video · Live wallpaper not set"
+        val metaRow = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(4), 0, dp(4), dp(12))
+            addView(TextView(this@MainActivity).apply {
+                text = prettyTitle(file.nameWithoutExtension)
+                textSize = 16f
+                letterSpacing = -0.015f
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                setTextColor(WHITE)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            })
+            addView(TextView(this@MainActivity).apply {
+                text = "${vw}×${vh} · Video"
+                textSize = 12f
+                setTextColor(MUTED)
+                setPadding(0, dp(2), 0, 0)
+            })
         }
-        card.addView(TextView(this).apply {
-            text = statusText
-            textSize = 12f
-            setTextColor(if (isApplied) FG else MUTED)
-            setPadding(0, dp(2), 0, dp(12))
-        })
+        card.addView(metaRow)
 
-        // Single primary Apply / Applied button + subtle Remove
         val actions = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            addView(primaryButton(if (isApplied) "Applied" else "Apply", 1f, enabled = !isApplied) {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(primaryButton(if (isApplied) "Applied" else "Set wallpaper", 1f, enabled = !isApplied) {
                 applyWallpaperUri(Uri.fromFile(file).toString())
             })
             addView(View(this@MainActivity).apply { layoutParams = LinearLayout.LayoutParams(dp(8), 1) })
-            addView(dangerButton("Remove") {
+            addView(softButton("Remove", 0f, heightDp = 42, horizontalPadDp = 16) {
                 val removedUri = Uri.fromFile(file).toString()
                 file.delete()
-                if (prefs.getString("video_uri", null) == removedUri) {
-                    prefs.edit().remove("video_uri").apply()
-                }
-                if (prefs.getString("applied_uri", null) == removedUri) {
-                    prefs.edit().remove("applied_uri").apply()
-                }
+                if (prefs.getString("video_uri", null) == removedUri) prefs.edit().remove("video_uri").apply()
+                if (prefs.getString("applied_uri", null) == removedUri) prefs.edit().remove("applied_uri").apply()
                 selectedFile = null
                 renderLibrary()
                 Toast.makeText(this@MainActivity, "Removed", Toast.LENGTH_SHORT).show()
@@ -654,13 +690,23 @@ class MainActivity : Activity() {
         return card
     }
 
+    private fun prettyTitle(raw: String): String {
+        return raw.replace(Regex("-[0-9a-f]{8}$"), "")
+            .replace('-', ' ')
+            .replace('_', ' ')
+            .split(' ')
+            .filter { it.isNotBlank() }
+            .joinToString(" ") { w -> w.replaceFirstChar { it.uppercase() } }
+            .ifBlank { raw }
+    }
+
     private fun addLocalGrid(files: List<File>, portrait: Boolean) {
-        val thumbH = if (portrait) dp(250) else dp(112)
+        val thumbH = if (portrait) dp(248) else dp(112)
         val grid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         files.chunked(2).forEach { pair ->
             val r = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
-                layoutParams = LinearLayout.LayoutParams(MATCH, WRAP).apply { bottomMargin = dp(14) }
+                layoutParams = LinearLayout.LayoutParams(MATCH, WRAP).apply { bottomMargin = dp(16) }
             }
             for (col in 0..1) {
                 if (col == 1) r.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(12), 1) })
@@ -682,31 +728,42 @@ class MainActivity : Activity() {
             setOnClickListener {
                 selectedFile = file
                 renderLibrary()
+                scroll.smoothScrollTo(0, 0)
             }
         }
         val frame = FrameLayout(this).apply {
-            background = rounded(CARD, 8, if (isSel) FG else BORDER)
+            background = if (isSel) rounded(CARD, 14, WHITE) else rounded(CARD, 14)
             clipToOutline = true
+            outlineProvider = roundRectProvider(14f)
         }
         val img = ImageView(this).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
             layoutParams = FrameLayout.LayoutParams(MATCH, thumbH)
         }
         frame.addView(img)
+        if (isApplied) {
+            frame.addView(TextView(this).apply {
+                text = "Active"
+                textSize = 10f
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                setTextColor(BG)
+                background = rounded(WHITE, 999)
+                setPadding(dp(8), dp(3), dp(8), dp(3))
+                layoutParams = FrameLayout.LayoutParams(WRAP, WRAP, Gravity.TOP or Gravity.START).apply {
+                    leftMargin = dp(8)
+                    topMargin = dp(8)
+                }
+            })
+        }
         card.addView(frame, LinearLayout.LayoutParams(MATCH, thumbH))
         card.addView(TextView(this).apply {
-            text = file.nameWithoutExtension
+            text = prettyTitle(file.nameWithoutExtension)
             setTextColor(FG)
             textSize = 13f
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            setPadding(0, dp(6), 0, 0)
-        })
-        card.addView(TextView(this).apply {
-            text = if (isApplied) "Active" else "Video"
-            setTextColor(if (isApplied) FG else MUTED)
-            textSize = 11f
+            setPadding(dp(2), dp(7), dp(2), 0)
         })
         loadLocalThumb(file, img)
         return card
@@ -718,8 +775,8 @@ class MainActivity : Activity() {
         val dims = try {
             val r = MediaMetadataRetriever()
             r.setDataSource(file.absolutePath)
-            var w = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 720
-            var h = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 1280
+            val w = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 720
+            val h = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 1280
             val rot = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
             r.release()
             if (rot == 90 || rot == 270) h to w else w to h
@@ -750,7 +807,10 @@ class MainActivity : Activity() {
             }
             if (bmp != null) {
                 thumbCache[key] = bmp
-                ui.post { img.setImageBitmap(bmp) }
+                ui.post {
+                    img.setImageBitmap(bmp)
+                    refreshBlurs()
+                }
             }
         }
     }
@@ -778,41 +838,50 @@ class MainActivity : Activity() {
         } catch (_: Exception) {
             awaitingPickerResult = false
             pendingApplyUri = null
-            Toast.makeText(this, "Live wallpaper picker unavailable on this device", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Live wallpaper picker unavailable", Toast.LENGTH_SHORT).show()
         }
     }
 
     private fun renderCommunity() {
-        val search = EditText(this).apply {
-            hint = "Search wallpapers"
-            setHintTextColor(MUTED)
-            setTextColor(FG)
-            textSize = 13f
-            setSingleLine(true)
-            setText(commQuery)
-            background = rounded(SURFACE, 6, BORDER)
-            setPadding(dp(12), dp(9), dp(12), dp(9))
-            layoutParams = LinearLayout.LayoutParams(MATCH, WRAP).apply { bottomMargin = dp(10) }
-            addTextChangedListener(object : TextWatcher {
-                override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
-                override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
-                override fun afterTextChanged(s: Editable?) {
-                    commQuery = s?.toString()?.trim().orEmpty()
-                    applyCommunityView()
-                }
+        // Borderless modern pill search input with vector magnifier
+        val searchWrap = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = rounded(SURFACE, 999)
+            setPadding(dp(14), dp(0), dp(14), dp(0))
+            layoutParams = LinearLayout.LayoutParams(MATCH, dp(42)).apply { bottomMargin = dp(12) }
+            addView(SearchIconView(this@MainActivity), LinearLayout.LayoutParams(dp(16), dp(16)).apply { rightMargin = dp(10) })
+            addView(EditText(this@MainActivity).apply {
+                hint = "Search wallpapers"
+                setHintTextColor(MUTED_DIM)
+                setTextColor(WHITE)
+                textSize = 13.5f
+                setSingleLine(true)
+                background = null
+                setText(commQuery)
+                layoutParams = LinearLayout.LayoutParams(0, MATCH, 1f)
+                addTextChangedListener(object : TextWatcher {
+                    override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                    override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                    override fun afterTextChanged(s: Editable?) {
+                        commQuery = s?.toString()?.trim().orEmpty()
+                        applyCommunityView()
+                    }
+                })
             })
         }
-        content.addView(search)
+        content.addView(searchWrap)
 
+        // Clean borderless segmented filter row
         val filters = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(MATCH, WRAP).apply { bottomMargin = dp(12) }
+            layoutParams = LinearLayout.LayoutParams(MATCH, WRAP).apply { bottomMargin = dp(14) }
         }
         filters.addView(
             segmented(listOf("All" to "all", "Video" to "video", "Static" to "static"), commKind) {
                 commKind = it; applyCommunityView()
             },
-            LinearLayout.LayoutParams(0, WRAP, 1f).apply { rightMargin = dp(8) },
+            LinearLayout.LayoutParams(0, WRAP, 1.15f).apply { rightMargin = dp(8) },
         )
         filters.addView(
             segmented(listOf("Mobile" to "mobile", "All sizes" to "all"), commCompat) {
@@ -825,7 +894,7 @@ class MainActivity : Activity() {
         val loader = LogoLoaderView(this, dp(48), true).apply {
             layoutParams = LinearLayout.LayoutParams(dp(48), dp(48)).apply {
                 gravity = Gravity.CENTER_HORIZONTAL
-                topMargin = dp(36)
+                topMargin = dp(48)
             }
         }
         commLoader = loader
@@ -854,7 +923,7 @@ class MainActivity : Activity() {
             io.execute {
                 try {
                     val items = community.list()
-                    val waitMs = (600L - (System.currentTimeMillis() - fetchStart)).coerceAtLeast(0L)
+                    val waitMs = (560L - (System.currentTimeMillis() - fetchStart)).coerceAtLeast(0L)
                     ui.postDelayed({
                         if (currentTab != "community") return@postDelayed
                         commRaw = items
@@ -868,7 +937,7 @@ class MainActivity : Activity() {
                         if (currentTab != "community") return@post
                         loader.stop()
                         loader.visibility = View.GONE
-                        status.text = "Feed unreachable: ${e.message}"
+                        status.text = "Could not load feed: ${e.message}"
                     }
                 }
             }
@@ -903,28 +972,119 @@ class MainActivity : Activity() {
         val desktopItems = filtered.filter { it.aspect != "portrait" }
         val showHeaders = mobileItems.isNotEmpty() && desktopItems.isNotEmpty()
 
-        fun addGroup(label: String, list: List<CommunityWallpaper>, portrait: Boolean) {
-            if (list.isEmpty()) return
-            if (showHeaders) holder.addView(sectionLabel(label))
-            list.chunked(2).forEach { pair ->
-                val r = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    layoutParams = LinearLayout.LayoutParams(MATCH, WRAP).apply { bottomMargin = dp(16) }
-                }
-                for (col in 0..1) {
-                    if (col == 1) r.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(12), 1) })
-                    if (col < pair.size) r.addView(buildCommCard(pair[col], upvoted, portrait))
-                    else r.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) })
-                }
-                holder.addView(r)
+        if (mobileItems.isNotEmpty()) {
+            if (showHeaders) holder.addView(sectionLabel("MOBILE"))
+            if (mobileItems.size == 1) {
+                // Featured split hero card eliminates dead empty right half when only 1 portrait item exists
+                holder.addView(buildFeaturedPortraitCard(mobileItems.first(), upvoted))
+            } else {
+                addCommGrid(holder, mobileItems, upvoted, portrait = true)
             }
         }
-        addGroup("Mobile", mobileItems, portrait = true)
-        addGroup("Desktop", desktopItems, portrait = false)
+        if (desktopItems.isNotEmpty()) {
+            if (showHeaders) holder.addView(sectionLabel("DESKTOP"))
+            addCommGrid(holder, desktopItems, upvoted, portrait = false)
+        }
+    }
+
+    private fun addCommGrid(holder: LinearLayout, list: List<CommunityWallpaper>, upvoted: Set<String>, portrait: Boolean) {
+        list.chunked(2).forEach { pair ->
+            val r = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(MATCH, WRAP).apply { bottomMargin = dp(18) }
+            }
+            for (col in 0..1) {
+                if (col == 1) r.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(12), 1) })
+                if (col < pair.size) r.addView(buildCommCard(pair[col], upvoted, portrait))
+                else r.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) })
+            }
+            holder.addView(r)
+        }
+    }
+
+    private fun buildFeaturedPortraitCard(item: CommunityWallpaper, upvoted: Set<String>): View {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = rounded(SURFACE, 18)
+            setPadding(dp(10), dp(10), dp(14), dp(10))
+            layoutParams = LinearLayout.LayoutParams(MATCH, WRAP).apply { bottomMargin = dp(16) }
+            attachPressScale(this)
+            setOnClickListener { showCommunityPreviewDialog(item) }
+        }
+
+        val frame = FrameLayout(this).apply {
+            background = rounded(CARD, 12)
+            clipToOutline = true
+            outlineProvider = roundRectProvider(12f)
+        }
+        val img = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            layoutParams = FrameLayout.LayoutParams(MATCH, MATCH)
+        }
+        frame.addView(img)
+        item.thumbUrl?.let { fetchBitmap(it, img) }
+        card.addView(frame, LinearLayout.LayoutParams(dp(122), dp(216)).apply { rightMargin = dp(14) })
+
+        val info = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, WRAP, 1f)
+
+            addView(TextView(this@MainActivity).apply {
+                text = "FEATURED MOBILE"
+                textSize = 10f
+                letterSpacing = 0.08f
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                setTextColor(MUTED_DIM)
+                setPadding(0, 0, 0, dp(6))
+            })
+            addView(TextView(this@MainActivity).apply {
+                text = item.title
+                textSize = 17f
+                letterSpacing = -0.02f
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                setTextColor(WHITE)
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+            })
+            val res = item.resLabel()
+            addView(TextView(this@MainActivity).apply {
+                text = "@${item.author}" + if (res.isNotEmpty()) "\n$res" else ""
+                textSize = 12f
+                lineSpacingExtra(dp(3).toFloat())
+                setTextColor(MUTED)
+                setPadding(0, dp(4), 0, dp(16))
+            })
+
+            val dlDone = isDownloaded(item)
+            val dlBusy = downloadingIds.contains(item.id)
+            val dlLabel = when {
+                dlBusy -> "Saving…"
+                dlDone -> "Downloaded"
+                else -> "Download"
+            }
+            addView(primaryButton(dlLabel, 0f, heightDp = 38, enabled = !dlDone && !dlBusy) {
+                downloadItem(item)
+            })
+
+            val votes = item.upvotes + if (upvoted.contains(item.id)) 1 else 0
+            val isUp = upvoted.contains(item.id)
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, dp(10), 0, 0)
+                addView(upvotePill(votes, isUp) { toggleUpvote(item.id) })
+                addView(View(this@MainActivity).apply { layoutParams = LinearLayout.LayoutParams(dp(8), 1) })
+                addView(softButton("Preview", 0f, heightDp = 30, textSizeSp = 11.5f, horizontalPadDp = 12) {
+                    showCommunityPreviewDialog(item)
+                })
+            })
+        }
+        card.addView(info)
+        return card
     }
 
     private fun buildCommCard(item: CommunityWallpaper, upvoted: Set<String>, portrait: Boolean): View {
-        val thumbH = if (portrait) dp(250) else dp(112)
+        val thumbH = if (portrait) dp(248) else dp(112)
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, WRAP, 1f)
@@ -932,26 +1092,46 @@ class MainActivity : Activity() {
             setOnClickListener { showCommunityPreviewDialog(item) }
         }
         val frame = FrameLayout(this).apply {
-            background = rounded(CARD, 8, BORDER)
+            background = rounded(CARD, 14)
             clipToOutline = true
+            outlineProvider = roundRectProvider(14f)
         }
         val img = ImageView(this).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
             layoutParams = FrameLayout.LayoutParams(MATCH, thumbH)
         }
         frame.addView(img)
+
+        // Subtle frosted upvote pill tucked neatly inside bottom-right of thumbnail (cuts action-row clutter!)
+        val votes = item.upvotes + if (upvoted.contains(item.id)) 1 else 0
+        val isUp = upvoted.contains(item.id)
+        frame.addView(TextView(this).apply {
+            text = "▲ $votes"
+            textSize = 10.5f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextColor(if (isUp) BG else WHITE)
+            background = rounded(if (isUp) WHITE else Color.parseColor("#9C141417"), 999)
+            setPadding(dp(8), dp(3), dp(8), dp(3))
+            layoutParams = FrameLayout.LayoutParams(WRAP, WRAP, Gravity.BOTTOM or Gravity.END).apply {
+                rightMargin = dp(8)
+                bottomMargin = dp(8)
+            }
+            setOnClickListener { toggleUpvote(item.id) }
+        })
+
         card.addView(frame, LinearLayout.LayoutParams(MATCH, thumbH))
         item.thumbUrl?.let { fetchBitmap(it, img) }
 
         val res = item.resLabel()
         card.addView(TextView(this).apply {
             text = item.title
-            setTextColor(FG)
-            textSize = 13f
+            setTextColor(WHITE)
+            textSize = 13.5f
+            letterSpacing = -0.01f
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            setPadding(0, dp(7), 0, 0)
+            setPadding(dp(2), dp(8), dp(2), 0)
         })
         card.addView(TextView(this).apply {
             text = "@${item.author}" + if (res.isNotEmpty()) " · $res" else ""
@@ -959,47 +1139,48 @@ class MainActivity : Activity() {
             textSize = 11f
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(2), dp(1), dp(2), dp(8))
         })
-        val votes = item.upvotes + if (upvoted.contains(item.id)) 1 else 0
+
         val dlDone = isDownloaded(item)
         val dlBusy = downloadingIds.contains(item.id)
-        val act = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(8), 0, 0)
-            val isUp = upvoted.contains(item.id)
-            addView(TextView(this@MainActivity).apply {
-                text = "▲ $votes"
-                textSize = 11f
-                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                setTextColor(if (isUp) WHITE else Color.parseColor("#b4b7ba"))
-                background = rounded(if (isUp) PILL else Color.TRANSPARENT, 6, if (isUp) FG else BORDER)
-                setPadding(dp(9), dp(6), dp(9), dp(6))
-                attachPressScale(this)
-                setOnClickListener { toggleUpvote(item.id) }
-            })
-            addView(View(this@MainActivity).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
-            val dlLabel = when {
-                dlBusy -> "Saving…"
-                dlDone -> "Downloaded"
-                else -> "Download"
-            }
-            addView(secondaryButton(dlLabel, 1f, heightDp = 29, textSizeSp = 11f, enabled = !dlDone && !dlBusy) {
-                downloadItem(item)
-            })
+        val dlLabel = when {
+            dlBusy -> "Saving…"
+            dlDone -> "Downloaded"
+            else -> "Download"
         }
-        card.addView(act)
+        card.addView(softButton(dlLabel, 0f, heightDp = 32, textSizeSp = 11.5f, enabled = !dlDone && !dlBusy) {
+            downloadItem(item)
+        })
         return card
+    }
+
+    private fun upvotePill(votes: Int, active: Boolean, onClick: () -> Unit) = TextView(this).apply {
+        text = "▲ $votes"
+        textSize = 11.5f
+        gravity = Gravity.CENTER
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        setTextColor(if (active) BG else FG)
+        background = rounded(if (active) WHITE else Color.parseColor("#252529"), 999)
+        setPadding(dp(12), dp(0), dp(12), dp(0))
+        layoutParams = LinearLayout.LayoutParams(WRAP, dp(30))
+        attachPressScale(this)
+        setOnClickListener { onClick() }
     }
 
     private fun showCommunityPreviewDialog(item: CommunityWallpaper) {
         val dlg = Dialog(this)
         dlg.requestWindowFeature(Window.FEATURE_NO_TITLE)
-        dlg.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+        dlg.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            setGravity(Gravity.BOTTOM)
+            setDimAmount(0.68f)
+        }
 
         val dm = resources.displayMetrics
         val iw = if (item.width > 0) item.width else if (item.aspect == "portrait") 720 else 1920
         val ih = if (item.height > 0) item.height else if (item.aspect == "portrait") 1280 else 1080
-        val maxW = (dm.widthPixels * 0.80f).toInt()
+        val maxW = (dm.widthPixels * 0.86f).toInt()
         val maxH = (dm.heightPixels * 0.56f).toInt()
         var pw = maxW
         var ph = (maxW * ih / iw)
@@ -1008,14 +1189,30 @@ class MainActivity : Activity() {
             pw = (maxH * iw / ih)
         }
 
-        val box = LinearLayout(this).apply {
+        val sheet = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = rounded(SURFACE, 10, BORDER)
-            setPadding(dp(16), dp(16), dp(16), dp(16))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#18181B"))
+                cornerRadii = floatArrayOf(
+                    dp(24).toFloat(), dp(24).toFloat(),
+                    dp(24).toFloat(), dp(24).toFloat(),
+                    0f, 0f, 0f, 0f,
+                )
+            }
+            setPadding(dp(18), dp(10), dp(18), dp(22) + bottomInsetPx)
+            addView(View(this@MainActivity).apply {
+                background = rounded(Color.parseColor("#38FFFFFF"), 999)
+                layoutParams = LinearLayout.LayoutParams(dp(36), dp(4)).apply {
+                    gravity = Gravity.CENTER_HORIZONTAL
+                    bottomMargin = dp(14)
+                }
+            })
         }
+
         val frame = FrameLayout(this).apply {
-            background = rounded(BG, 8, BORDER)
+            background = rounded(BG, 14)
             clipToOutline = true
+            outlineProvider = roundRectProvider(14f)
         }
         val img = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
@@ -1035,7 +1232,6 @@ class MainActivity : Activity() {
                 if (!animRunning || spriteFrames.isEmpty()) return
                 img.setImageBitmap(spriteFrames[animIdx % spriteFrames.size])
                 animIdx++
-                // Calm 650ms cadence only used as offline/codec fallback
                 ui.postDelayed(this, 650L)
             }
         }
@@ -1101,42 +1297,43 @@ class MainActivity : Activity() {
             try { videoView?.stopPlayback() } catch (_: Exception) {}
         }
 
-        box.addView(frame, LinearLayout.LayoutParams(pw, ph).apply {
+        sheet.addView(frame, LinearLayout.LayoutParams(pw, ph).apply {
             gravity = Gravity.CENTER_HORIZONTAL
-            bottomMargin = dp(12)
+            bottomMargin = dp(16)
         })
 
         val res = item.resLabel()
-        box.addView(TextView(this).apply {
+        sheet.addView(TextView(this).apply {
             text = item.title
-            setTextColor(FG)
-            textSize = 15f
+            setTextColor(WHITE)
+            textSize = 18f
+            letterSpacing = -0.02f
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         })
-        box.addView(TextView(this).apply {
+        sheet.addView(TextView(this).apply {
             text = "@${item.author} · ${item.kind.replaceFirstChar { it.uppercase() }}" + if (res.isNotEmpty()) " · $res" else ""
             setTextColor(MUTED)
-            textSize = 12f
-            setPadding(0, dp(2), 0, dp(12))
+            textSize = 12.5f
+            setPadding(0, dp(3), 0, dp(16))
         })
 
-        // Single primary action depending on downloaded state
         if (localFile.isFile) {
             val isApplied = isPurrallaxActive() && prefs.getString("applied_uri", null) == Uri.fromFile(localFile).toString()
-            box.addView(primaryButton(if (isApplied) "Applied" else "Apply", 0f, enabled = !isApplied) {
+            sheet.addView(primaryButton(if (isApplied) "Applied" else "Set wallpaper", 0f, heightDp = 46, enabled = !isApplied) {
                 selectedFile = localFile
                 dlg.dismiss()
                 applyWallpaperUri(Uri.fromFile(localFile).toString())
             })
         } else {
             val dlBusy = downloadingIds.contains(item.id)
-            box.addView(primaryButton(if (dlBusy) "Downloading…" else "Download", 0f, enabled = !dlBusy) {
+            sheet.addView(primaryButton(if (dlBusy) "Downloading…" else "Download to Library", 0f, heightDp = 46, enabled = !dlBusy) {
                 downloadItem(item)
                 dlg.dismiss()
             })
         }
 
-        dlg.setContentView(box)
+        dlg.setContentView(sheet, ViewGroup.LayoutParams(MATCH, WRAP))
+        dlg.window?.setLayout(MATCH, WRAP)
         dlg.show()
     }
 
@@ -1157,7 +1354,7 @@ class MainActivity : Activity() {
                     downloadingIds.remove(item.id)
                     if (selectedFile == null) selectedFile = f
                     if (currentTab == "community") applyCommunityView()
-                    Toast.makeText(this, "Saved ${item.title} to Library", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "Saved to Library", Toast.LENGTH_SHORT).show()
                 }
             } catch (e: Exception) {
                 ui.post {
@@ -1203,52 +1400,67 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun cacheSizeLabel(): String {
+        val bytes = cacheDir.listFiles()?.sumOf { it.length() } ?: 0L
+        return when {
+            bytes >= 1024 * 1024 -> "%.1f MB".format(bytes / (1024f * 1024f))
+            bytes >= 1024 -> "${bytes / 1024} KB"
+            else -> "0 KB"
+        }
+    }
+
     private fun renderSettings() {
-        content.addView(sectionLabel("Status"))
+        val active = isPurrallaxActive()
+
+        content.addView(sectionLabel("SERVICE"))
         val statusCard = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = rounded(SURFACE, 8, BORDER)
-            setPadding(dp(14), dp(12), dp(14), dp(12))
-            val active = isPurrallaxActive()
+            background = rounded(SURFACE, 16)
+            setPadding(dp(16), dp(14), dp(16), dp(14))
             addView(LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL
                 layoutParams = LinearLayout.LayoutParams(0, WRAP, 1f)
                 addView(TextView(this@MainActivity).apply {
-                    text = "Live wallpaper service"
-                    setTextColor(FG)
-                    textSize = 13f
+                    text = "Live wallpaper"
+                    setTextColor(WHITE)
+                    textSize = 14f
                     typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
                 })
                 addView(TextView(this@MainActivity).apply {
-                    text = if (active) "Active" else "Not set as active live wallpaper"
+                    text = if (active) "Running on home screen" else "Not set as active wallpaper"
                     setTextColor(MUTED)
                     textSize = 12f
+                    setPadding(0, dp(2), 0, 0)
                 })
             })
-            addView(View(this@MainActivity).apply {
-                background = rounded(if (active) WHITE else BORDER_STRONG, 99)
-                layoutParams = LinearLayout.LayoutParams(dp(8), dp(8))
+            addView(TextView(this@MainActivity).apply {
+                text = if (active) "Active" else "Off"
+                textSize = 11.5f
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                setTextColor(if (active) BG else MUTED)
+                background = rounded(if (active) WHITE else Color.parseColor("#252529"), 999)
+                setPadding(dp(11), dp(4), dp(11), dp(4))
             })
         }
         content.addView(statusCard)
 
-        content.addView(sectionLabel("Playback"))
+        content.addView(sectionLabel("PLAYBACK"))
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = rounded(SURFACE, 8, BORDER)
+            background = rounded(SURFACE, 16)
         }
         card.addView(toggleRow("Pause on battery saver", "pause_battery", true))
         card.addView(divider())
         val fpsRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(14), dp(12), dp(14), dp(12))
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(14), dp(16), dp(16))
             addView(TextView(this@MainActivity).apply {
                 text = "Frame rate cap"
-                setTextColor(FG)
-                textSize = 13f
-                layoutParams = LinearLayout.LayoutParams(0, WRAP, 1f)
+                setTextColor(WHITE)
+                textSize = 14f
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                setPadding(0, 0, 0, dp(10))
             })
             val cur = prefs.getString("fps_cap", "30") ?: "30"
             addView(segmented(listOf("24" to "24", "30" to "30", "60" to "60", "Auto" to "Auto"), cur) {
@@ -1258,11 +1470,41 @@ class MainActivity : Activity() {
         card.addView(fpsRow)
         content.addView(card)
 
-        content.addView(sectionLabel("Storage"))
-        content.addView(secondaryButton("Clear thumbnail cache", 0f) {
-            cacheDir.listFiles()?.forEach { it.delete() }
-            thumbCache.clear()
-            Toast.makeText(this, "Cache cleared", Toast.LENGTH_SHORT).show()
+        content.addView(sectionLabel("STORAGE"))
+        val sizeText = TextView(this).apply {
+            text = cacheSizeLabel()
+            textSize = 12.5f
+            setTextColor(MUTED)
+        }
+        val cacheRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = rounded(SURFACE, 16)
+            setPadding(dp(16), dp(15), dp(16), dp(15))
+            attachPressScale(this)
+            addView(TextView(this@MainActivity).apply {
+                text = "Clear thumbnail cache"
+                setTextColor(WHITE)
+                textSize = 14f
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                layoutParams = LinearLayout.LayoutParams(0, WRAP, 1f)
+            })
+            addView(sizeText)
+            setOnClickListener {
+                cacheDir.listFiles()?.forEach { it.delete() }
+                thumbCache.clear()
+                sizeText.text = cacheSizeLabel()
+                Toast.makeText(this@MainActivity, "Cache cleared", Toast.LENGTH_SHORT).show()
+            }
+        }
+        content.addView(cacheRow)
+
+        content.addView(TextView(this).apply {
+            text = "Purrallax · Blood core runtime"
+            textSize = 11.5f
+            gravity = Gravity.CENTER
+            setTextColor(MUTED_DIM)
+            setPadding(0, dp(28), 0, dp(8))
         })
     }
 
@@ -1290,8 +1532,8 @@ class MainActivity : Activity() {
     private fun attachPressScale(v: View) {
         v.setOnTouchListener { view, ev ->
             when (ev.action) {
-                MotionEvent.ACTION_DOWN -> view.animate().scaleX(0.98f).scaleY(0.98f).setDuration(90L).start()
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> view.animate().scaleX(1f).scaleY(1f).setDuration(120L).start()
+                MotionEvent.ACTION_DOWN -> view.animate().scaleX(0.975f).scaleY(0.975f).setDuration(90L).start()
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> view.animate().scaleX(1f).scaleY(1f).setDuration(130L).start()
             }
             false
         }
@@ -1300,32 +1542,32 @@ class MainActivity : Activity() {
     private fun segmented(opts: List<Pair<String, String>>, active: String, onPick: (String) -> Unit): View {
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            background = rounded(BG, 6, BORDER)
-            setPadding(dp(2), dp(2), dp(2), dp(2))
+            background = rounded(Color.parseColor("#18181B"), 999)
+            setPadding(dp(3), dp(3), dp(3), dp(3))
         }
         var cur = active
         val views = mutableListOf<Pair<String, TextView>>()
         for ((label, value) in opts) {
             val tv = TextView(this).apply {
                 text = label
-                textSize = 11f
+                textSize = 11.5f
                 typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
                 gravity = Gravity.CENTER
-                setPadding(dp(8), dp(6), dp(8), dp(6))
+                setPadding(dp(6), dp(7), dp(6), dp(7))
                 layoutParams = LinearLayout.LayoutParams(0, WRAP, 1f)
                 attachPressScale(this)
                 setOnClickListener {
                     cur = value
                     for ((v, t) in views) {
                         t.setTextColor(if (v == cur) WHITE else MUTED)
-                        t.background = if (v == cur) rounded(PILL, 4) else null
+                        t.background = if (v == cur) rounded(Color.parseColor("#2E2E33"), 999) else null
                     }
                     onPick(value)
                 }
             }
             views.add(value to tv)
             tv.setTextColor(if (value == cur) WHITE else MUTED)
-            tv.background = if (value == cur) rounded(PILL, 4) else null
+            tv.background = if (value == cur) rounded(Color.parseColor("#2E2E33"), 999) else null
             bar.addView(tv)
         }
         return bar
@@ -1334,6 +1576,7 @@ class MainActivity : Activity() {
     private fun primaryButton(
         label: String,
         weight: Float,
+        heightDp: Int = 42,
         enabled: Boolean = true,
         onClick: () -> Unit,
     ) = TextView(this).apply {
@@ -1341,32 +1584,8 @@ class MainActivity : Activity() {
         textSize = 13f
         gravity = Gravity.CENTER
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        setTextColor(if (enabled) DARK_TEXT else MUTED)
-        background = rounded(if (enabled) WHITE else CARD, 6, if (enabled) null else BORDER)
-        alpha = if (enabled) 1f else 0.78f
-        layoutParams = if (weight > 0f) LinearLayout.LayoutParams(0, dp(38), weight)
-        else LinearLayout.LayoutParams(MATCH, dp(38))
-        isEnabled = enabled
-        if (enabled) {
-            attachPressScale(this)
-            setOnClickListener { onClick() }
-        }
-    }
-
-    private fun secondaryButton(
-        label: String,
-        weight: Float,
-        heightDp: Int = 38,
-        textSizeSp: Float = 12f,
-        enabled: Boolean = true,
-        onClick: () -> Unit,
-    ) = TextView(this).apply {
-        text = label
-        textSize = textSizeSp
-        gravity = Gravity.CENTER
-        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        setTextColor(if (enabled) FG else MUTED)
-        background = rounded(if (enabled) CARD else BG, 6, if (enabled) BORDER_STRONG else BORDER)
+        setTextColor(if (enabled) BG else MUTED)
+        background = rounded(if (enabled) WHITE else Color.parseColor("#232327"), 999)
         alpha = if (enabled) 1f else 0.72f
         layoutParams = if (weight > 0f) LinearLayout.LayoutParams(0, dp(heightDp), weight)
         else LinearLayout.LayoutParams(MATCH, dp(heightDp))
@@ -1377,70 +1596,102 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun addButton(label: String, onClick: () -> Unit) = TextView(this).apply {
+    private fun primaryPillButton(
+        label: String,
+        heightDp: Int = 42,
+        horizontalPadDp: Int = 20,
+        onClick: () -> Unit,
+    ) = TextView(this).apply {
         text = label
-        textSize = 12f
+        textSize = 13.5f
         gravity = Gravity.CENTER
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        setTextColor(Color.parseColor("#c4c7c9"))
-        background = rounded(Color.TRANSPARENT, 6, BORDER_STRONG)
-        setPadding(dp(12), dp(7), dp(12), dp(7))
+        setTextColor(BG)
+        background = rounded(WHITE, 999)
+        setPadding(dp(horizontalPadDp), 0, dp(horizontalPadDp), 0)
         attachPressScale(this)
         setOnClickListener { onClick() }
     }
 
-    private fun dangerButton(label: String, onClick: () -> Unit) = TextView(this).apply {
+    private fun softButton(
+        label: String,
+        weight: Float,
+        heightDp: Int = 34,
+        textSizeSp: Float = 12f,
+        horizontalPadDp: Int = 12,
+        enabled: Boolean = true,
+        onClick: () -> Unit,
+    ) = TextView(this).apply {
         text = label
-        textSize = 12f
+        textSize = textSizeSp
         gravity = Gravity.CENTER
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        setTextColor(MUTED)
-        background = rounded(Color.TRANSPARENT, 6, BORDER_STRONG)
-        setPadding(dp(14), 0, dp(14), 0)
-        layoutParams = LinearLayout.LayoutParams(WRAP, dp(38))
-        attachPressScale(this)
-        setOnClickListener { onClick() }
+        setTextColor(if (enabled) FG else MUTED_DIM)
+        background = rounded(if (enabled) Color.parseColor("#252529") else Color.parseColor("#18181B"), 999)
+        setPadding(dp(horizontalPadDp), 0, dp(horizontalPadDp), 0)
+        layoutParams = if (weight > 0f) LinearLayout.LayoutParams(0, dp(heightDp), weight)
+        else LinearLayout.LayoutParams(MATCH, dp(heightDp))
+        isEnabled = enabled
+        if (enabled) {
+            attachPressScale(this)
+            setOnClickListener { onClick() }
+        }
     }
 
     private fun toggleRow(label: String, key: String, defaultVal: Boolean) =
         LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(14), dp(12), dp(14), dp(12))
+            setPadding(dp(16), dp(14), dp(16), dp(14))
             addView(TextView(this@MainActivity).apply {
                 text = label
-                setTextColor(FG)
-                textSize = 13f
+                setTextColor(WHITE)
+                textSize = 14f
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
                 layoutParams = LinearLayout.LayoutParams(0, WRAP, 1f)
             })
             val sw = StudioToggle(this@MainActivity, prefs.getBoolean(key, defaultVal)) { checked ->
                 prefs.edit().putBoolean(key, checked).apply()
             }
-            addView(sw, LinearLayout.LayoutParams(dp(40), dp(22)))
+            addView(sw, LinearLayout.LayoutParams(dp(44), dp(25)))
         }
 
     private fun divider() = View(this).apply {
-        layoutParams = LinearLayout.LayoutParams(MATCH, 1)
-        setBackgroundColor(BORDER)
+        layoutParams = LinearLayout.LayoutParams(MATCH, 1).apply {
+            leftMargin = dp(16)
+            rightMargin = dp(16)
+        }
+        setBackgroundColor(Color.parseColor("#12FFFFFF"))
     }
 
     private fun sectionLabel(text: String) = TextView(this).apply {
         this.text = text
-        setTextColor(MUTED)
-        textSize = 12f
+        setTextColor(MUTED_DIM)
+        textSize = 11f
+        letterSpacing = 0.06f
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        setPadding(0, dp(14), 0, dp(8))
+        setPadding(dp(4), dp(18), dp(4), dp(8))
+    }
+
+    private fun TextView.lineSpacingExtra(extra: Float) {
+        setLineSpacing(extra, 1f)
     }
 
     private fun rounded(fill: Int, radiusDp: Int, stroke: Int? = null) = GradientDrawable().apply {
         setColor(fill)
         cornerRadius = dp(radiusDp).toFloat()
-        if (stroke != null) setStroke(1, stroke)
+        if (stroke != null) setStroke(dp(1), stroke)
+    }
+
+    private fun roundRectProvider(radiusDp: Float) = object : ViewOutlineProvider() {
+        override fun getOutline(view: View, outline: Outline) {
+            outline.setRoundRect(0, 0, view.width, view.height, radiusDp * resources.displayMetrics.density)
+        }
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
-    /** Flat charcoal/white toggle matching Linux Studio styling (no stock Material switch chrome). */
+    /** Flat iOS-inspired charcoal/white toggle switch (zero stock Material chrome). */
     private class StudioToggle(
         context: Context,
         initial: Boolean,
@@ -1457,7 +1708,8 @@ class MainActivity : Activity() {
                 checked = !checked
                 anim?.cancel()
                 anim = ValueAnimator.ofFloat(pos, if (checked) 1f else 0f).apply {
-                    duration = 140L
+                    duration = 160L
+                    interpolator = DecelerateInterpolator()
                     addUpdateListener {
                         pos = it.animatedValue as Float
                         invalidate()
@@ -1472,25 +1724,15 @@ class MainActivity : Activity() {
             val w = width.toFloat()
             val h = height.toFloat()
             val r = h / 2f
-            val trackOff = Color.parseColor("#131315")
-            val trackOn = Color.parseColor("#e5e1e4")
             paint.style = Paint.Style.FILL
-            paint.color = blendColor(trackOff, trackOn, pos)
-            rect.set(0.5f, 0.5f, w - 0.5f, h - 0.5f)
+            paint.color = blendColor(Color.parseColor("#2B2B30"), WHITE, pos)
+            rect.set(0f, 0f, w, h)
             canvas.drawRoundRect(rect, r, r, paint)
 
-            if (pos < 0.99f) {
-                paint.style = Paint.Style.STROKE
-                paint.strokeWidth = resources.displayMetrics.density
-                paint.color = blendColor(BORDER_STRONG, trackOn, pos)
-                canvas.drawRoundRect(rect, r, r, paint)
-            }
-
-            val pad = h * 0.16f
+            val pad = h * 0.14f
             val tr = r - pad
             val cx = r + (w - 2f * r) * pos
-            paint.style = Paint.Style.FILL
-            paint.color = blendColor(MUTED, BG, pos)
+            paint.color = blendColor(Color.parseColor("#9A9CA0"), BG, pos)
             canvas.drawCircle(cx, h / 2f, tr, paint)
         }
 
@@ -1500,6 +1742,25 @@ class MainActivity : Activity() {
             val g = (Color.green(c1) + (Color.green(c2) - Color.green(c1)) * t).toInt()
             val b = (Color.blue(c1) + (Color.blue(c2) - Color.blue(c1)) * t).toInt()
             return Color.argb(a, r, g, b)
+        }
+    }
+
+    /** Vector search magnifier icon. */
+    private class SearchIconView(context: Context) : View(context) {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            color = MUTED
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            val s = minOf(width, height) / 24f
+            canvas.save()
+            canvas.scale(s, s)
+            paint.strokeWidth = 2f
+            canvas.drawCircle(11f, 11f, 7f, paint)
+            canvas.drawLine(16.2f, 16.2f, 20.5f, 20.5f, paint)
+            canvas.restore()
         }
     }
 
@@ -1523,11 +1784,11 @@ class MainActivity : Activity() {
             val s = minOf(width, height) / 24f
             canvas.save()
             canvas.scale(s, s)
-            paint.strokeWidth = 1.8f
+            paint.strokeWidth = if (active) 2.0f else 1.75f
             paint.color = if (active) WHITE else MUTED
             when (kind) {
                 "library" -> {
-                    canvas.drawRoundRect(3f, 3f, 21f, 21f, 2f, 2f, paint)
+                    canvas.drawRoundRect(3f, 3f, 21f, 21f, 2.5f, 2.5f, paint)
                     canvas.drawCircle(8.5f, 8.5f, 1.5f, paint)
                     val p = Path().apply {
                         moveTo(21f, 15f)
@@ -1537,19 +1798,19 @@ class MainActivity : Activity() {
                     canvas.drawPath(p, paint)
                 }
                 "community" -> {
-                    canvas.drawCircle(12f, 12f, 9.5f, paint)
-                    canvas.drawLine(2.5f, 12f, 21.5f, 12f, paint)
-                    canvas.drawOval(8f, 2.5f, 16f, 21.5f, paint)
+                    canvas.drawCircle(12f, 12f, 9.2f, paint)
+                    canvas.drawLine(2.8f, 12f, 21.2f, 12f, paint)
+                    canvas.drawOval(8.2f, 2.8f, 15.8f, 21.2f, paint)
                 }
                 "settings" -> {
                     canvas.drawCircle(12f, 12f, 3f, paint)
-                    canvas.drawCircle(12f, 12f, 7.5f, paint)
+                    canvas.drawCircle(12f, 12f, 7.2f, paint)
                     for (deg in 0 until 360 step 45) {
                         val rad = Math.toRadians(deg.toDouble())
-                        val x1 = (12.0 + Math.cos(rad) * 7.5).toFloat()
-                        val y1 = (12.0 + Math.sin(rad) * 7.5).toFloat()
-                        val x2 = (12.0 + Math.cos(rad) * 10.2).toFloat()
-                        val y2 = (12.0 + Math.sin(rad) * 10.2).toFloat()
+                        val x1 = (12.0 + Math.cos(rad) * 7.2).toFloat()
+                        val y1 = (12.0 + Math.sin(rad) * 7.2).toFloat()
+                        val x2 = (12.0 + Math.cos(rad) * 10.0).toFloat()
+                        val y2 = (12.0 + Math.sin(rad) * 10.0).toFloat()
                         canvas.drawLine(x1, y1, x2, y2, paint)
                     }
                 }
@@ -1560,8 +1821,8 @@ class MainActivity : Activity() {
 
     /**
      * Real-content frosted glass backdrop sampling a sibling `source` view at 1/6 scale.
-     * Uses GPU `RenderEffect.createBlurEffect` on Android 12+ (API 31+) and bilinear
-     * downsampled box blur fallback on Android 9-11. Zero recursion since `source` is a sibling.
+     * Uses GPU `RenderEffect.createBlurEffect` on Android 12+ and bilinear downsampled
+     * blur fallback on Android 9-11. Zero recursion since `source` is a sibling.
      */
     private class FrostedBlurView(
         context: Context,
@@ -1584,9 +1845,7 @@ class MainActivity : Activity() {
         }
 
         fun refresh() {
-            if (alpha > 0.01f && width > 0 && height > 0) {
-                invalidate()
-            }
+            if (alpha > 0.01f && width > 0 && height > 0) invalidate()
         }
 
         override fun onDraw(canvas: Canvas) {
@@ -1641,15 +1900,12 @@ class MainActivity : Activity() {
         private const val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
         private const val REQ_PICK_VIDEO = 1001
         private const val REQ_SET_WALLPAPER = 1002
-        private val BG = Color.parseColor("#131315")
-        private val SURFACE = Color.parseColor("#1b1b1d")
-        private val CARD = Color.parseColor("#201f21")
-        private val PILL = Color.parseColor("#2a2a2c")
-        private val BORDER = Color.parseColor("#2a2a2c")
-        private val BORDER_STRONG = Color.parseColor("#353437")
-        private val FG = Color.parseColor("#e5e1e4")
-        private val WHITE = Color.parseColor("#ffffff")
-        private val DARK_TEXT = Color.parseColor("#2f3132")
-        private val MUTED = Color.parseColor("#8e9193")
+        private val BG = Color.parseColor("#0F0F11")
+        private val SURFACE = Color.parseColor("#18181B")
+        private val CARD = Color.parseColor("#1C1C20")
+        private val FG = Color.parseColor("#E5E1E4")
+        private val WHITE = Color.parseColor("#F5F5F7")
+        private val MUTED = Color.parseColor("#8E9196")
+        private val MUTED_DIM = Color.parseColor("#63666B")
     }
 }
