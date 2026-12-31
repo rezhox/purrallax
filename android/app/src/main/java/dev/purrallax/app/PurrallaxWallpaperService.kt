@@ -215,8 +215,9 @@ class PurrallaxWallpaperService : WallpaperService() {
 
                 val info = MediaCodec.BufferInfo()
                 var lastRenderNs = 0L
-                var startNs = System.nanoTime()
-                var sawEos = false
+                var startNs = 0L
+                var firstPtsUs = -1L
+                var inputEos = false
                 var renderedFirst = false
                 while (singleFrameOnly || running.get()) {
                     if (!singleFrameOnly && renderedFirst && shouldPauseForBattery()) break
@@ -224,20 +225,14 @@ class PurrallaxWallpaperService : WallpaperService() {
                     val fpsCap = if (fpsCapStr == "Auto") 120 else (fpsCapStr.toIntOrNull() ?: 30)
                     val minFrameNs = 1_000_000_000L / fpsCap.coerceIn(15, 240)
 
-                    if (!sawEos) {
+                    if (!inputEos) {
                         val inIdx = codec.dequeueInputBuffer(10_000)
                         if (inIdx >= 0) {
                             val buf = codec.getInputBuffer(inIdx) ?: continue
                             val sampleSize = extractor.readSampleData(buf, 0)
                             if (sampleSize < 0) {
-                                if (singleFrameOnly) {
-                                    codec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                                    sawEos = true
-                                } else {
-                                    extractor.seekTo(0, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
-                                    startNs = System.nanoTime()
-                                    codec.queueInputBuffer(inIdx, 0, 0, 0, 0)
-                                }
+                                codec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                inputEos = true
                             } else {
                                 codec.queueInputBuffer(inIdx, 0, sampleSize, extractor.sampleTime, 0)
                                 extractor.advance()
@@ -247,26 +242,64 @@ class PurrallaxWallpaperService : WallpaperService() {
 
                     val outIdx = codec.dequeueOutputBuffer(info, 10_000)
                     if (outIdx >= 0) {
+                        val isOutEos = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
                         if (singleFrameOnly) {
-                            if (surface.isValid) {
+                            if (surface.isValid && info.size > 0) {
                                 codec.releaseOutputBuffer(outIdx, true)
                                 renderedUri = uri.toString()
                                 renderedFirst = true
+                                break
                             } else {
                                 codec.releaseOutputBuffer(outIdx, false)
+                                if (isOutEos) break
                             }
-                            break
+                            continue
                         }
-                        val targetNs = startNs + info.presentationTimeUs * 1_000L
-                        val sleepMs = (targetNs - System.nanoTime()) / 1_000_000L
-                        if (sleepMs > 1) Thread.sleep(sleepMs)
-                        val nowNs = System.nanoTime()
-                        val render = (lastRenderNs == 0L) || (nowNs - lastRenderNs >= minFrameNs - 1_500_000L)
-                        codec.releaseOutputBuffer(outIdx, render)
-                        if (render) {
-                            lastRenderNs = nowNs
-                            renderedUri = uri.toString()
-                            renderedFirst = true
+
+                        if (info.size > 0) {
+                            val nowBefore = System.nanoTime()
+                            if (firstPtsUs < 0L || info.presentationTimeUs < firstPtsUs) {
+                                firstPtsUs = info.presentationTimeUs
+                                startNs = nowBefore
+                            }
+                            val relNs = (info.presentationTimeUs - firstPtsUs) * 1_000L
+                            var targetNs = startNs + relNs
+                            val aheadNs = targetNs - nowBefore
+                            // Guard against stale/corrupt PTS jumps so playback can never freeze
+                            if (aheadNs > 1_500_000_000L || aheadNs < -1_500_000_000L) {
+                                startNs = nowBefore - relNs
+                                targetNs = nowBefore
+                            }
+                            while (running.get()) {
+                                val remMs = (targetNs - System.nanoTime()) / 1_000_000L
+                                if (remMs <= 1L) break
+                                if (shouldPauseForBattery()) break
+                                Thread.sleep(remMs.coerceAtMost(40L))
+                            }
+                            if (!running.get()) {
+                                codec.releaseOutputBuffer(outIdx, false)
+                                break
+                            }
+                            val nowNs = System.nanoTime()
+                            val render = (lastRenderNs == 0L) || (nowNs - lastRenderNs >= minFrameNs - 1_500_000L)
+                            codec.releaseOutputBuffer(outIdx, render)
+                            if (render) {
+                                lastRenderNs = nowNs
+                                renderedUri = uri.toString()
+                                renderedFirst = true
+                            }
+                        } else {
+                            codec.releaseOutputBuffer(outIdx, false)
+                        }
+
+                        if (isOutEos) {
+                            // Clean hardware decoder flush before looping (required on MediaTek c2.mtk.*)
+                            extractor.seekTo(0, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                            codec.flush()
+                            inputEos = false
+                            firstPtsUs = -1L
+                            startNs = 0L
+                            lastRenderNs = 0L
                         }
                     }
                 }
