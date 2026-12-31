@@ -1564,9 +1564,9 @@ class PurrallaxApp(Adw.Application):
     def _push_bars_ipc(self) -> None:
         tb = "1" if self.cfg.get("translucent_bars", False) else "0"
         db = "1" if self.cfg.get("dynamic_blur", False) else "0"
-        ok1, _ = send_ipc(f"config translucent_bars {tb}")
-        ok2, _ = send_ipc(f"config dynamic_blur {db}")
-        if not (ok1 and ok2):
+        ok1, r1 = send_ipc(f"config translucent_bars {tb}")
+        ok2, r2 = send_ipc(f"config dynamic_blur {db}")
+        if not (ok1 and ok2 and "translucent_bars=" in r1 and "dynamic_blur=" in r2):
             self._write_bars_conf()
 
     def _write_display_conf(self) -> None:
