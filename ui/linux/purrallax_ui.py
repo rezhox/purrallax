@@ -2797,7 +2797,6 @@ class PurrallaxApp(Adw.Application):
             row.set_margin_bottom(12)
             row.set_margin_start(16)
             row.set_margin_end(16)
-            row.add_css_class("purr-row-sep")
             lb = Gtk.Label(label=label, xalign=0)
             lb.set_hexpand(True)
             sw = Gtk.Switch()
@@ -2808,6 +2807,9 @@ class PurrallaxApp(Adw.Application):
             row.append(lb)
             row.append(sw)
             p_card.append(row)
+            sep = Gtk.Box()
+            sep.add_css_class("purr-row-sep")
+            p_card.append(sep)
 
         frow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
         frow.set_margin_top(12)
@@ -2840,8 +2842,6 @@ class PurrallaxApp(Adw.Application):
             row.set_margin_bottom(12)
             row.set_margin_start(16)
             row.set_margin_end(16)
-            if idx < len(ap_toggles) - 1:
-                row.add_css_class("purr-row-sep")
             lb = Gtk.Label(label=label, xalign=0)
             lb.set_hexpand(True)
             sw = Gtk.Switch()
@@ -2852,6 +2852,10 @@ class PurrallaxApp(Adw.Application):
             row.append(lb)
             row.append(sw)
             ap_card.append(row)
+            if idx < len(ap_toggles) - 1:
+                sep = Gtk.Box()
+                sep.add_css_class("purr-row-sep")
+                ap_card.append(sep)
         ap_sec.append(ap_card)
         box.append(ap_sec)
 
