@@ -1266,6 +1266,9 @@ export default class PurrallaxAnchorExtension extends Extension {
     }
 
     _restoreAllBarChrome() {
+        try {
+            Main.uiGroup?.remove_style_class_name?.('purrallax-glass');
+        } catch (_e) {}
         this._destroyOverviewBackdrop();
         this._destroyPanelBackdrops();
         this._destroyDockBackdrops();
@@ -1304,6 +1307,7 @@ export default class PurrallaxAnchorExtension extends Extension {
         }
         this._applyingBarStyles = true;
         try {
+            Main.uiGroup?.add_style_class_name?.('purrallax-glass');
             const bms = Main.extensionManager?.lookup?.('blur-my-shell@aunetx');
             if (bms && bms.state === 1)
                 this._debug('note: blur-my-shell is active; disable its panel/dash/overview blur to avoid double blur');

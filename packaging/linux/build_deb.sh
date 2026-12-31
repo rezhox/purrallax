@@ -42,6 +42,7 @@ install -m 0644 "$ROOT/packaging/linux/dev.purrallax.studio.svg" "$STAGE/usr/sha
 # Bundled GNOME Shell Wayland background anchor extension
 install -m 0644 "$ROOT/gnome-ext/metadata.json" "$STAGE/usr/share/gnome-shell/extensions/purrallax-anchor@purrallax.local/metadata.json"
 install -m 0644 "$ROOT/gnome-ext/extension.js" "$STAGE/usr/share/gnome-shell/extensions/purrallax-anchor@purrallax.local/extension.js"
+install -m 0644 "$ROOT/gnome-ext/stylesheet.css" "$STAGE/usr/share/gnome-shell/extensions/purrallax-anchor@purrallax.local/stylesheet.css"
 
 # Debian control metadata
 cat << EOF > "$STAGE/DEBIAN/control"

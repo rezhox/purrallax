@@ -1,0 +1,141 @@
+/* Scoped strictly under .purrallax-glass on Main.uiGroup.
+ * Active only when Translucent bars or Dynamic bar blur is enabled. */
+
+.purrallax-glass #overviewGroup .search-entry,
+.purrallax-glass #overviewGroup .search-entry:hover {
+    color: #ffffff !important;
+    background-color: rgba(255, 255, 255, 0.08) !important;
+    border: 1px solid rgba(255, 255, 255, 0.10) !important;
+    box-shadow: none !important;
+    transition-duration: 140ms;
+}
+
+.purrallax-glass #overviewGroup .search-entry:focus {
+    color: #ffffff !important;
+    background-color: rgba(255, 255, 255, 0.14) !important;
+    border: 1px solid rgba(255, 255, 255, 0.22) !important;
+    box-shadow: none !important;
+}
+
+.purrallax-glass #overviewGroup .search-entry .search-entry-icon,
+.purrallax-glass #overviewGroup .search-entry StLabel.hint-text {
+    color: rgba(255, 255, 255, 0.68) !important;
+}
+
+.purrallax-glass #overviewGroup .overview-tile,
+.purrallax-glass #overviewGroup .overview-icon,
+.purrallax-glass #appDisplay .overview-tile,
+.purrallax-glass #appDisplay .overview-icon,
+.purrallax-glass #overviewGroup .grid-search-result,
+.purrallax-glass #overviewGroup .list-search-result,
+.purrallax-glass #overviewGroup .search-provider-icon,
+.purrallax-glass #dash .overview-tile,
+.purrallax-glass #dash .show-apps {
+    background-color: transparent !important;
+    box-shadow: none !important;
+    transition-duration: 140ms;
+}
+
+.purrallax-glass #overviewGroup .overview-tile:hover,
+.purrallax-glass #overviewGroup .overview-tile:focus,
+.purrallax-glass #overviewGroup .overview-tile:selected,
+.purrallax-glass #overviewGroup .overview-tile:highlighted,
+.purrallax-glass #appDisplay .overview-tile:hover,
+.purrallax-glass #appDisplay .overview-tile:focus,
+.purrallax-glass #appDisplay .overview-tile:selected,
+.purrallax-glass #appDisplay .overview-tile:highlighted,
+.purrallax-glass #overviewGroup .grid-search-result:hover,
+.purrallax-glass #overviewGroup .grid-search-result:focus,
+.purrallax-glass #overviewGroup .grid-search-result:selected,
+.purrallax-glass #overviewGroup .list-search-result:hover,
+.purrallax-glass #overviewGroup .list-search-result:focus,
+.purrallax-glass #overviewGroup .list-search-result:selected,
+.purrallax-glass #overviewGroup .search-provider-icon:hover,
+.purrallax-glass #overviewGroup .search-provider-icon:focus,
+.purrallax-glass #dash .overview-tile:hover .overview-icon,
+.purrallax-glass #dash .overview-tile:focus .overview-icon,
+.purrallax-glass #dash .show-apps:hover .overview-icon,
+.purrallax-glass #dash .show-apps:focus .overview-icon,
+.purrallax-glass #overviewGroup .page-navigation-arrow:hover,
+.purrallax-glass #overviewGroup .page-navigation-arrow:focus {
+    background-color: rgba(255, 255, 255, 0.13) !important;
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.10) !important;
+}
+
+.purrallax-glass #overviewGroup .overview-tile:active,
+.purrallax-glass #overviewGroup .overview-tile:drop,
+.purrallax-glass #overviewGroup .overview-tile:focus:hover,
+.purrallax-glass #appDisplay .overview-tile:active,
+.purrallax-glass #appDisplay .overview-tile:drop,
+.purrallax-glass #appDisplay .overview-tile:focus:hover,
+.purrallax-glass #overviewGroup .grid-search-result:active,
+.purrallax-glass #overviewGroup .list-search-result:active,
+.purrallax-glass #overviewGroup .search-provider-icon:active,
+.purrallax-glass #dash .overview-tile:active .overview-icon,
+.purrallax-glass #dash .show-apps:active .overview-icon,
+.purrallax-glass #dash .show-apps:checked .overview-icon,
+.purrallax-glass #overviewGroup .page-navigation-arrow:active {
+    background-color: rgba(255, 255, 255, 0.20) !important;
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.16) !important;
+}
+
+.purrallax-glass #overviewGroup .app-folder,
+.purrallax-glass #appDisplay .app-folder,
+.purrallax-glass #overviewGroup .workspace-thumbnail,
+.purrallax-glass #overviewGroup .search-section-content,
+.purrallax-glass #overviewGroup .page-navigation-arrow {
+    background-color: rgba(255, 255, 255, 0.08) !important;
+    border: 1px solid rgba(255, 255, 255, 0.08) !important;
+    box-shadow: none !important;
+    transition-duration: 140ms;
+}
+
+.purrallax-glass #overviewGroup .app-folder:hover,
+.purrallax-glass #overviewGroup .app-folder:focus,
+.purrallax-glass #appDisplay .app-folder:hover,
+.purrallax-glass #appDisplay .app-folder:focus {
+    background-color: rgba(255, 255, 255, 0.15) !important;
+    border-color: rgba(255, 255, 255, 0.16) !important;
+}
+
+.purrallax-glass #panel .panel-button:hover,
+.purrallax-glass #panel .panel-button:focus,
+.purrallax-glass #panel .panel-button:active,
+.purrallax-glass #panel .panel-button:checked,
+.purrallax-glass #panel .panel-button:overview {
+    background-color: rgba(255, 255, 255, 0.14) !important;
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.10) !important;
+    transition-duration: 140ms;
+}
+
+.purrallax-glass .popup-menu-item:hover,
+.purrallax-glass .popup-menu-item:focus,
+.purrallax-glass .popup-menu-item:active,
+.purrallax-glass .quick-toggle:hover,
+.purrallax-glass .quick-menu-toggle .quick-toggle:hover,
+.purrallax-glass .quick-menu-toggle .quick-toggle-arrow:hover {
+    background-color: rgba(255, 255, 255, 0.12) !important;
+    transition-duration: 120ms;
+}
+
+.purrallax-glass .quick-toggle,
+.purrallax-glass .quick-menu-toggle .quick-toggle,
+.purrallax-glass .quick-menu-toggle .quick-toggle-arrow {
+    background-color: rgba(255, 255, 255, 0.08) !important;
+}
+
+.purrallax-glass .quick-toggle:checked,
+.purrallax-glass .quick-menu-toggle .quick-toggle:checked {
+    background-color: rgba(255, 255, 255, 0.24) !important;
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.18) !important;
+}
+
+.purrallax-glass .calendar .calendar-day:hover,
+.purrallax-glass .calendar .calendar-day:focus {
+    background-color: rgba(255, 255, 255, 0.14) !important;
+}
+
+.purrallax-glass .message-list-clear-button:hover,
+.purrallax-glass .button:hover {
+    background-color: rgba(255, 255, 255, 0.14) !important;
+}
