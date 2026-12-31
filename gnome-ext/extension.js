@@ -32,10 +32,26 @@ const PANEL_BACKDROP_TRANS_STYLE =
     'background-color: rgba(16, 16, 22, 0.30); border-bottom: 1px solid rgba(255, 255, 255, 0.06);';
 const PANEL_BACKDROP_BLUR_STYLE =
     'background-color: rgba(18, 18, 26, 0.22); border-bottom: 1px solid rgba(255, 255, 255, 0.10);';
-const DOCK_TRANS_STYLE =
-    'background-color: rgba(16, 16, 22, 0.30); border: 1px solid rgba(255, 255, 255, 0.08); box-shadow: none; transition-duration: 0ms;';
-const DOCK_BLUR_STYLE =
-    'background-color: rgba(18, 18, 26, 0.22); border: 1px solid rgba(255, 255, 255, 0.14); box-shadow: none; transition-duration: 0ms;';
+const DOCK_BG_TRANSPARENT_STYLE =
+    'background-color: transparent; border: 1px solid rgba(255, 255, 255, 0.14); box-shadow: none; transition-duration: 0ms;';
+const DOCK_BG_TRANS_ONLY_STYLE =
+    'background-color: transparent; border: 1px solid rgba(255, 255, 255, 0.08); box-shadow: none; transition-duration: 0ms;';
+const POPUP_TRANS_STYLE =
+    'background-color: rgba(18, 18, 24, 0.54); border: 1px solid rgba(255, 255, 255, 0.10); box-shadow: none; transition-duration: 0ms;';
+const POPUP_BLUR_STYLE =
+    'background-color: rgba(20, 20, 28, 0.36); border: 1px solid rgba(255, 255, 255, 0.14); box-shadow: none; transition-duration: 0ms;';
+const POPUP_TARGET_CLASSES = new Set([
+    'popup-menu-content',
+    'quick-settings',
+    'quick-toggle-menu',
+    'notification-banner',
+    'candidate-popup-content',
+    'modal-dialog',
+    'run-dialog',
+    'osd-window',
+    'switcher-list',
+    'workspace-switcher',
+]);
 const OVERVIEW_VEIL_TRANS_STYLE = 'background-color: rgba(12, 12, 16, 0.34);';
 const OVERVIEW_VEIL_BLUR_STYLE = 'background-color: rgba(12, 12, 18, 0.22);';
 const FOLDER_TRANS_STYLE =
@@ -93,8 +109,13 @@ export default class PurrallaxAnchorExtension extends Extension {
 
         this._origStyles = new Map(); // Clutter.Actor -> string | null
         this._blurredActors = new Set();
-        this._panelBackdrops = new Map(); // panelBox -> St.Widget
+        this._panelBackdrops = new Map(); // panelBox -> { bd, panelBox, panel }
         this._panelStyleSigs = new Map(); // panel -> signal id
+        this._dockBackdrops = new Map(); // dash_bg -> { bd, content, parent, bg, sigs, savedRedirect }
+        this._popupContainers = new Map(); // container -> signal id
+        this._popupActors = new Map(); // popup actor -> { origStyle, destroyId }
+        this._popupQueue = new Set();
+        this._popupQueueId = 0;
         this._applyingBarStyles = false;
         this._overviewBackdrop = null;
         this._overviewBgManagers = [];
@@ -116,6 +137,7 @@ export default class PurrallaxAnchorExtension extends Extension {
         });
         this._setupBarsMonitor();
         this._readBarsConf();
+        this._setupPopupTracking();
         this._applyBarAppearance();
 
         this._overviewShowingId = safeShellConnect(Main.overview, 'showing', () => {
@@ -454,6 +476,7 @@ export default class PurrallaxAnchorExtension extends Extension {
                 } catch (_e) {}
             }
         }
+        this._updateAllDockBackdropGeometry();
         for (const [win, entry] of this._entries) {
             const actor = win.get_compositor_private();
             if (!actor)
@@ -551,7 +574,7 @@ export default class PurrallaxAnchorExtension extends Extension {
     _findBarTargets() {
         const panels = [];
         const panelBoxes = [];
-        const dockBgs = [];
+        const dockTargets = [];
         const seen = new Set();
 
         const pushUnique = (arr, actor) => {
@@ -566,19 +589,29 @@ export default class PurrallaxAnchorExtension extends Extension {
         if (Main.layoutManager?.panelBox)
             pushUnique(panelBoxes, Main.layoutManager.panelBox);
 
-        const walkDock = (actor, depth) => {
+        const findDashBg = (actor, depth) => {
             if (!actor || depth > 6)
-                return;
+                return null;
             try {
+                if (actor._background)
+                    return actor._background;
                 const cls = actor.get_style_class_name?.() || '';
-                if (cls.includes('dash-background')) {
-                    pushUnique(dockBgs, actor);
-                    return;
+                if (cls.includes('dash-background'))
+                    return actor;
+                for (const ch of actor.get_children?.() || []) {
+                    const found = findDashBg(ch, depth + 1);
+                    if (found)
+                        return found;
                 }
-                const children = actor.get_children?.() || [];
-                for (const ch of children)
-                    walkDock(ch, depth + 1);
             } catch (_e) {}
+            return null;
+        };
+
+        const pushDockTarget = (content, contentParent, bg) => {
+            if (!content || !contentParent || !bg || seen.has(bg))
+                return;
+            seen.add(bg);
+            dockTargets.push({ content, contentParent, bg });
         };
 
         try {
@@ -592,20 +625,313 @@ export default class PurrallaxAnchorExtension extends Extension {
                     const slider = child._slider;
                     const cp = slider?.get_child?.();
                     const dash = cp?.get_children?.()?.find(c => c.get_name?.() === 'dash');
-                    if (dash?._background)
-                        pushUnique(dockBgs, dash._background);
-                    else
-                        walkDock(child, 0);
+                    if (dash && cp && dash._background) {
+                        pushDockTarget(dash, cp, dash._background);
+                    } else {
+                        const bg = findDashBg(child, 0);
+                        const bgParent = bg?.get_parent?.();
+                        const outer = bgParent?.get_parent?.();
+                        if (bg && bgParent && outer)
+                            pushDockTarget(bgParent, outer, bg);
+                    }
                 }
             }
         } catch (_e) {}
 
         try {
-            if (Main.overview?.dash?._background)
-                pushUnique(dockBgs, Main.overview.dash._background);
+            const ovDash = Main.overview?.dash;
+            if (ovDash?._background && ovDash.get_parent?.())
+                pushDockTarget(ovDash, ovDash.get_parent(), ovDash._background);
         } catch (_e) {}
 
-        return { panels, panelBoxes, dockBgs };
+        return { panels, panelBoxes, dockTargets };
+    }
+
+    _destroyDockBackdrops() {
+        if (!this._dockBackdrops)
+            return;
+        for (const rec of this._dockBackdrops.values()) {
+            for (const [obj, id] of rec.sigs) {
+                try {
+                    obj.disconnect(id);
+                } catch (_e) {}
+            }
+            try {
+                if (rec.savedRedirect !== null && rec.parent)
+                    rec.parent.offscreen_redirect = rec.savedRedirect;
+            } catch (_e) {}
+            try {
+                rec.bd.remove_effect_by_name(BLUR_EFFECT_NAME);
+                const p = rec.bd.get_parent?.();
+                if (p)
+                    p.remove_child(rec.bd);
+                rec.bd.destroy();
+            } catch (_e) {}
+        }
+        this._dockBackdrops.clear();
+    }
+
+    _updateDockBackdropGeometry(rec) {
+        if (!rec?.bd || !rec?.bg || !rec?.parent)
+            return;
+        try {
+            const [bx, by] = rec.bg.get_transformed_position();
+            const [bw, bh] = rec.bg.get_transformed_size();
+            const [px, py] = rec.parent.get_transformed_position();
+            const scale = St.ThemeContext.get_for_stage(global.stage).scale_factor || 1;
+            const visible = Boolean(rec.bg.mapped && bw > 2 && bh > 2);
+            if (!visible) {
+                if (rec.bd.visible)
+                    rec.bd.visible = false;
+                return;
+            }
+            const lx = (bx - px) / scale;
+            const ly = (by - py) / scale;
+            const lw = bw / scale;
+            const lh = bh / scale;
+            rec.bd.set_position(Math.round(lx), Math.round(ly));
+            rec.bd.set_size(Math.round(lw), Math.round(lh));
+            if (rec.bd.get_parent?.() === rec.parent && rec.bd.get_next_sibling?.() !== rec.content)
+                rec.parent.set_child_below_sibling(rec.bd, rec.content);
+            const node = rec.bg.get_theme_node?.();
+            let rad = 16;
+            if (node) {
+                const rPx = Math.max(
+                    node.get_border_radius(St.Corner.TOPLEFT),
+                    node.get_border_radius(St.Corner.TOPRIGHT),
+                    node.get_border_radius(St.Corner.BOTTOMLEFT),
+                    node.get_border_radius(St.Corner.BOTTOMRIGHT),
+                );
+                if (rPx > 0)
+                    rad = Math.round(rPx / scale);
+            }
+            const blur = Boolean(this._dynamicBlur);
+            const tint = blur ? 'rgba(18, 18, 26, 0.22)' : 'rgba(16, 16, 22, 0.30)';
+            const wantStyle = `background-color: ${tint}; border-radius: ${rad}px;`;
+            if (rec.bd.get_style?.() !== wantStyle)
+                rec.bd.set_style(wantStyle);
+            if (!rec.bd.visible)
+                rec.bd.visible = true;
+        } catch (_e) {}
+    }
+
+    _updateAllDockBackdropGeometry() {
+        if (!this._dockBackdrops)
+            return;
+        for (const rec of this._dockBackdrops.values())
+            this._updateDockBackdropGeometry(rec);
+    }
+
+    _syncDockBackdrop(target, blur) {
+        const { content, contentParent, bg } = target;
+        if (!content || !contentParent || !bg || !this._dockBackdrops)
+            return;
+        let rec = this._dockBackdrops.get(bg);
+        if (!rec || rec.bd.get_parent?.() !== contentParent) {
+            if (rec) {
+                for (const [obj, id] of rec.sigs) {
+                    try { obj.disconnect(id); } catch (_e) {}
+                }
+                try { rec.bd.destroy(); } catch (_e) {}
+            }
+            let savedRedirect = null;
+            try {
+                if (contentParent.offscreen_redirect === Clutter.OffscreenRedirect.ALWAYS) {
+                    savedRedirect = Clutter.OffscreenRedirect.ALWAYS;
+                    contentParent.offscreen_redirect = Clutter.OffscreenRedirect.AUTOMATIC_FOR_OPACITY;
+                }
+            } catch (_e) {}
+            const bd = new St.Widget({
+                name: 'purrallax-dock-blur',
+                reactive: false,
+            });
+            try {
+                contentParent.insert_child_below(bd, content);
+            } catch (_e) {
+                contentParent.insert_child_at_index(bd, 0);
+            }
+            rec = { bd, content, parent: contentParent, bg, sigs: [], savedRedirect };
+            const keepDockTransparent = () => {
+                if (!this._translucentBars && !this._dynamicBlur)
+                    return;
+                if (this._applyingBarStyles)
+                    return;
+                this._applyingBarStyles = true;
+                try {
+                    const want = this._dynamicBlur ? DOCK_BG_TRANSPARENT_STYLE : DOCK_BG_TRANS_ONLY_STYLE;
+                    if (bg.get_style?.() !== want)
+                        bg.set_style(want);
+                } catch (_e) {
+                } finally {
+                    this._applyingBarStyles = false;
+                }
+                this._updateDockBackdropGeometry(rec);
+            };
+            const connectSafe = (obj, sig, fn) => {
+                try {
+                    const id = obj.connect(sig, fn);
+                    rec.sigs.push([obj, id]);
+                } catch (_e) {}
+            };
+            connectSafe(bg, 'style-changed', keepDockTransparent);
+            connectSafe(bg, 'notify::allocation', () => this._updateDockBackdropGeometry(rec));
+            connectSafe(content, 'notify::allocation', () => this._updateDockBackdropGeometry(rec));
+            connectSafe(content, 'destroy', () => {
+                this._dockBackdrops?.delete(bg);
+                for (const [o, id] of rec.sigs) {
+                    try { o.disconnect(id); } catch (_e) {}
+                }
+                try { rec.bd.destroy(); } catch (_e) {}
+            });
+            this._dockBackdrops.set(bg, rec);
+        }
+        this._setActorBlur(rec.bd, blur, 38, 0.78);
+        const wantBg = blur ? DOCK_BG_TRANSPARENT_STYLE : DOCK_BG_TRANS_ONLY_STYLE;
+        this._setActorStyle(bg, wantBg);
+        this._updateDockBackdropGeometry(rec);
+    }
+
+    _hasPopupTargetClass(actor) {
+        if (!(actor instanceof St.Widget))
+            return false;
+        const cls = actor.get_style_class_name?.() || '';
+        if (!cls)
+            return false;
+        for (const token of cls.split(/\s+/)) {
+            if (POPUP_TARGET_CLASSES.has(token))
+                return true;
+        }
+        return false;
+    }
+
+    _stylePopupActor(actor) {
+        if (!actor || !this._popupActors)
+            return;
+        const name = actor.get_name?.() || '';
+        if (name.startsWith('purrallax-'))
+            return;
+        const trans = Boolean(this._translucentBars);
+        const blur = Boolean(this._dynamicBlur);
+        if (!trans && !blur)
+            return;
+        let rec = this._popupActors.get(actor);
+        if (!rec) {
+            let origStyle = null;
+            try { origStyle = actor.get_style?.() ?? null; } catch (_e) {}
+            let destroyId = 0;
+            try {
+                destroyId = actor.connect('destroy', () => {
+                    this._popupActors?.delete(actor);
+                    this._blurredActors?.delete(actor);
+                });
+            } catch (_e) {}
+            rec = { origStyle, destroyId };
+            this._popupActors.set(actor, rec);
+        }
+        try {
+            const wantStyle = blur ? POPUP_BLUR_STYLE : POPUP_TRANS_STYLE;
+            if (actor.get_style?.() !== wantStyle)
+                actor.set_style(wantStyle);
+        } catch (_e) {}
+        this._setActorBlur(actor, blur, 34, 0.78);
+    }
+
+    _scanPopupTree(root, depth = 0) {
+        if (!root || depth > 7)
+            return;
+        const name = root.get_name?.() || '';
+        if (name.startsWith('purrallax-'))
+            return;
+        try {
+            if (root._delegate?._overlay)
+                this._trackPopupContainer(root._delegate._overlay);
+        } catch (_e) {}
+        if (this._hasPopupTargetClass(root)) {
+            this._stylePopupActor(root);
+            return;
+        }
+        try {
+            const children = root.get_children?.() || [];
+            for (const ch of children)
+                this._scanPopupTree(ch, depth + 1);
+        } catch (_e) {}
+    }
+
+    _queuePopupScan(actor) {
+        if (!actor || !this._popupQueue)
+            return;
+        this._popupQueue.add(actor);
+        if (this._popupQueueId)
+            return;
+        this._popupQueueId = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+            this._popupQueueId = 0;
+            if (!this._popupQueue || (!this._translucentBars && !this._dynamicBlur)) {
+                this._popupQueue?.clear();
+                return GLib.SOURCE_REMOVE;
+            }
+            const batch = Array.from(this._popupQueue);
+            this._popupQueue.clear();
+            for (const a of batch)
+                this._scanPopupTree(a, 0);
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _trackPopupContainer(container) {
+        if (!container || !this._popupContainers || this._popupContainers.has(container))
+            return;
+        try {
+            const sid = container.connect('child-added', (_c, child) => {
+                if (this._translucentBars || this._dynamicBlur)
+                    this._queuePopupScan(child);
+            });
+            this._popupContainers.set(container, sid);
+            if (this._translucentBars || this._dynamicBlur) {
+                for (const ch of container.get_children?.() || [])
+                    this._scanPopupTree(ch, 0);
+            }
+        } catch (_e) {}
+    }
+
+    _setupPopupTracking() {
+        this._trackPopupContainer(Main.uiGroup);
+        this._trackPopupContainer(Main.layoutManager?.modalDialogGroup);
+        this._trackPopupContainer(Main.layoutManager?.screenShieldGroup);
+        this._trackPopupContainer(Main.messageTray?._bannerBin);
+        this._trackPopupContainer(Main.panel?.statusArea?.quickSettings?.menu?._overlay);
+        this._trackPopupContainer(global.window_group);
+    }
+
+    _restorePopupActors() {
+        if (this._popupQueueId) {
+            try { GLib.source_remove(this._popupQueueId); } catch (_e) {}
+            this._popupQueueId = 0;
+        }
+        this._popupQueue?.clear();
+        if (!this._popupActors)
+            return;
+        for (const [actor, rec] of this._popupActors) {
+            try {
+                if (rec.destroyId)
+                    actor.disconnect(rec.destroyId);
+            } catch (_e) {}
+            try {
+                actor.remove_effect_by_name(BLUR_EFFECT_NAME);
+                actor.set_style(rec.origStyle);
+            } catch (_e) {}
+            this._blurredActors?.delete(actor);
+        }
+        this._popupActors.clear();
+    }
+
+    _teardownPopupTracking() {
+        this._restorePopupActors();
+        if (!this._popupContainers)
+            return;
+        for (const [container, sid] of this._popupContainers) {
+            try { container.disconnect(sid); } catch (_e) {}
+        }
+        this._popupContainers.clear();
     }
 
     _setActorStyle(actor, style) {
@@ -892,6 +1218,8 @@ export default class PurrallaxAnchorExtension extends Extension {
     _restoreAllBarChrome() {
         this._destroyOverviewBackdrop();
         this._destroyPanelBackdrops();
+        this._destroyDockBackdrops();
+        this._restorePopupActors();
         if (this._blurredActors) {
             for (const actor of Array.from(this._blurredActors)) {
                 try {
@@ -932,8 +1260,9 @@ export default class PurrallaxAnchorExtension extends Extension {
 
             this._syncOverviewBackdrop(trans, blur);
 
-            const { panels, panelBoxes, dockBgs } = this._findBarTargets();
+            const { panels, panelBoxes, dockTargets } = this._findBarTargets();
             const { transparentTargets, folderBoxes } = this._findOverviewTargets();
+            const dockBgs = dockTargets.map(t => t.bg);
             const activeSet = new Set([...panels, ...panelBoxes, ...dockBgs, ...transparentTargets, ...folderBoxes]);
 
             // Restore any stale actors that disappeared or changed
@@ -959,18 +1288,23 @@ export default class PurrallaxAnchorExtension extends Extension {
                     this._syncPanelBackdrop(box, panel, blur);
             }
 
-            const dStyle = blur ? DOCK_BLUR_STYLE : DOCK_TRANS_STYLE;
-            const fStyle = blur ? FOLDER_BLUR_STYLE : FOLDER_TRANS_STYLE;
+            for (const dt of dockTargets)
+                this._syncDockBackdrop(dt, blur);
 
-            for (const bg of dockBgs) {
-                this._setActorStyle(bg, dStyle);
-                this._setActorBlur(bg, blur, 36, 0.78);
-            }
+            const fStyle = blur ? FOLDER_BLUR_STYLE : FOLDER_TRANS_STYLE;
             for (const tgt of transparentTargets)
                 this._setActorStyle(tgt, PANEL_BOX_TRANS_STYLE);
             for (const vb of folderBoxes) {
                 this._setActorStyle(vb, fStyle);
                 this._setActorBlur(vb, blur, 32, 0.76);
+            }
+
+            // Refresh all open popups (calendar, quick settings, notifications, menus).
+            if (this._popupContainers) {
+                for (const container of this._popupContainers.keys()) {
+                    for (const ch of container.get_children?.() || [])
+                        this._scanPopupTree(ch, 0);
+                }
             }
         } catch (e) {
             this._debug(`applyBarAppearance error: ${e}`);
@@ -1047,7 +1381,12 @@ export default class PurrallaxAnchorExtension extends Extension {
             this._barsMonitor = null;
             this._barsMonitorId = 0;
         }
+        this._teardownPopupTracking();
         this._restoreAllBarChrome();
+        this._dockBackdrops = null;
+        this._popupContainers = null;
+        this._popupActors = null;
+        this._popupQueue = null;
         this._panelBackdrops = null;
         this._panelStyleSigs = null;
         this._overviewBgManagers = null;

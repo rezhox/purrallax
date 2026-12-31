@@ -995,11 +995,64 @@ static void apply_taskbar_accent_hwnd(HWND tray, int mode) {
     }
 }
 
+static HWINEVENTHOOK g_shell_hook = NULL;
+
+static int is_shell_flyout_window(HWND hwnd) {
+    wchar_t cls[96];
+    if (!hwnd || !GetClassNameW(hwnd, cls, ARRAYSIZE(cls))) return 0;
+    if (!wcscmp(cls, L"Shell_TrayWnd") || !wcscmp(cls, L"Shell_SecondaryTrayWnd") ||
+        !wcscmp(cls, L"#32768") || !wcscmp(cls, L"XamlExplorerHostIslandWindow")) {
+        return 1;
+    }
+    if (!wcscmp(cls, L"Windows.UI.Core.CoreWindow") || !wcscmp(cls, L"ApplicationFrameWindow")) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        if (!pid) return 0;
+        HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (!proc) return 0;
+        wchar_t exe[MAX_PATH];
+        DWORD sz = ARRAYSIZE(exe);
+        int match = 0;
+        if (QueryFullProcessImageNameW(proc, 0, exe, &sz)) {
+            const wchar_t *name = PathFindFileNameW(exe);
+            if (!_wcsicmp(name, L"StartMenuExperienceHost.exe") ||
+                !_wcsicmp(name, L"SearchHost.exe") ||
+                !_wcsicmp(name, L"SearchApp.exe") ||
+                !_wcsicmp(name, L"ShellExperienceHost.exe")) {
+                match = 1;
+            }
+        }
+        CloseHandle(proc);
+        return match;
+    }
+    return 0;
+}
+
+static void CALLBACK shell_show_hook_cb(HWINEVENTHOOK hook, DWORD evt, HWND hwnd,
+                                        LONG idObj, LONG idChild, DWORD th, DWORD ts) {
+    (void)hook; (void)th; (void)ts;
+    if (evt != EVENT_OBJECT_SHOW || idObj != OBJID_WINDOW || idChild != 0 || !hwnd) return;
+    int mode = purr_core_bar_accent_mode(g_translucent_bars, g_dynamic_blur);
+    if (mode > 0 && is_shell_flyout_window(hwnd)) {
+        apply_taskbar_accent_hwnd(hwnd, mode);
+    }
+}
+
+static void sync_shell_event_hook(int enable) {
+    if (enable && !g_shell_hook) {
+        g_shell_hook = SetWinEventHook(
+            EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, NULL,
+            shell_show_hook_cb, 0, 0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    } else if (!enable && g_shell_hook) {
+        UnhookWinEvent(g_shell_hook);
+        g_shell_hook = NULL;
+    }
+}
+
 static BOOL CALLBACK enum_tray_cb(HWND hwnd, LPARAM lp) {
     int mode = (int)lp;
-    wchar_t cls[64];
-    if (GetClassNameW(hwnd, cls, ARRAYSIZE(cls)) &&
-        (!wcscmp(cls, L"Shell_TrayWnd") || !wcscmp(cls, L"Shell_SecondaryTrayWnd"))) {
+    if (is_shell_flyout_window(hwnd)) {
         apply_taskbar_accent_hwnd(hwnd, mode);
     }
     return TRUE;
@@ -1007,6 +1060,7 @@ static BOOL CALLBACK enum_tray_cb(HWND hwnd, LPARAM lp) {
 
 static void apply_taskbar_appearance(int force_disable) {
     int mode = force_disable ? 0 : purr_core_bar_accent_mode(g_translucent_bars, g_dynamic_blur);
+    sync_shell_event_hook(mode > 0);
     EnumWindows(enum_tray_cb, (LPARAM)mode);
 }
 
