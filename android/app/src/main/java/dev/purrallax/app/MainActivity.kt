@@ -172,7 +172,8 @@ class MainActivity : Activity() {
             alpha = 0f
         }
         headerContainer.addView(headerDivider, FrameLayout.LayoutParams(MATCH, 1, Gravity.BOTTOM))
-        root.addView(headerContainer, FrameLayout.LayoutParams(MATCH, WRAP, Gravity.TOP))
+        headerContainer.clipChildren = true
+        root.addView(headerContainer, FrameLayout.LayoutParams(MATCH, dp(58), Gravity.TOP))
 
         // Floating flat frosted pill navbar (zero 3D gradient, clipped bubble strictly inside)
         pillWrapper = FrameLayout(this).apply {
@@ -278,7 +279,10 @@ class MainActivity : Activity() {
                 rightInsetPx = insets.systemWindowInsetRight
             }
             header.setPadding(dp(18) + leftInsetPx, dp(10) + topInsetPx, dp(18) + rightInsetPx, dp(10))
-            content.setPadding(dp(18) + leftInsetPx, topInsetPx + dp(64), dp(18) + rightInsetPx, bottomInsetPx + dp(100))
+            val hlp = headerContainer.layoutParams as FrameLayout.LayoutParams
+            hlp.height = topInsetPx + dp(58)
+            headerContainer.layoutParams = hlp
+            content.setPadding(dp(18) + leftInsetPx, topInsetPx + dp(66), dp(18) + rightInsetPx, bottomInsetPx + dp(100))
             val lp = pillWrapper.layoutParams as FrameLayout.LayoutParams
             lp.bottomMargin = dp(14) + bottomInsetPx
             pillWrapper.layoutParams = lp
@@ -528,37 +532,6 @@ class MainActivity : Activity() {
             return
         }
 
-        if (selectedFile == null || files.none { it.absolutePath == selectedFile?.absolutePath }) {
-            val applied = prefs.getString("applied_uri", null)
-            selectedFile = files.firstOrNull { Uri.fromFile(it).toString() == applied } ?: files.first()
-        }
-
-        val sel = selectedFile ?: files.first()
-        val selUri = Uri.fromFile(sel).toString()
-        val isServiceActive = isPurrallaxActive()
-        val appliedUri = prefs.getString("applied_uri", null)
-        val isApplied = isServiceActive && appliedUri == selUri
-        content.addView(buildHeroCard(sel, isApplied, isServiceActive))
-
-        val hdr = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(2), dp(22), dp(2), dp(10))
-            addView(TextView(this@MainActivity).apply {
-                text = "Saved"
-                textSize = 13f
-                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                setTextColor(MUTED)
-                layoutParams = LinearLayout.LayoutParams(0, WRAP, 1f)
-            })
-            addView(TextView(this@MainActivity).apply {
-                text = if (files.size == 1) "1 wallpaper" else "${files.size} wallpapers"
-                textSize = 12f
-                setTextColor(MUTED_DIM)
-            })
-        }
-        content.addView(hdr)
-
         val portraitFiles = files.filter { isPortraitFile(it) }
         val landscapeFiles = files.filter { !isPortraitFile(it) }
         if (landscapeFiles.isNotEmpty() && portraitFiles.isNotEmpty()) {
@@ -573,111 +546,117 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun buildHeroCard(file: File, isApplied: Boolean, isServiceActive: Boolean): View {
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = rounded(SURFACE, 18)
-            setPadding(dp(12), dp(12), dp(12), dp(14))
+    private fun showLocalPreviewSheet(file: File) {
+        val dlg = Dialog(this)
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        dlg.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            setGravity(Gravity.BOTTOM)
+            setDimAmount(0.68f)
         }
 
         val (vw, vh) = getVideoDimensions(file)
-        val isPortrait = vh > vw
-        val boxH = if (isPortrait) dp(300) else dp(188)
-        val previewBox = FrameLayout(this).apply {
-            background = rounded(BG, 12)
-            clipToOutline = true
-            outlineProvider = roundRectProvider(12f)
+        val dm = resources.displayMetrics
+        val maxW = (dm.widthPixels * 0.86f).toInt()
+        val maxH = (dm.heightPixels * 0.56f).toInt()
+        var pw = maxW
+        var ph = (maxW * vh / vw.coerceAtLeast(1))
+        if (ph > maxH) {
+            ph = maxH
+            pw = (maxH * vw / vh.coerceAtLeast(1))
         }
-        val thumb = ImageView(this).apply {
+
+        val sheet = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#18181B"))
+                cornerRadii = floatArrayOf(
+                    dp(24).toFloat(), dp(24).toFloat(),
+                    dp(24).toFloat(), dp(24).toFloat(),
+                    0f, 0f, 0f, 0f,
+                )
+            }
+            setPadding(dp(18), dp(10), dp(18), dp(22) + bottomInsetPx)
+            addView(View(this@MainActivity).apply {
+                background = rounded(Color.parseColor("#38FFFFFF"), 999)
+                layoutParams = LinearLayout.LayoutParams(dp(36), dp(4)).apply {
+                    gravity = Gravity.CENTER_HORIZONTAL
+                    bottomMargin = dp(14)
+                }
+            })
+        }
+
+        val frame = FrameLayout(this).apply {
+            background = rounded(BG, 14)
+            clipToOutline = true
+            outlineProvider = roundRectProvider(14f)
+        }
+        val img = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
             layoutParams = FrameLayout.LayoutParams(MATCH, MATCH)
         }
-        val video = VideoView(this).apply {
+        frame.addView(img)
+        loadLocalThumb(file, img)
+
+        val v = VideoView(this).apply {
             layoutParams = FrameLayout.LayoutParams(MATCH, MATCH, Gravity.CENTER)
             alpha = 0f
             setVideoURI(Uri.fromFile(file))
             setOnPreparedListener { mp ->
                 mp.isLooping = true
                 mp.setVolume(0f, 0f)
-                val pw = mp.videoWidth.coerceAtLeast(1)
-                val ph = mp.videoHeight.coerceAtLeast(1)
-                val parentW = previewBox.width.takeIf { it > 0 } ?: (resources.displayMetrics.widthPixels - dp(60))
-                val fitScale = minOf(parentW.toFloat() / pw, boxH.toFloat() / ph)
-                layoutParams = FrameLayout.LayoutParams(
-                    (pw * fitScale).toInt().coerceAtLeast(1),
-                    (ph * fitScale).toInt().coerceAtLeast(1),
-                    Gravity.CENTER,
-                )
                 start()
-                animate().alpha(1f).setDuration(200L).start()
+                animate().alpha(1f).setDuration(180L).start()
             }
             setOnErrorListener { _, _, _ -> true }
         }
-        heroVideoView = video
-        previewBox.addView(thumb)
-        previewBox.addView(video)
-        loadLocalThumb(file, thumb)
-
-        // Subtle live status pill inside hero top-left
-        val statusText = when {
-            isApplied -> "Active"
-            isServiceActive -> "Preview"
-            else -> "Not set"
+        frame.addView(v)
+        dlg.setOnDismissListener {
+            try { v.stopPlayback() } catch (_: Exception) {}
         }
-        previewBox.addView(TextView(this).apply {
-            text = statusText
-            textSize = 11f
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setTextColor(if (isApplied) BG else FG)
-            background = rounded(if (isApplied) WHITE else Color.parseColor("#B018181B"), 999)
-            setPadding(dp(10), dp(4), dp(10), dp(4))
-            layoutParams = FrameLayout.LayoutParams(WRAP, WRAP, Gravity.TOP or Gravity.START).apply {
-                leftMargin = dp(10)
-                topMargin = dp(10)
-            }
+
+        sheet.addView(frame, LinearLayout.LayoutParams(pw, ph).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+            bottomMargin = dp(16)
         })
-        card.addView(previewBox, LinearLayout.LayoutParams(MATCH, boxH).apply { bottomMargin = dp(12) })
 
-        val metaRow = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(4), 0, dp(4), dp(12))
-            addView(TextView(this@MainActivity).apply {
-                text = prettyTitle(file.nameWithoutExtension)
-                textSize = 16f
-                letterSpacing = -0.015f
-                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                setTextColor(WHITE)
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-            })
-            addView(TextView(this@MainActivity).apply {
-                text = "${vw}×${vh} · Video"
-                textSize = 12f
-                setTextColor(MUTED)
-                setPadding(0, dp(2), 0, 0)
-            })
-        }
-        card.addView(metaRow)
+        val fileUri = Uri.fromFile(file).toString()
+        val isServiceActive = isPurrallaxActive()
+        val isApplied = isServiceActive && prefs.getString("applied_uri", null) == fileUri
 
-        val actions = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            addView(primaryButton(if (isApplied) "Applied" else "Set wallpaper", 1f, enabled = !isApplied) {
-                applyWallpaperUri(Uri.fromFile(file).toString())
-            })
-            addView(View(this@MainActivity).apply { layoutParams = LinearLayout.LayoutParams(dp(8), 1) })
-            addView(softButton("Remove", 0f, heightDp = 42, horizontalPadDp = 16) {
-                val removedUri = Uri.fromFile(file).toString()
-                file.delete()
-                if (prefs.getString("video_uri", null) == removedUri) prefs.edit().remove("video_uri").apply()
-                if (prefs.getString("applied_uri", null) == removedUri) prefs.edit().remove("applied_uri").apply()
-                selectedFile = null
-                renderLibrary()
-                Toast.makeText(this@MainActivity, "Removed", Toast.LENGTH_SHORT).show()
-            })
-        }
-        card.addView(actions)
-        return card
+        sheet.addView(TextView(this).apply {
+            text = prettyTitle(file.nameWithoutExtension)
+            setTextColor(WHITE)
+            textSize = 18f
+            letterSpacing = -0.02f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        })
+        sheet.addView(TextView(this).apply {
+            text = "${vw}×${vh} · Video" + if (isApplied) " · Active" else ""
+            setTextColor(if (isApplied) FG else MUTED)
+            textSize = 12.5f
+            setPadding(0, dp(3), 0, dp(16))
+        })
+
+        sheet.addView(primaryButton(if (isApplied) "Applied" else "Set wallpaper", 0f, heightDp = 46, enabled = !isApplied) {
+            selectedFile = file
+            dlg.dismiss()
+            applyWallpaperUri(fileUri)
+        })
+        sheet.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(1, dp(8)) })
+        sheet.addView(softButton("Remove from Library", 0f, heightDp = 40, textSizeSp = 12.5f) {
+            dlg.dismiss()
+            file.delete()
+            if (prefs.getString("video_uri", null) == fileUri) prefs.edit().remove("video_uri").apply()
+            if (prefs.getString("applied_uri", null) == fileUri) prefs.edit().remove("applied_uri").apply()
+            selectedFile = null
+            renderLibrary()
+            Toast.makeText(this@MainActivity, "Removed", Toast.LENGTH_SHORT).show()
+        })
+
+        dlg.setContentView(sheet, ViewGroup.LayoutParams(MATCH, WRAP))
+        dlg.window?.setLayout(MATCH, WRAP)
+        dlg.show()
     }
 
     private fun prettyTitle(raw: String): String {
@@ -709,7 +688,6 @@ class MainActivity : Activity() {
     }
 
     private fun buildLocalCard(file: File, thumbH: Int): View {
-        val isSel = selectedFile?.absolutePath == file.absolutePath
         val isApplied = isPurrallaxActive() && prefs.getString("applied_uri", null) == Uri.fromFile(file).toString()
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -717,12 +695,11 @@ class MainActivity : Activity() {
             attachPressScale(this)
             setOnClickListener {
                 selectedFile = file
-                renderLibrary()
-                scroll.smoothScrollTo(0, 0)
+                showLocalPreviewSheet(file)
             }
         }
         val frame = FrameLayout(this).apply {
-            background = if (isSel) rounded(CARD, 14, WHITE) else rounded(CARD, 14)
+            background = rounded(CARD, 14)
             clipToOutline = true
             outlineProvider = roundRectProvider(14f)
         }
