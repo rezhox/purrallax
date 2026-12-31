@@ -442,6 +442,18 @@ export default class PurrallaxAnchorExtension extends Extension {
         this._syncDaemonState();
 
         const hide = this._inOverviewOrSwitch();
+        if (this._panelBackdrops) {
+            for (const { bd, panelBox, panel } of this._panelBackdrops.values()) {
+                try {
+                    const wantVis = Boolean(panelBox?.visible && panel?.visible);
+                    if (bd.visible !== wantVis)
+                        bd.visible = wantVis;
+                    const parent = panelBox?.get_parent?.();
+                    if (parent && bd.get_parent?.() === parent && bd.get_next_sibling?.() !== panelBox)
+                        parent.set_child_below_sibling(bd, panelBox);
+                } catch (_e) {}
+            }
+        }
         for (const [win, entry] of this._entries) {
             const actor = win.get_compositor_private();
             if (!actor)
@@ -616,7 +628,7 @@ export default class PurrallaxAnchorExtension extends Extension {
             this._panelStyleSigs.clear();
         }
         if (this._panelBackdrops) {
-            for (const [_box, bd] of this._panelBackdrops) {
+            for (const { bd } of this._panelBackdrops.values()) {
                 try {
                     bd.remove_effect_by_name(BLUR_EFFECT_NAME);
                     const p = bd.get_parent?.();
@@ -650,23 +662,38 @@ export default class PurrallaxAnchorExtension extends Extension {
     _syncPanelBackdrop(panelBox, panel, blur) {
         if (!panelBox || !panel || !this._panelBackdrops)
             return;
-        let bd = this._panelBackdrops.get(panelBox);
-        if (!bd || !bd.get_parent?.()) {
+        const parent = panelBox.get_parent?.() ?? Main.uiGroup;
+        if (!parent)
+            return;
+        let rec = this._panelBackdrops.get(panelBox);
+        let bd = rec?.bd ?? null;
+        if (!bd || bd.get_parent?.() !== parent) {
+            if (bd) {
+                try {
+                    bd.get_parent?.()?.remove_child(bd);
+                    bd.destroy();
+                } catch (_e) {}
+            }
             bd = new St.Widget({
                 name: 'purrallax-panel-blur',
                 reactive: false,
             });
             bd.add_constraint(new Clutter.BindConstraint({
-                source: panel,
+                source: panelBox,
                 coordinate: Clutter.BindCoordinate.SIZE,
             }));
             bd.add_constraint(new Clutter.BindConstraint({
-                source: panel,
+                source: panelBox,
                 coordinate: Clutter.BindCoordinate.POSITION,
             }));
-            panelBox.insert_child_at_index(bd, 0);
-            this._panelBackdrops.set(panelBox, bd);
+            parent.insert_child_below(bd, panelBox);
+            this._panelBackdrops.set(panelBox, { bd, panelBox, panel });
+        } else {
+            rec.panel = panel;
+            if (bd.get_next_sibling?.() !== panelBox)
+                parent.set_child_below_sibling(bd, panelBox);
         }
+        bd.visible = Boolean(panelBox.visible && panel.visible);
         const style = blur ? PANEL_BACKDROP_BLUR_STYLE : PANEL_BACKDROP_TRANS_STYLE;
         if (bd.get_style?.() !== style)
             bd.set_style(style);
