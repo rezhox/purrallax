@@ -16,9 +16,21 @@
 import Meta from 'gi://Meta';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
+import Shell from 'gi://Shell';
 import { Extension } from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as WorkspaceAnimation from 'resource:///org/gnome/shell/ui/workspaceAnimation.js';
+
+const BLUR_EFFECT_NAME = 'purrallax-bar-blur';
+const PANEL_TRANS_STYLE =
+    'background-color: rgba(16, 16, 20, 0.30); border-color: transparent; box-shadow: none; transition-duration: 180ms;';
+const PANEL_BLUR_STYLE =
+    'background-color: rgba(16, 16, 20, 0.24); border-color: rgba(255, 255, 255, 0.08); box-shadow: none; transition-duration: 180ms;';
+const PANEL_BOX_TRANS_STYLE = 'background-color: transparent;';
+const DOCK_TRANS_STYLE =
+    'background-color: rgba(16, 16, 20, 0.30); border: 1px solid rgba(255, 255, 255, 0.08); box-shadow: none; transition-duration: 180ms;';
+const DOCK_BLUR_STYLE =
+    'background-color: rgba(16, 16, 20, 0.24); border: 1px solid rgba(255, 255, 255, 0.12); box-shadow: none; transition-duration: 180ms;';
 
 const WORKER_APP_IDS = new Set(['purrallax-render', 'purrallax-video']);
 const WORKER_TITLES = new Set([
@@ -56,8 +68,29 @@ export default class PurrallaxAnchorExtension extends Extension {
         this._monitorsId = Main.layoutManager.connect('monitors-changed', () => {
             for (const win of this._entries.keys())
                 this._apply(win);
+            this._applyBarAppearance();
             this._tick();
         });
+
+        this._origStyles = new Map(); // Clutter.Actor -> string | null
+        this._blurredActors = new Set();
+        this._translucentBars = false;
+        this._dynamicBlur = false;
+        this._barsMonitor = null;
+        this._barsMonitorId = 0;
+        this._uiChildAddedId = safeShellConnect(Main.uiGroup, 'child-added', (_g, actor) => {
+            const name = actor?.get_name?.() || '';
+            if (name === 'dashtodockContainer' || name === 'panelBox') {
+                GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+                    if (this._entries)
+                        this._applyBarAppearance();
+                    return GLib.SOURCE_REMOVE;
+                });
+            }
+        });
+        this._setupBarsMonitor();
+        this._readBarsConf();
+        this._applyBarAppearance();
 
         const safeShellConnect = (obj, sig, cb) => {
             try {
@@ -418,6 +451,221 @@ export default class PurrallaxAnchorExtension extends Extension {
         }
     }
 
+    _barsConfPath() {
+        const xdg = GLib.getenv('XDG_CONFIG_HOME');
+        const base = (xdg && xdg.length > 0) ? xdg : GLib.build_filenamev([GLib.get_home_dir(), '.config']);
+        return GLib.build_filenamev([base, 'purrallax', 'bars.conf']);
+    }
+
+    _setupBarsMonitor() {
+        try {
+            const file = Gio.File.new_for_path(this._barsConfPath());
+            this._barsMonitor = file.monitor_file(Gio.FileMonitorFlags.WATCH_MOVES, null);
+            this._barsMonitorId = this._barsMonitor.connect('changed', (_m, _f, _o, eventType) => {
+                if (
+                    eventType === Gio.FileMonitorEvent.CHANGED ||
+                    eventType === Gio.FileMonitorEvent.CREATED ||
+                    eventType === Gio.FileMonitorEvent.DELETED ||
+                    eventType === Gio.FileMonitorEvent.CHANGES_DONE_HINT ||
+                    eventType === Gio.FileMonitorEvent.MOVED_IN ||
+                    eventType === Gio.FileMonitorEvent.RENAMED
+                ) {
+                    this._readBarsConf();
+                    this._applyBarAppearance();
+                }
+            });
+        } catch (e) {
+            this._debug(`bars monitor error: ${e}`);
+        }
+    }
+
+    _readBarsConf() {
+        let trans = false;
+        let blur = false;
+        const path = this._barsConfPath();
+        try {
+            if (GLib.file_test(path, GLib.FileTest.EXISTS)) {
+                const [ok, raw] = GLib.file_get_contents(path);
+                if (ok && raw) {
+                    const text = new TextDecoder().decode(raw);
+                    for (const rawLine of text.split('\n')) {
+                        const line = rawLine.trim();
+                        if (line.startsWith('translucent_bars=')) {
+                            const v = line.slice(17).trim();
+                            trans = (v === '1' || v === 'true' || v === 'on');
+                        } else if (line.startsWith('dynamic_blur=')) {
+                            const v = line.slice(13).trim();
+                            blur = (v === '1' || v === 'true' || v === 'on');
+                        }
+                    }
+                }
+            }
+        } catch (e) {
+            this._debug(`bars read error: ${e}`);
+        }
+        this._translucentBars = trans;
+        this._dynamicBlur = blur;
+        this._debug(`bars conf: translucent=${trans} blur=${blur}`);
+    }
+
+    _findBarTargets() {
+        const panels = [];
+        const panelBoxes = [];
+        const dockBgs = [];
+        const seen = new Set();
+
+        const pushUnique = (arr, actor) => {
+            if (actor && !seen.has(actor)) {
+                seen.add(actor);
+                arr.push(actor);
+            }
+        };
+
+        if (Main.panel)
+            pushUnique(panels, Main.panel);
+        if (Main.layoutManager?.panelBox)
+            pushUnique(panelBoxes, Main.layoutManager.panelBox);
+
+        const walkDock = (actor, depth) => {
+            if (!actor || depth > 6)
+                return;
+            try {
+                const cls = actor.get_style_class_name?.() || '';
+                if (cls.includes('dash-background')) {
+                    pushUnique(dockBgs, actor);
+                    return;
+                }
+                const children = actor.get_children?.() || [];
+                for (const ch of children)
+                    walkDock(ch, depth + 1);
+            } catch (_e) {}
+        };
+
+        try {
+            for (const child of Main.uiGroup.get_children()) {
+                const name = child.get_name?.() || '';
+                if (name === 'panelBox') {
+                    pushUnique(panelBoxes, child);
+                    if (child.get_n_children?.() === 1)
+                        pushUnique(panels, child.get_child_at_index(0));
+                } else if (name === 'dashtodockContainer') {
+                    const slider = child._slider;
+                    const cp = slider?.get_child?.();
+                    const dash = cp?.get_children?.()?.find(c => c.get_name?.() === 'dash');
+                    if (dash?._background)
+                        pushUnique(dockBgs, dash._background);
+                    else
+                        walkDock(child, 0);
+                }
+            }
+        } catch (_e) {}
+
+        try {
+            if (Main.overview?.dash?._background)
+                pushUnique(dockBgs, Main.overview.dash._background);
+        } catch (_e) {}
+
+        return { panels, panelBoxes, dockBgs };
+    }
+
+    _setActorStyle(actor, style) {
+        if (!actor || !this._origStyles)
+            return;
+        try {
+            if (!this._origStyles.has(actor))
+                this._origStyles.set(actor, actor.get_style?.() ?? null);
+            actor.set_style(style);
+        } catch (_e) {}
+    }
+
+    _setActorBlur(actor, enabled) {
+        if (!actor)
+            return;
+        try {
+            const existing = actor.get_effect?.(BLUR_EFFECT_NAME);
+            if (enabled) {
+                if (!existing) {
+                    const fx = new Shell.BlurEffect({
+                        mode: Shell.BlurMode.BACKGROUND,
+                        radius: 24,
+                        brightness: 0.78,
+                    });
+                    actor.add_effect_with_name(BLUR_EFFECT_NAME, fx);
+                    this._blurredActors?.add(actor);
+                }
+            } else if (existing) {
+                actor.remove_effect_by_name(BLUR_EFFECT_NAME);
+                this._blurredActors?.delete(actor);
+            }
+        } catch (e) {
+            this._debug(`blur effect error: ${e}`);
+        }
+    }
+
+    _restoreAllBarChrome() {
+        if (this._blurredActors) {
+            for (const actor of Array.from(this._blurredActors)) {
+                try {
+                    actor.remove_effect_by_name(BLUR_EFFECT_NAME);
+                } catch (_e) {}
+            }
+            this._blurredActors.clear();
+        }
+        if (this._origStyles) {
+            for (const [actor, orig] of this._origStyles) {
+                try {
+                    actor.set_style(orig);
+                } catch (_e) {}
+            }
+            this._origStyles.clear();
+        }
+    }
+
+    _applyBarAppearance() {
+        const trans = Boolean(this._translucentBars);
+        const blur = Boolean(this._dynamicBlur);
+        if (!trans && !blur) {
+            this._restoreAllBarChrome();
+            return;
+        }
+        try {
+            const bms = Main.extensionManager?.lookup?.('blur-my-shell@aunetx');
+            if (bms && bms.state === 1)
+                this._debug('note: blur-my-shell is active; disable its panel/dash blur to avoid double blur');
+        } catch (_e) {}
+
+        const { panels, panelBoxes, dockBgs } = this._findBarTargets();
+        const activeSet = new Set([...panels, ...panelBoxes, ...dockBgs]);
+
+        // Restore any stale actors that disappeared or changed
+        if (this._origStyles) {
+            for (const [actor, orig] of Array.from(this._origStyles.entries())) {
+                if (!activeSet.has(actor)) {
+                    try {
+                        actor.remove_effect_by_name(BLUR_EFFECT_NAME);
+                        actor.set_style(orig);
+                    } catch (_e) {}
+                    this._origStyles.delete(actor);
+                    this._blurredActors?.delete(actor);
+                }
+            }
+        }
+
+        const pStyle = blur ? PANEL_BLUR_STYLE : PANEL_TRANS_STYLE;
+        const dStyle = blur ? DOCK_BLUR_STYLE : DOCK_TRANS_STYLE;
+
+        for (const box of panelBoxes)
+            this._setActorStyle(box, PANEL_BOX_TRANS_STYLE);
+        for (const panel of panels) {
+            this._setActorStyle(panel, pStyle);
+            this._setActorBlur(panel, blur);
+        }
+        for (const bg of dockBgs) {
+            this._setActorStyle(bg, dStyle);
+            this._setActorBlur(bg, blur);
+        }
+    }
+
     _remove(win) {
         const entry = this._entries.get(win);
         if (!entry)
@@ -470,6 +718,25 @@ export default class PurrallaxAnchorExtension extends Extension {
         this._overviewHidingId = null;
         this._switchId = null;
         this._shieldId = null;
+
+        if (this._uiChildAddedId) {
+            try {
+                Main.uiGroup.disconnect(this._uiChildAddedId);
+            } catch (_e) {}
+            this._uiChildAddedId = 0;
+        }
+        if (this._barsMonitor) {
+            try {
+                if (this._barsMonitorId)
+                    this._barsMonitor.disconnect(this._barsMonitorId);
+                this._barsMonitor.cancel();
+            } catch (_e) {}
+            this._barsMonitor = null;
+            this._barsMonitorId = 0;
+        }
+        this._restoreAllBarChrome();
+        this._origStyles = null;
+        this._blurredActors = null;
 
         for (const win of Array.from(this._entries.keys())) {
             this._remove(win);

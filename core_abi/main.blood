@@ -211,3 +211,13 @@ pub fn governor_update(mut st: PurrGovernorC, max_fps: u32, cpu_pct: u32) -> i32
     }
     next.target_fps.to_i32()
 }
+
+// Returns unified OS chrome bar accent mode from pure Blood:
+// 0 = disabled, 1 = translucent, 2 = dynamic blur.
+@export("purr_core_bar_accent_mode")
+pub fn bar_accent_mode_c(translucent_bars: i32, dynamic_blur: i32) -> i32 {
+    purrallax_core.bar_accent_code(purrallax_core.AppearanceCfg {
+        translucent_bars: translucent_bars != 0
+        dynamic_blur: dynamic_blur != 0
+    })
+}

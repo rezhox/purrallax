@@ -29,6 +29,8 @@ typedef struct PurrStudioConfig {
     int pause_locked;
     int static_fallback;
     int downscale_1080p;
+    int translucent_bars;
+    int dynamic_blur;
     int depth_pct;       /* 0..100 */
     int speed_pct;       /* 0..100 */
 } PurrStudioConfig;

@@ -69,6 +69,7 @@ _Static_assert(sizeof(purrallax_core_abi_PurrGovernorC) == 16, "purrallax_core_a
 _Static_assert(_Alignof(purrallax_core_abi_PurrGovernorC) == 4, "purrallax_core_abi_PurrGovernorC alignment mismatch");
 #endif
 
+extern int32_t purr_core_bar_accent_mode(int32_t translucent_bars, int32_t dynamic_blur);
 extern int32_t purr_core_camera_init(purrallax_core_abi_PurrCameraC *out);
 extern int32_t purr_core_camera_set_target(purrallax_core_abi_PurrCameraC *cam, double nx, double ny);
 extern int32_t purr_core_camera_step(purrallax_core_abi_PurrCameraC *cam, double dt_sec, double responsiveness);

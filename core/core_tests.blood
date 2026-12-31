@@ -206,3 +206,35 @@ test "playlist midnight wraparound and crossfade clamping" {
     assert crossfade_progress(2000, 1000) == 1.0
     assert crossfade_progress(0, 0) == 1.0
 }
+
+test "appearance bar accent policy defaults off and formats/parses bars.conf" {
+    let def = default_appearance()
+    assert !def.translucent_bars
+    assert !def.dynamic_blur
+    assert bar_accent_mode(def) == .Disabled
+    assert bar_accent_code(def) == 0
+    assert bar_accent_name(def) == "disabled"
+
+    let trans = AppearanceCfg { translucent_bars: true, dynamic_blur: false }
+    assert bar_accent_mode(trans) == .Translucent
+    assert bar_accent_code(trans) == 1
+    assert bar_accent_name(trans) == "translucent"
+
+    // Dynamic blur promotes OS chrome into blurred mode even if translucent toggle is off
+    let blur = AppearanceCfg { translucent_bars: false, dynamic_blur: true }
+    assert bar_accent_mode(blur) == .DynamicBlur
+    assert bar_accent_code(blur) == 2
+    assert bar_accent_name(blur) == "blur"
+
+    let both = AppearanceCfg { translucent_bars: true, dynamic_blur: true }
+    let encoded = format_bars_conf(both)
+    let parsed = parse_bars_conf(encoded)
+    assert parsed.translucent_bars
+    assert parsed.dynamic_blur
+    assert bar_accent_code(parsed) == 2
+
+    let only_t = parse_bars_conf(format_bars_conf(trans))
+    assert only_t.translucent_bars
+    assert !only_t.dynamic_blur
+    assert bar_accent_code(only_t) == 1
+}

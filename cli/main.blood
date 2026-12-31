@@ -19,7 +19,7 @@ fn slice_to_str(buf: [u8], len: u64) -> Option<str> {
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
     let args = std.os.args()
     if args.len() == 0 {
-        std.sys.Stdio.write_out("usage: purrctl <status|set|pointer|fullscreen|occluded|lock|battery|idle|quit> [args...]\n")?
+        std.sys.Stdio.write_out("usage: purrctl <status|set|config|policy|pointer|fullscreen|occluded|lock|battery|idle|quit> [args...]\n")?
         return 1
     }
     let cmd = std.bytes.Bytes.new()

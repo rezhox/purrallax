@@ -1413,6 +1413,26 @@ static void draw_settings(float W, float H, const PurrStudioConfig &cfg) {
     stroke_round(pcard, 8, C_BORDER);
     y += 40 + 16;
 
+    // Appearance card (taskbar translucency & dynamic blur)
+    draw_text(g_f_body_m, D2D1::RectF(x0, y, x1, y + 18), L"Appearance", C_TEXT_SEC); y += 22;
+    float ap_top = y;
+    D2D1_RECT_F apcard = D2D1::RectF(x0, ap_top, x1, ap_top + 2 * 40.0f);
+    fill_round(apcard, 8, C_SIDEBAR);
+    static const wchar_t *aplbl[2] = {
+        L"Translucent taskbar", L"Dynamic bar blur"
+    };
+    int apvals[2] = { cfg.translucent_bars, cfg.dynamic_blur };
+    for (int i = 0; i < 2; i++) {
+        D2D1_RECT_F row = D2D1::RectF(x0, y, x1, y + 40);
+        draw_text(g_f_body, D2D1::RectF(x0 + 16, y, x1 - 68, y + 40), aplbl[i], C_TEXT);
+        draw_switch(D2D1::RectF(x1 - 52, y + 10, x1 - 16, y + 30), apvals[i]);
+        add_hot(row, HOT_TOGGLE, 7 + i);
+        y += 40;
+        if (i == 0) draw_line(x0 + 1, y, x1 - 1, y, C_BORDER);
+    }
+    stroke_round(apcard, 8, C_BORDER);
+    y += 16;
+
     // Storage card
     draw_text(g_f_body_m, D2D1::RectF(x0, y, x1, y + 18), L"Storage", C_TEXT_SEC); y += 24;
     D2D1_RECT_F scard = D2D1::RectF(x0, y, x1, y + 58);
@@ -1583,10 +1603,10 @@ static void handle_click(const HotRect &h) {
     }
     case HOT_TOGGLE: {
         PurrStudioConfig cfg; purr_host_get_config(&cfg);
-        int cur[7] = { cfg.autostart, cfg.pause_fullscreen, cfg.pause_covered,
+        int cur[9] = { cfg.autostart, cfg.pause_fullscreen, cfg.pause_covered,
                        cfg.pause_battery, cfg.pause_locked, cfg.static_fallback,
-                       cfg.downscale_1080p };
-        if (h.a >= 0 && h.a < 7) purr_host_set_toggle(h.a, !cur[h.a]);
+                       cfg.downscale_1080p, cfg.translucent_bars, cfg.dynamic_blur };
+        if (h.a >= 0 && h.a < 9) purr_host_set_toggle(h.a, !cur[h.a]);
         InvalidateRect(g_hwnd, nullptr, FALSE);
         break;
     }

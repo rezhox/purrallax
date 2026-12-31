@@ -796,6 +796,8 @@ def load_config() -> dict:
         "pause_locked": True,
         "static_fallback": True,
         "downscale_1080p": False,
+        "translucent_bars": False,
+        "dynamic_blur": False,
         "autostart": False,
         "last_media": "",
         "last_depth": "",
@@ -1339,6 +1341,29 @@ class PurrallaxApp(Adw.Application):
         if a == "duplicate":
             return "duplicate"
         return "per"
+
+    def _write_bars_conf(self) -> None:
+        trans = bool(self.cfg.get("translucent_bars", False))
+        blur = bool(self.cfg.get("dynamic_blur", False))
+        mode = "blur" if blur else ("translucent" if trans else "disabled")
+        conf_dir = CONFIG_PATH.parent
+        conf_dir.mkdir(parents=True, exist_ok=True)
+        tmp = conf_dir / f"bars.conf.tmp.{os.getpid()}"
+        tmp.write_text(
+            f"translucent_bars={'1' if trans else '0'}\n"
+            f"dynamic_blur={'1' if blur else '0'}\n"
+            f"mode={mode}\n",
+            "utf-8",
+        )
+        tmp.replace(conf_dir / "bars.conf")
+
+    def _push_bars_ipc(self) -> None:
+        tb = "1" if self.cfg.get("translucent_bars", False) else "0"
+        db = "1" if self.cfg.get("dynamic_blur", False) else "0"
+        ok1, _ = send_ipc(f"config translucent_bars {tb}")
+        ok2, _ = send_ipc(f"config dynamic_blur {db}")
+        if not (ok1 and ok2):
+            self._write_bars_conf()
 
     def _write_display_conf(self) -> None:
         CONF_DIR = CONFIG_PATH.parent
@@ -1969,6 +1994,7 @@ class PurrallaxApp(Adw.Application):
             ("pause_locked", "locked"),
         ]:
             send_ipc(f"policy {pk} {'on' if self.cfg.get(ck, True) else 'off'}")
+        self._push_bars_ipc()
 
         self._write_display_conf()
         ok, msg = send_ipc(cmd)
@@ -2796,6 +2822,39 @@ class PurrallaxApp(Adw.Application):
         p_sec.append(p_card)
         box.append(p_sec)
 
+        # Appearance card (GNOME Wayland top bar & dock)
+        ap_sec = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        apl = Gtk.Label(label="Appearance", xalign=0)
+        apl.add_css_class("purr-section-title")
+        ap_sec.append(apl)
+
+        ap_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        ap_card.add_css_class("purr-card")
+        ap_toggles = [
+            ("translucent_bars", "Translucent top bar and dock"),
+            ("dynamic_blur", "Dynamic bar blur"),
+        ]
+        for idx, (key, label) in enumerate(ap_toggles):
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            row.set_margin_top(12)
+            row.set_margin_bottom(12)
+            row.set_margin_start(16)
+            row.set_margin_end(16)
+            if idx < len(ap_toggles) - 1:
+                row.add_css_class("purr-row-sep")
+            lb = Gtk.Label(label=label, xalign=0)
+            lb.set_hexpand(True)
+            sw = Gtk.Switch()
+            sw.add_css_class("purr-switch")
+            sw.set_active(bool(self.cfg.get(key, False)))
+            sw.set_valign(Gtk.Align.CENTER)
+            sw.connect("state-set", lambda _s, state, k=key: self._save_toggle(k, state))
+            row.append(lb)
+            row.append(sw)
+            ap_card.append(row)
+        ap_sec.append(ap_card)
+        box.append(ap_sec)
+
         # Storage card
         s_sec = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         sl = Gtk.Label(label="Storage", xalign=0)
@@ -2881,6 +2940,13 @@ class PurrallaxApp(Adw.Application):
             self.toast("1080p optimization enabled" if state else "1080p optimization disabled")
             if self.selected and self.selected.get("kind") == "video":
                 self._apply_item_headless(self.selected)
+            return False
+        if key in ("translucent_bars", "dynamic_blur"):
+            self._push_bars_ipc()
+            if key == "translucent_bars":
+                self.toast("Translucent bars on" if state else "Translucent bars off")
+            else:
+                self.toast("Dynamic bar blur on" if state else "Dynamic bar blur off")
             return False
         pk_map = {
             "pause_fullscreen": "fullscreen",

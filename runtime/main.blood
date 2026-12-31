@@ -20,6 +20,8 @@ extern service Ipc {
     fn close() = "purr_ipc_close"
     fn shm_commit_ppm(path: std.ffi.CStr) -> i32 = "purr_shm_commit_ppm"
     fn shm_clear() = "purr_shm_clear"
+    fn write_config(name: std.ffi.CStr, buf: [u8]) -> i32 = "purr_ipc_write_config"
+    fn read_config(name: std.ffi.CStr, mut buf: [u8]) -> i32 = "purr_ipc_read_config"
 }
 
 @derive(Copy)
@@ -32,6 +34,8 @@ struct RuntimeCfg {
     policy_occluded: bool
     policy_battery: bool
     policy_locked: bool
+    translucent_bars: bool
+    dynamic_blur: bool
 }
 
 fn default_cfg() -> RuntimeCfg {
@@ -44,6 +48,34 @@ fn default_cfg() -> RuntimeCfg {
         policy_occluded: true
         policy_battery: true
         policy_locked: true
+        translucent_bars: false
+        dynamic_blur: false
+    }
+}
+
+fn appearance_of(cfg: RuntimeCfg) -> purrallax_core.AppearanceCfg {
+    purrallax_core.AppearanceCfg {
+        translucent_bars: cfg.translucent_bars
+        dynamic_blur: cfg.dynamic_blur
+    }
+}
+
+fn sync_bars_conf(cfg: RuntimeCfg) needs { Ipc } {
+    let text = purrallax_core.format_bars_conf(appearance_of(cfg))
+    let b = std.bytes.Bytes.new()
+    b.push_str(text)
+    let _ = Ipc.write_config(c"bars.conf", b)
+}
+
+fn load_bars_conf(mut cfg: RuntimeCfg) needs { Ipc } {
+    let buf = Vec.filled<u8>(512, 0)
+    let n = Ipc.read_config(c"bars.conf", mut buf)
+    if n > 0 {
+        if slice_to_str(buf, n.to_u64()) is .Some(text) {
+            let a = purrallax_core.parse_bars_conf(text)
+            cfg.translucent_bars = a.translucent_bars
+            cfg.dynamic_blur = a.dynamic_blur
+        }
     }
 }
 
@@ -86,7 +118,10 @@ fn format_status(s: purrallax_core.EngineState, cfg: RuntimeCfg, media: str, dep
     let poc = bflag(cfg.policy_occluded)
     let pbt = bflag(cfg.policy_battery)
     let plk = bflag(cfg.policy_locked)
-    "kind=$k worker=$w pid=$pid idle=$idl fullscreen=$fs occluded=$occ locked=$lck battery=$bat depth_pct=${cfg.depth_pct} speed_pct=${cfg.speed_pct} fps=${cfg.max_fps} fit=$fn_ pol_fs=$pfs pol_occ=$poc pol_bat=$pbt pol_lck=$plk media=$media depth=$depth\n"
+    let tb = bflag(cfg.translucent_bars)
+    let db = bflag(cfg.dynamic_blur)
+    let bm = purrallax_core.bar_accent_name(appearance_of(cfg))
+    "kind=$k worker=$w pid=$pid idle=$idl fullscreen=$fs occluded=$occ locked=$lck battery=$bat depth_pct=${cfg.depth_pct} speed_pct=${cfg.speed_pct} fps=${cfg.max_fps} fit=$fn_ pol_fs=$pfs pol_occ=$poc pol_bat=$pbt pol_lck=$plk translucent_bars=$tb dynamic_blur=$db bar_mode=$bm media=$media depth=$depth\n"
 }
 
 fn parse_bool_word(v: str) -> bool {
@@ -212,6 +247,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError
 
         let st = purrallax_core.initial_state()
         let cfg = default_cfg()
+        load_bars_conf(mut cfg)
         let media = ""
         let depth = ""
         let poster = ""
@@ -315,8 +351,16 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError
                         let fv = parts[2]
                         cfg.fit_mode = if fv == "fit" { 1 } else if fv == "center" { 2 } else { 0 }
                         fwd = "fit ${cfg.fit_mode}\n"
+                    } else if ckey == "translucent_bars" {
+                        cfg.translucent_bars = parse_bool_word(parts[2])
+                        sync_bars_conf(cfg)
+                    } else if ckey == "dynamic_blur" {
+                        cfg.dynamic_blur = parse_bool_word(parts[2])
+                        sync_bars_conf(cfg)
                     }
-                    forward_line(fwd)
+                    if !fwd.is_empty() {
+                        forward_line(fwd)
+                    }
                     reply_msg = format_status(st, cfg, media, depth, Ipc.worker_pid())
                 } else if cmd == "pointer" && parts.len() > 2 {
                     pending_sig = .Some(.PointerMoved)

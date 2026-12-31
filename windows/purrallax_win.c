@@ -152,6 +152,8 @@ static int g_pause_locked = 0;
 static int g_pause_covered = 1;
 static int g_static_fallback = 1;
 static int g_downscale_1080p = 0;
+static int g_translucent_bars = 0;
+static int g_dynamic_blur = 0;
 static int g_depth_pct = 45;
 static wchar_t g_active_play_path[MAX_PATH * 4] = {0};
 static volatile LONG g_ds_busy = 0;
@@ -238,6 +240,8 @@ static void load_config(void) {
     g_pause_covered = GetPrivateProfileIntW(PURR_CFG_SECTION, L"pause_covered", 1, g_cfg_path) ? 1 : 0;
     g_static_fallback = GetPrivateProfileIntW(PURR_CFG_SECTION, L"static_fallback", 1, g_cfg_path) ? 1 : 0;
     g_downscale_1080p = GetPrivateProfileIntW(PURR_CFG_SECTION, L"downscale_1080p", 0, g_cfg_path) ? 1 : 0;
+    g_translucent_bars = GetPrivateProfileIntW(PURR_CFG_SECTION, L"translucent_bars", 0, g_cfg_path) ? 1 : 0;
+    g_dynamic_blur = GetPrivateProfileIntW(PURR_CFG_SECTION, L"dynamic_blur", 0, g_cfg_path) ? 1 : 0;
     g_depth_pct = GetPrivateProfileIntW(PURR_CFG_SECTION, L"depth", 45, g_cfg_path);
     g_speed_pct = GetPrivateProfileIntW(PURR_CFG_SECTION, L"speed", 30, g_cfg_path);
 }
@@ -262,6 +266,8 @@ static void save_config(void) {
     save_int(L"pause_locked", g_pause_locked);
     save_int(L"static_fallback", g_static_fallback);
     save_int(L"downscale_1080p", g_downscale_1080p);
+    save_int(L"translucent_bars", g_translucent_bars);
+    save_int(L"dynamic_blur", g_dynamic_blur);
     save_int(L"depth", g_depth_pct);
     save_int(L"speed", g_speed_pct);
 }
@@ -930,6 +936,82 @@ static void restore_static_fallback(void) {
         SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, g_orig_wallpaper, SPIF_UPDATEINIFILE | SPIF_SENDWININICHANGE);
 }
 
+/* ------------------------------------------------------------------ taskbar chrome */
+typedef enum {
+    PURR_ACCENT_DISABLED = 0,
+    PURR_ACCENT_ENABLE_GRADIENT = 1,
+    PURR_ACCENT_ENABLE_TRANSPARENTGRADIENT = 2,
+    PURR_ACCENT_ENABLE_BLURBEHIND = 3,
+    PURR_ACCENT_ENABLE_ACRYLICBLURBEHIND = 4
+} PurrAccentState;
+
+typedef struct {
+    PurrAccentState AccentState;
+    DWORD AccentFlags;
+    DWORD GradientColor; /* AABBGGRR */
+    DWORD AnimationId;
+} PurrAccentPolicy;
+
+typedef struct {
+    int Attribute; /* 19 = WCA_ACCENT_POLICY */
+    PVOID Data;
+    ULONG SizeOfData;
+} PurrWinCompAttrData;
+
+typedef BOOL (WINAPI *PFN_SetWindowCompositionAttribute)(HWND, PurrWinCompAttrData *);
+static PFN_SetWindowCompositionAttribute g_set_wca = NULL;
+static int g_set_wca_probed = 0;
+
+static void apply_taskbar_accent_hwnd(HWND tray, int mode) {
+    if (!tray || !IsWindow(tray)) return;
+    if (!g_set_wca_probed) {
+        g_set_wca_probed = 1;
+        HMODULE u32 = GetModuleHandleW(L"user32.dll");
+        if (u32) g_set_wca = (PFN_SetWindowCompositionAttribute)GetProcAddress(u32, "SetWindowCompositionAttribute");
+    }
+    if (!g_set_wca) return;
+
+    PurrAccentPolicy pol;
+    ZeroMemory(&pol, sizeof(pol));
+    PurrWinCompAttrData data = { 19 /* WCA_ACCENT_POLICY */, &pol, (ULONG)sizeof(pol) };
+
+    if (mode == 2) {
+        pol.AccentState = PURR_ACCENT_ENABLE_ACRYLICBLURBEHIND;
+        pol.AccentFlags = 2;
+        pol.GradientColor = 0x3D141210u; /* subtle matte dark acrylic */
+        if (!g_set_wca(tray, &data)) {
+            pol.AccentState = PURR_ACCENT_ENABLE_BLURBEHIND;
+            pol.GradientColor = 0x33141210u;
+            g_set_wca(tray, &data);
+        }
+    } else if (mode == 1) {
+        pol.AccentState = PURR_ACCENT_ENABLE_TRANSPARENTGRADIENT;
+        pol.AccentFlags = 2;
+        pol.GradientColor = 0x33141210u;
+        g_set_wca(tray, &data);
+    } else {
+        pol.AccentState = PURR_ACCENT_DISABLED;
+        g_set_wca(tray, &data);
+    }
+}
+
+static BOOL CALLBACK enum_tray_cb(HWND hwnd, LPARAM lp) {
+    int mode = (int)lp;
+    wchar_t cls[64];
+    if (GetClassNameW(hwnd, cls, ARRAYSIZE(cls)) &&
+        (!wcscmp(cls, L"Shell_TrayWnd") || !wcscmp(cls, L"Shell_SecondaryTrayWnd"))) {
+        apply_taskbar_accent_hwnd(hwnd, mode);
+    }
+    return TRUE;
+}
+
+static void apply_taskbar_appearance(int force_disable) {
+    int mode = force_disable ? 0 : purr_core_bar_accent_mode(g_translucent_bars, g_dynamic_blur);
+    EnumWindows(enum_tray_cb, (LPARAM)mode);
+}
+
+static volatile LONG g_pending_bars = 0;
+
 /* ------------------------------------------------------------------ occlusion */
 typedef struct { RECT mon; int covered; int fullscreen; } CoverCtx;
 static BOOL CALLBACK cover_window_cb(HWND h, LPARAM lp) {
@@ -1426,10 +1508,12 @@ static void handle_pipe_cmd(HANDLE pipe, char *line) {
         _snprintf_s(buf, sizeof(buf), _TRUNCATE,
             "video=%s\nlibrary=%s\npaused=%ld\nfit=%d\ndisplay=%d\narrange=%d\nfps=%d\n"
             "autostart=%d\npause_fs=%d\npause_cov=%d\npause_bat=%d\npause_lock=%d\n"
-            "static_fb=%d\ndownscale_1080p=%d\ndepth=%d\nspeed=%d\nEND\n",
+            "static_fb=%d\ndownscale_1080p=%d\ntranslucent_bars=%d\ndynamic_blur=%d\n"
+            "depth=%d\nspeed=%d\nEND\n",
             vid_u8, lib_u8, g_paused, g_mode, g_display_idx, g_arrangement_idx, g_cap_fps,
             is_autostart_enabled(), g_pause_fullscreen, g_pause_covered, g_pause_battery,
-            g_pause_locked, g_static_fallback, g_downscale_1080p, g_depth_pct, g_speed_pct);
+            g_pause_locked, g_static_fallback, g_downscale_1080p, g_translucent_bars,
+            g_dynamic_blur, g_depth_pct, g_speed_pct);
         LeaveCriticalSection(&g_cmd_lock);
         pipe_write_str(pipe, buf);
     } else if (!strcmp(line, "monitors")) {
@@ -1499,6 +1583,14 @@ static void handle_pipe_cmd(HANDLE pipe, char *line) {
             case 6:
                 g_downscale_1080p = val ? 1 : 0;
                 if (!g_is_image) InterlockedExchange(&g_pending_reload, 1);
+                break;
+            case 7:
+                g_translucent_bars = val ? 1 : 0;
+                InterlockedExchange(&g_pending_bars, 1);
+                break;
+            case 8:
+                g_dynamic_blur = val ? 1 : 0;
+                InterlockedExchange(&g_pending_bars, 1);
                 break;
             default: break;
             }
@@ -1572,7 +1664,11 @@ static void do_command(UINT cmd) {
 
 static LRESULT CALLBACK ctrl_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (WM_PURR_CMD && msg == WM_PURR_CMD) { do_command((UINT)wp); return 0; }
-    if (g_tray_recreate_msg && msg == g_tray_recreate_msg) { g_tray_added = 0; add_tray_icon(0); return 0; }
+    if (g_tray_recreate_msg && msg == g_tray_recreate_msg) {
+        g_tray_added = 0; add_tray_icon(0);
+        if (g_translucent_bars || g_dynamic_blur) InterlockedExchange(&g_pending_bars, 1);
+        return 0;
+    }
     switch (msg) {
     case WM_PURR_IPC_ACTION: return 0;
     case PURR_TRAY_MSG:
@@ -1687,6 +1783,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show) {
 
     blood_thread_enter();
     purr_core_engine_init(&g_core);
+    if (g_translucent_bars || g_dynamic_blur) apply_taskbar_appearance(0);
 
     /* At Windows login, Explorer/Progman/WorkerW or DXGI may not be ready yet.
        Retry cleanly instead of silently exiting! */
@@ -1766,10 +1863,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show) {
             purr_core_engine_step(&g_core, 7, (uint64_t)g_mon_count);
             reset_pacing();
             if (g_has_frame) present_current();
+            if (g_translucent_bars || g_dynamic_blur) apply_taskbar_appearance(0);
             last_poll_ms = 0;
         }
         if (InterlockedExchange(&g_pending_fit, 0)) {
             if (g_has_frame && !g_d3d_sleeping) present_current();
+        }
+        if (InterlockedExchange(&g_pending_bars, 0)) {
+            apply_taskbar_appearance(0);
         }
 
         /* Throttle OS policy / occlusion queries to ~2 Hz in a SINGLE EnumWindows pass
@@ -1909,6 +2010,7 @@ cleanup:
     if (g_ipc_stop_evt) CloseHandle(g_ipc_stop_evt);
     close_video_reader();
     release_d3d();
+    apply_taskbar_appearance(1);
     WTSUnRegisterSessionNotification(g_ctrl);
     blood_thread_leave();
     MFShutdown();

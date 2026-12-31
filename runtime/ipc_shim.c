@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -39,6 +40,74 @@ static void resolve_socket_path(char *out, size_t cap) {
     } else {
         snprintf(out, cap, "/tmp/purrallax-%ld.sock", (long)getuid());
     }
+}
+
+static int resolve_config_path(const char *name, char *dir_out, size_t dir_cap, char *file_out, size_t file_cap) {
+    if (!name || name[0] == '\0' || strchr(name, '/') || strstr(name, "..")) return -1;
+    const char *xdg = getenv("XDG_CONFIG_HOME");
+    if (xdg && xdg[0] != '\0') {
+        snprintf(dir_out, dir_cap, "%s/purrallax", xdg);
+    } else {
+        const char *home = getenv("HOME");
+        if (!home || home[0] == '\0') return -2;
+        snprintf(dir_out, dir_cap, "%s/.config/purrallax", home);
+    }
+    snprintf(file_out, file_cap, "%s/%s", dir_out, name);
+    return 0;
+}
+
+static int mkdir_p(const char *path) {
+    char tmp[512];
+    snprintf(tmp, sizeof(tmp), "%s", path);
+    size_t len = strlen(tmp);
+    if (len == 0) return -1;
+    if (tmp[len - 1] == '/') tmp[len - 1] = '\0';
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
+            *p = '/';
+        }
+    }
+    if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
+    return 0;
+}
+
+int32_t purr_ipc_write_config(const char *name, const uint8_t *buf, uint64_t len) {
+    char dir[512], path[640], tmp[680];
+    if (resolve_config_path(name, dir, sizeof(dir), path, sizeof(path)) != 0) return -1;
+    if (mkdir_p(dir) != 0) return -2;
+    snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", path, (long)getpid());
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return -3;
+    size_t sent = 0;
+    while (sent < (size_t)len) {
+        ssize_t n = write(fd, buf + sent, (size_t)len - sent);
+        if (n <= 0) {
+            close(fd);
+            unlink(tmp);
+            return -4;
+        }
+        sent += (size_t)n;
+    }
+    close(fd);
+    if (rename(tmp, path) != 0) {
+        unlink(tmp);
+        return -5;
+    }
+    return 0;
+}
+
+int32_t purr_ipc_read_config(const char *name, uint8_t *buf, uint64_t cap) {
+    char dir[512], path[640];
+    if (resolve_config_path(name, dir, sizeof(dir), path, sizeof(path)) != 0) return -1;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -2;
+    ssize_t n = read(fd, buf, (size_t)(cap > 0 ? cap - 1 : 0));
+    close(fd);
+    if (n < 0) return -3;
+    buf[n] = '\0';
+    return (int32_t)n;
 }
 
 int32_t purr_ipc_listen(void) {

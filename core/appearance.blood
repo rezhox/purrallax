@@ -1,0 +1,76 @@
+namespace purrallax_core
+
+// Cross-platform OS chrome appearance policy (Linux top bar / dock, Windows taskbar).
+// Both toggles default to false so Purrallax never alters OS chrome unless opted in.
+
+@derive(Copy, Eq)
+pub enum BarAccentMode {
+    Disabled
+    Translucent
+    DynamicBlur
+}
+
+@derive(Copy, Eq)
+pub struct AppearanceCfg {
+    pub translucent_bars: bool
+    pub dynamic_blur: bool
+}
+
+pub fn default_appearance() -> AppearanceCfg {
+    AppearanceCfg {
+        translucent_bars: false
+        dynamic_blur: false
+    }
+}
+
+pub fn bar_accent_mode(a: AppearanceCfg) -> BarAccentMode {
+    if a.dynamic_blur {
+        .DynamicBlur
+    } else if a.translucent_bars {
+        .Translucent
+    } else {
+        .Disabled
+    }
+}
+
+pub fn bar_accent_code(a: AppearanceCfg) -> i32 {
+    match bar_accent_mode(a) {
+        .Disabled => 0
+        .Translucent => 1
+        .DynamicBlur => 2
+    }
+}
+
+pub fn bar_accent_name(a: AppearanceCfg) -> str {
+    match bar_accent_mode(a) {
+        .Disabled => "disabled"
+        .Translucent => "translucent"
+        .DynamicBlur => "blur"
+    }
+}
+
+pub fn format_bars_conf(a: AppearanceCfg) -> str {
+    let t = if a.translucent_bars { "1" } else { "0" }
+    let b = if a.dynamic_blur { "1" } else { "0" }
+    let m = bar_accent_name(a)
+    "translucent_bars=$t\ndynamic_blur=$b\nmode=$m\n"
+}
+
+pub fn parse_bars_bool(v: str) -> bool {
+    let s = v.trim()
+    s == "on" || s == "1" || s == "true"
+}
+
+pub fn parse_bars_conf(text: str) -> AppearanceCfg {
+    let a = default_appearance()
+    let lines = text.split("\n")
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with("translucent_bars=") {
+            a.translucent_bars = parse_bars_bool(line[17..line.len()])
+        } else if line.starts_with("dynamic_blur=") {
+            a.dynamic_blur = parse_bars_bool(line[13..line.len()])
+        }
+    }
+    a
+}

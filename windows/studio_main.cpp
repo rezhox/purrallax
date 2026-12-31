@@ -34,6 +34,7 @@ static wchar_t g_active_media[MAX_PATH * 4] = {};
 static wchar_t g_library_dir[MAX_PATH * 4] = {};
 static int g_paused = 0, g_fit = 0, g_display = -1, g_arrange = 0, g_fps = 0;
 static int g_autostart = 0, g_pfs = 1, g_pcov = 1, g_pbat = 1, g_plock = 0, g_sfb = 1, g_ds1080 = 0;
+static int g_trans_bars = 0, g_dyn_blur = 0;
 static int g_depth = 45, g_speed = 30;
 static int g_preview_sent = -1;
 static ULONGLONG g_last_sync_ms = 0;
@@ -105,6 +106,8 @@ static void sync_state_from_host(bool force = false) {
         else if (k == "pause_lock") g_plock = atoi(v.c_str());
         else if (k == "static_fb") g_sfb = atoi(v.c_str());
         else if (k == "downscale_1080p") g_ds1080 = atoi(v.c_str());
+        else if (k == "translucent_bars") g_trans_bars = atoi(v.c_str());
+        else if (k == "dynamic_blur") g_dyn_blur = atoi(v.c_str());
         else if (k == "depth") g_depth = atoi(v.c_str());
         else if (k == "speed") g_speed = atoi(v.c_str());
     }
@@ -214,6 +217,8 @@ void purr_host_get_config(PurrStudioConfig *out) {
     out->pause_locked = g_plock;
     out->static_fallback = g_sfb;
     out->downscale_1080p = g_ds1080;
+    out->translucent_bars = g_trans_bars;
+    out->dynamic_blur = g_dyn_blur;
     out->depth_pct = g_depth;
     out->speed_pct = g_speed;
 }
