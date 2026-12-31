@@ -100,6 +100,10 @@ class PurrallaxWallpaperService : WallpaperService() {
                 codec.start()
 
                 val info = MediaCodec.BufferInfo()
+                val fpsCapStr = getSharedPreferences("purrallax", MODE_PRIVATE).getString("fps_cap", "30") ?: "30"
+                val fpsCap = if (fpsCapStr == "Auto") 120 else (fpsCapStr.toIntOrNull() ?: 30)
+                val minFrameNs = 1_000_000_000L / fpsCap.coerceIn(15, 240)
+                var lastRenderNs = 0L
                 var startNs = System.nanoTime()
                 while (running.get()) {
                     val inIdx = codec.dequeueInputBuffer(10_000)
@@ -121,7 +125,10 @@ class PurrallaxWallpaperService : WallpaperService() {
                         val targetNs = startNs + info.presentationTimeUs * 1_000L
                         val sleepMs = (targetNs - System.nanoTime()) / 1_000_000L
                         if (sleepMs > 1) Thread.sleep(sleepMs)
-                        codec.releaseOutputBuffer(outIdx, true) // Render straight on hardware Surface
+                        val nowNs = System.nanoTime()
+                        val render = (lastRenderNs == 0L) || (nowNs - lastRenderNs >= minFrameNs - 1_500_000L)
+                        codec.releaseOutputBuffer(outIdx, render)
+                        if (render) lastRenderNs = nowNs
                     }
                 }
             } finally {

@@ -567,22 +567,80 @@ def svg_icon(name: str, color: str = "#8e9193", size: int = 16) -> Gtk.Image:
     return img
 
 
-def get_thumb_path(media: Path) -> Path | None:
+_PORTRAIT_CACHE: dict[str, bool] = {}
+
+
+def is_media_portrait(media: Path) -> bool:
+    """Return True if local image or video has portrait aspect ratio (h > w)."""
+    try:
+        st = media.stat()
+        ck = f"{media}:{st.st_size}:{st.st_mtime_ns}"
+    except OSError:
+        return False
+    if ck in _PORTRAIT_CACHE:
+        return _PORTRAIT_CACHE[ck]
+    res = False
+    ext = media.suffix.lower()
+    if ext in (".png", ".jpg", ".jpeg", ".webp", ".ppm"):
+        try:
+            _fmt, w, h = GdkPixbuf.Pixbuf.get_file_info(str(media))
+            res = bool(w and h and h > w * 1.15)
+        except Exception:
+            res = False
+    elif ext in VIDEO_EXTS:
+        try:
+            out = subprocess.check_output(
+                [
+                    "ffprobe", "-v", "error", "-select_streams", "v:0",
+                    "-show_entries", "stream=width,height:stream_side_data=rotation",
+                    "-of", "json", str(media),
+                ],
+                timeout=3,
+                stderr=subprocess.DEVNULL,
+            )
+            data = json.loads(out.decode("utf-8", errors="ignore"))
+            streams = data.get("streams") or []
+            if streams:
+                s0 = streams[0]
+                w = int(s0.get("width") or 0)
+                h = int(s0.get("height") or 0)
+                rot = 0
+                for sd in (s0.get("side_data_list") or []):
+                    if "rotation" in sd:
+                        rot = abs(int(round(float(sd["rotation"]))))
+                        break
+                if rot in (90, 270):
+                    w, h = h, w
+                res = bool(w and h and h > w * 1.15)
+        except Exception:
+            res = False
+    _PORTRAIT_CACHE[ck] = res
+    return res
+
+
+def get_thumb_path(media: Path, portrait: bool | None = None) -> Path | None:
     ext = media.suffix.lower()
     if ext in (".png", ".jpg", ".jpeg", ".webp"):
         return media
     if ext not in VIDEO_EXTS and ext != ".ppm":
         return None
+    if portrait is None:
+        portrait = is_media_portrait(media)
     THUMB_DIR.mkdir(parents=True, exist_ok=True)
     stat = media.stat()
     key = hashlib.sha256(f"{media}:{stat.st_size}:{stat.st_mtime_ns}".encode()).hexdigest()[:16]
-    out = THUMB_DIR / f"{key}.jpg"
+    out = THUMB_DIR / (f"p_{key}.jpg" if portrait else f"{key}.jpg")
     if out.is_file():
         return out
     cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", str(media)]
     if ext in VIDEO_EXTS:
         cmd += ["-ss", "00:00:00.5"]
-    cmd += ["-frames:v", "1", "-vf", "scale=640:400:force_original_aspect_ratio=increase,crop=640:400", str(out)]
+    vf = (
+        "scale=360:640:force_original_aspect_ratio=increase,crop=360:640"
+        if portrait
+        else "scale=640:400:force_original_aspect_ratio=increase,crop=640:400"
+    )
+    cmd += ["-frames:v", "1", "-vf", vf, str(out)]
     try:
         subprocess.run(cmd, timeout=5, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return out if out.is_file() else None
@@ -590,23 +648,31 @@ def get_thumb_path(media: Path) -> Path | None:
         return None
 
 
-def get_video_reel(media: Path) -> list[Gdk.Texture]:
+def get_video_reel(media: Path, portrait: bool | None = None) -> list[Gdk.Texture]:
     """Extract a lightweight looping preview reel (260x152 @ 8fps, 24 frames max) with ffmpeg.
     Zero GStreamer threads, zero GtkGstMediaFileBuiltin crashes, works on 4K HEVC/AV1/MKV/WebM."""
+    if portrait is None:
+        portrait = is_media_portrait(media)
     THUMB_DIR.mkdir(parents=True, exist_ok=True)
     stat = media.stat()
     key = hashlib.sha256(f"{media}:{stat.st_size}:{stat.st_mtime_ns}".encode()).hexdigest()[:16]
-    reel_dir = THUMB_DIR / f"reel_{key}"
+    prefix = "reel_p_" if portrait else "reel_"
+    reel_dir = THUMB_DIR / f"{prefix}{key}"
     done_marker = reel_dir / ".done"
     if not done_marker.is_file():
-        tmp_dir = THUMB_DIR / f"reel_tmp_{key}"
+        tmp_dir = THUMB_DIR / f"{prefix}tmp_{key}"
         if tmp_dir.exists():
             shutil.rmtree(tmp_dir, ignore_errors=True)
         tmp_dir.mkdir(parents=True, exist_ok=True)
+        vf = (
+            "fps=8,scale=260:152:force_original_aspect_ratio=decrease"
+            if portrait
+            else "fps=8,scale=260:152:force_original_aspect_ratio=increase,crop=260:152"
+        )
         cmd = [
             "ffmpeg", "-y", "-loglevel", "error",
             "-i", str(media),
-            "-vf", "fps=8,scale=260:152:force_original_aspect_ratio=increase,crop=260:152",
+            "-vf", vf,
             "-frames:v", "24",
             "-q:v", "5",
             str(tmp_dir / "f_%03d.jpg"),
@@ -647,6 +713,16 @@ def load_cover_texture(path: Path, width: int, height: int) -> Gdk.Texture | Non
         cropped = scaled.new_subpixbuf(ox, oy, width, height)
         fmt = Gdk.MemoryFormat.R8G8B8A8 if cropped.get_has_alpha() else Gdk.MemoryFormat.R8G8B8
         return Gdk.MemoryTexture.new(cropped.get_width(), cropped.get_height(), fmt, cropped.read_pixel_bytes(), cropped.get_rowstride())
+    except Exception:
+        return None
+
+
+def load_contain_texture(path: Path, max_width: int, max_height: int) -> Gdk.Texture | None:
+    """Scale proportionally to fit inside (max_width, max_height) without cropping."""
+    try:
+        pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(path), max_width, max_height, True)
+        fmt = Gdk.MemoryFormat.R8G8B8A8 if pb.get_has_alpha() else Gdk.MemoryFormat.R8G8B8
+        return Gdk.MemoryTexture.new(pb.get_width(), pb.get_height(), fmt, pb.read_pixel_bytes(), pb.get_rowstride())
     except Exception:
         return None
 
@@ -1095,15 +1171,10 @@ class PurrallaxApp(Adw.Application):
         scroll.set_propagate_natural_width(False)
         scroll.set_propagate_natural_height(False)
         scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        self.lib_grid = Gtk.Grid()
-        self.lib_grid.set_row_spacing(18)
-        self.lib_grid.set_column_spacing(16)
-        self.lib_grid.set_column_homogeneous(True)
-        self.lib_grid.set_row_homogeneous(False)
-        self.lib_grid.set_hexpand(True)
-        self.lib_grid.set_valign(Gtk.Align.START)
-        self.lib_grid.set_halign(Gtk.Align.FILL)
-        scroll.set_child(self.lib_grid)
+        self.lib_sections = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
+        self.lib_sections.set_hexpand(True)
+        self.lib_sections.set_valign(Gtk.Align.START)
+        scroll.set_child(self.lib_sections)
         center.append(scroll)
 
         self.lib_empty = Gtk.Label(label="No wallpapers yet. Click Add or browse Community.")
@@ -1291,64 +1362,91 @@ class PurrallaxApp(Adw.Application):
         if ok:
             self.toast(f"Fit: {val}")
 
+    def _build_lib_card(self, it: dict, portrait: bool) -> Gtk.Widget:
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        card.set_valign(Gtk.Align.START)
+        card.set_vexpand(False)
+        card.set_halign(Gtk.Align.FILL)
+        card.set_hexpand(True)
+        card.set_focusable(False)
+        thumb_path = get_thumb_path(it["media"], portrait=portrait)
+        aspect = Gtk.AspectFrame(xalign=0.5, yalign=0.5, ratio=(0.5625 if portrait else 1.6), obey_child=False)
+        aspect.set_hexpand(True)
+        aspect.set_halign(Gtk.Align.FILL)
+        frame = Gtk.Frame()
+        frame.add_css_class("purr-thumb-frame")
+        frame.set_overflow(Gtk.Overflow.HIDDEN)
+        frame.set_hexpand(True)
+        frame.set_vexpand(True)
+        tw, th = (360, 640) if portrait else (480, 300)
+        tex = load_cover_texture(thumb_path, tw, th) if (thumb_path and thumb_path.is_file()) else None
+        if tex is not None:
+            frame.set_child(self._make_cover_pic(tex))
+        else:
+            lbl = Gtk.Label(label=it["kind"].capitalize())
+            lbl.add_css_class("purr-muted")
+            frame.set_child(lbl)
+        aspect.set_child(frame)
+        card.append(aspect)
+
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        text.set_valign(Gtk.Align.START)
+        t = Gtk.Label(label=it["title"], xalign=0)
+        t.set_ellipsize(Pango.EllipsizeMode.END)
+        t.add_css_class("purr-item-title")
+        k = Gtk.Label(label=it["kind"].capitalize(), xalign=0)
+        k.add_css_class("purr-item-meta")
+        text.append(t)
+        text.append(k)
+        card.append(text)
+
+        motion = Gtk.EventControllerMotion.new()
+        motion.connect("enter", lambda _m, _x, _y, fr=frame: fr.add_css_class("hover"))
+        motion.connect("leave", lambda _m, fr=frame: fr.remove_css_class("hover"))
+        card.add_controller(motion)
+
+        click = Gtk.GestureClick.new()
+        click.connect("released", lambda _g, _n, _x, _y, item=it: self.select_item(item))
+        card.add_controller(click)
+        card.set_cursor_from_name("pointer")
+
+        self.tile_frames[str(it["media"])] = frame
+        return card
+
     def refresh_library(self) -> None:
-        while (ch := self.lib_grid.get_first_child()) is not None:
-            self.lib_grid.remove(ch)
+        while (ch := self.lib_sections.get_first_child()) is not None:
+            self.lib_sections.remove(ch)
         self.tile_frames.clear()
         self.items = scan_library(Path(self.cfg["wallpaper_dir"]))
         n = len(self.items)
         self.lib_count.set_label(f"{n} item" + ("" if n == 1 else "s"))
         self.lib_empty.set_visible(n == 0)
 
-        for idx, it in enumerate(self.items):
-            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-            card.set_valign(Gtk.Align.START)
-            card.set_vexpand(False)
-            card.set_halign(Gtk.Align.FILL)
-            card.set_hexpand(True)
-            card.set_focusable(False)
-            thumb_path = get_thumb_path(it["media"])
-            aspect = Gtk.AspectFrame(xalign=0.5, yalign=0.5, ratio=1.6, obey_child=False)
-            aspect.set_hexpand(True)
-            aspect.set_halign(Gtk.Align.FILL)
-            frame = Gtk.Frame()
-            frame.add_css_class("purr-thumb-frame")
-            frame.set_overflow(Gtk.Overflow.HIDDEN)
-            frame.set_hexpand(True)
-            frame.set_vexpand(True)
-            tex = load_cover_texture(thumb_path, 480, 300) if (thumb_path and thumb_path.is_file()) else None
-            if tex is not None:
-                frame.set_child(self._make_cover_pic(tex))
-            else:
-                lbl = Gtk.Label(label=it["kind"].capitalize())
-                lbl.add_css_class("purr-muted")
-                frame.set_child(lbl)
-            aspect.set_child(frame)
-            card.append(aspect)
+        desktop_items = [it for it in self.items if not is_media_portrait(it["media"])]
+        mobile_items = [it for it in self.items if is_media_portrait(it["media"])]
+        show_headers = bool(desktop_items and mobile_items)
 
-            text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-            text.set_valign(Gtk.Align.START)
-            t = Gtk.Label(label=it["title"], xalign=0)
-            t.set_ellipsize(Pango.EllipsizeMode.END)
-            t.add_css_class("purr-item-title")
-            k = Gtk.Label(label=it["kind"].capitalize(), xalign=0)
-            k.add_css_class("purr-item-meta")
-            text.append(t)
-            text.append(k)
-            card.append(text)
+        def attach_section(title: str, group: list[dict], cols: int, portrait: bool) -> None:
+            if not group:
+                return
+            if show_headers:
+                hdr = Gtk.Label(label=title, xalign=0)
+                hdr.add_css_class("purr-section-title")
+                self.lib_sections.append(hdr)
+            grid = Gtk.Grid()
+            grid.set_row_spacing(18)
+            grid.set_column_spacing(16)
+            grid.set_column_homogeneous(True)
+            grid.set_row_homogeneous(False)
+            grid.set_hexpand(True)
+            grid.set_valign(Gtk.Align.START)
+            grid.set_halign(Gtk.Align.FILL)
+            for idx, it in enumerate(group):
+                grid.attach(self._build_lib_card(it, portrait), idx % cols, idx // cols, 1, 1)
+            self.lib_sections.append(grid)
 
-            motion = Gtk.EventControllerMotion.new()
-            motion.connect("enter", lambda _m, _x, _y, fr=frame: fr.add_css_class("hover"))
-            motion.connect("leave", lambda _m, fr=frame: fr.remove_css_class("hover"))
-            card.add_controller(motion)
-
-            click = Gtk.GestureClick.new()
-            click.connect("released", lambda _g, _n, _x, _y, item=it: self.select_item(item))
-            card.add_controller(click)
-            card.set_cursor_from_name("pointer")
-
-            self.tile_frames[str(it["media"])] = frame
-            self.lib_grid.attach(card, idx % 3, idx // 3, 1, 1)
+        attach_section("Desktop", desktop_items, 3, False)
+        attach_section("Mobile", mobile_items, 5, True)
 
         if self.items and not self.selected:
             self.select_item(self.items[0])
@@ -1389,13 +1487,18 @@ class PurrallaxApp(Adw.Application):
             else:
                 fr.remove_css_class("selected")
 
+        portrait = is_media_portrait(item["media"])
+        self.insp_pic.set_content_fit(Gtk.ContentFit.CONTAIN if portrait else Gtk.ContentFit.COVER)
+
         # Instant cached still texture swap — zero disk stall, zero flicker, zero dancing!
-        tex = self._insp_tex_cache.get(key)
+        cache_key = f"{key}:{'p' if portrait else 'l'}"
+        tex = self._insp_tex_cache.get(cache_key)
         if tex is None:
-            thumb = get_thumb_path(item["media"])
-            tex = load_cover_texture(thumb, 260, 152) if thumb else None
+            thumb = get_thumb_path(item["media"], portrait=portrait)
+            if thumb:
+                tex = load_contain_texture(thumb, 260, 152) if portrait else load_cover_texture(thumb, 260, 152)
             if tex is not None:
-                self._insp_tex_cache[key] = tex
+                self._insp_tex_cache[cache_key] = tex
         self._stop_preview_media(tex)
 
         self.insp_title.set_label(item["title"])
@@ -1410,15 +1513,15 @@ class PurrallaxApp(Adw.Application):
         # Crash-free looping video preview reel (ffmpeg frames @ 8fps, zero GStreamer!)
         if item["kind"] == "video":
             gen = self._reel_gen
-            cached = self._reel_cache.get(key)
+            cached = self._reel_cache.get(cache_key)
             if cached:
-                self._start_reel_loop(key, gen, cached)
+                self._start_reel_loop(cache_key, gen, cached)
             else:
                 media_path = item["media"]
 
                 def extract() -> None:
-                    frames = get_video_reel(media_path)
-                    GLib.idle_add(self._start_reel_loop, key, gen, frames)
+                    frames = get_video_reel(media_path, portrait=portrait)
+                    GLib.idle_add(self._start_reel_loop, cache_key, gen, frames)
 
                 threading.Thread(target=extract, daemon=True).start()
 
@@ -1981,7 +2084,7 @@ class PurrallaxApp(Adw.Application):
         hdr.append(search_entry)
 
         hdr.append(SegmentedControl(["All", "Video", "Static"], "All", self._on_comm_filter))
-        hdr.append(SegmentedControl(["Compatible", "All sizes"], "Compatible", self._on_comm_compat))
+        hdr.append(SegmentedControl(["Compatible", "Mobile", "All sizes"], "Compatible", self._on_comm_compat))
 
         upload = Gtk.Button(label="Upload")
         upload.add_css_class("purr-primary")
@@ -2015,14 +2118,10 @@ class PurrallaxApp(Adw.Application):
         scroll.set_vexpand(True)
         scroll.set_hexpand(True)
         scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        self.comm_grid = Gtk.Grid()
-        self.comm_grid.set_column_homogeneous(True)
-        self.comm_grid.set_row_homogeneous(False)
-        self.comm_grid.set_column_spacing(18)
-        self.comm_grid.set_row_spacing(22)
-        self.comm_grid.set_hexpand(True)
-        self.comm_grid.set_valign(Gtk.Align.START)
-        scroll.set_child(self.comm_grid)
+        self.comm_sections = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
+        self.comm_sections.set_hexpand(True)
+        self.comm_sections.set_valign(Gtk.Align.START)
+        scroll.set_child(self.comm_sections)
         self.comm_stack.add_named(scroll, "content")
 
         self.comm_stack.set_visible_child_name("content")
@@ -2038,8 +2137,20 @@ class PurrallaxApp(Adw.Application):
         self._apply_community_view()
 
     def _on_comm_compat(self, val: str) -> None:
-        self.community_compat = "compatible" if val == "Compatible" else "all"
+        if val == "Compatible":
+            self.community_compat = "compatible"
+        elif val == "Mobile":
+            self.community_compat = "mobile"
+        else:
+            self.community_compat = "all"
         self._apply_community_view()
+
+    def _is_portrait_item(self, item: dict) -> bool:
+        asp = item.get("aspect")
+        if asp:
+            return asp == "portrait"
+        w, h = item.get("width") or 0, item.get("height") or 0
+        return bool(w and h and h > w * 1.15)
 
     def _device_aspect(self) -> str:
         disp = Gdk.Display.get_default()
@@ -2158,19 +2269,21 @@ class PurrallaxApp(Adw.Application):
         pic.set_vexpand(True)
         return pic
 
-    def _fetch_thumb_async(self, url: str, frame: Gtk.Frame) -> None:
+    def _fetch_thumb_async(self, url: str, frame: Gtk.Frame, portrait: bool = False) -> None:
         if not url or (not url.startswith("https://") and not url.startswith("http://")):
             return
-        cached_tex = self._comm_tex_cache.get(url)
+        tw, th = (360, 640) if portrait else (480, 300)
+        ck = f"{url}:{tw}x{th}"
+        cached_tex = self._comm_tex_cache.get(ck)
         if cached_tex is not None:
             frame.set_child(self._make_cover_pic(cached_tex))
             return
         THUMB_DIR.mkdir(parents=True, exist_ok=True)
         cache = THUMB_DIR / f"rem_{hashlib.sha256(url.encode()).hexdigest()[:16]}.jpg"
         if cache.is_file():
-            tex = load_cover_texture(cache, 480, 300)
+            tex = load_cover_texture(cache, tw, th)
             if tex is not None:
-                self._comm_tex_cache[url] = tex
+                self._comm_tex_cache[ck] = tex
                 frame.set_child(self._make_cover_pic(tex))
                 return
 
@@ -2178,9 +2291,9 @@ class PurrallaxApp(Adw.Application):
             try:
                 with urllib.request.urlopen(url, timeout=8.0) as resp:
                     cache.write_bytes(resp.read())
-                tex = load_cover_texture(cache, 480, 300)
+                tex = load_cover_texture(cache, tw, th)
                 if tex is not None:
-                    self._comm_tex_cache[url] = tex
+                    self._comm_tex_cache[ck] = tex
                     GLib.idle_add(self._set_frame_tex, frame, tex)
             except Exception:
                 pass
@@ -2209,7 +2322,7 @@ class PurrallaxApp(Adw.Application):
         except Exception:
             return []
 
-    def _stop_comm_preview(self, frame: Gtk.Frame | None = None, thumb_url: str | None = None) -> None:
+    def _stop_comm_preview(self, frame: Gtk.Frame | None = None, thumb_url: str | None = None, portrait: bool = False) -> None:
         self._comm_hover_gen += 1
         if self._comm_hover_timer:
             GLib.source_remove(self._comm_hover_timer)
@@ -2217,7 +2330,8 @@ class PurrallaxApp(Adw.Application):
         self._comm_hover_frames = []
         self._comm_hover_pic = None
         if frame is not None and thumb_url:
-            tex = self._comm_tex_cache.get(thumb_url)
+            tw, th = (360, 640) if portrait else (480, 300)
+            tex = self._comm_tex_cache.get(f"{thumb_url}:{tw}x{th}")
             if tex is not None:
                 frame.set_child(self._make_cover_pic(tex))
 
@@ -2303,8 +2417,8 @@ class PurrallaxApp(Adw.Application):
             self.comm_stack.set_visible_child_name("content")
         self._comm_items_raw = items
         if err:
-            while (ch := self.comm_grid.get_first_child()) is not None:
-                self.comm_grid.remove(ch)
+            while (ch := self.comm_sections.get_first_child()) is not None:
+                self.comm_sections.remove(ch)
             self.comm_empty.set_label(err)
             return False
         self._apply_community_view()
@@ -2317,91 +2431,130 @@ class PurrallaxApp(Adw.Application):
             it for it in self._comm_items_raw
             if (k in ("", "all") or it.get("kind") == k)
             and (not q or q in it.get("title", "").lower() or q in it.get("author", "").lower())
-            and (self.community_compat == "all" or self._is_compatible(it))
+            and (
+                self.community_compat == "all"
+                or (self.community_compat == "mobile" and self._is_portrait_item(it))
+                or (self.community_compat == "compatible" and self._is_compatible(it))
+            )
         ]
         items.sort(key=lambda it: (self._item_votes(it), int(it.get("created_at") or 0)), reverse=True)
         return self._render_community(items, None)
 
+    def _build_comm_card(self, it: dict, idx: int, portrait: bool, upvoted: set[str]) -> Gtk.Widget:
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8 if portrait else 10)
+        card.set_hexpand(True)
+        card.set_halign(Gtk.Align.FILL)
+
+        aspect = Gtk.AspectFrame(xalign=0.5, yalign=0.5, ratio=(0.5625 if portrait else 1.6), obey_child=False)
+        aspect.set_hexpand(True)
+        aspect.set_halign(Gtk.Align.FILL)
+        fr = Gtk.Frame()
+        fr.add_css_class("purr-thumb-frame")
+        fr.set_overflow(Gtk.Overflow.HIDDEN)
+        fr.set_hexpand(True)
+        fr.set_vexpand(True)
+        lbl = Gtk.Label(label=it.get("kind", "static").capitalize())
+        lbl.add_css_class("purr-muted")
+        fr.set_child(lbl)
+        aspect.set_child(fr)
+        if it.get("thumb_url"):
+            self._fetch_thumb_async(it["thumb_url"], fr, portrait=portrait)
+        card.append(aspect)
+
+        motion = Gtk.EventControllerMotion.new()
+        turl = it.get("thumb_url")
+        motion.connect("enter", lambda _m, _x, _y, f=fr, item=it: (f.add_css_class("hover"), self._start_comm_preview(item, f)))
+        motion.connect("leave", lambda _m, f=fr, tu=turl, p=portrait: (f.remove_css_class("hover"), self._stop_comm_preview(f, tu, portrait=p)))
+        card.add_controller(motion)
+
+        meta = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        meta.set_hexpand(True)
+        tl = Gtk.Label(label=it.get("title", "Untitled"), xalign=0, ellipsize=Pango.EllipsizeMode.END)
+        tl.add_css_class("purr-item-title")
+        res = self._res_label(it)
+        info = f"@{it.get('author', 'anon')} · {it.get('kind', 'static').capitalize()}"
+        if res:
+            info += f" · {res}"
+        ml = Gtk.Label(label=info, xalign=0, ellipsize=Pango.EllipsizeMode.END)
+        ml.add_css_class("purr-item-meta")
+        meta.append(tl)
+        meta.append(ml)
+
+        votes = self._item_votes(it)
+        up_btn = Gtk.Button(label=f"▲ {votes}")
+        up_btn.add_css_class("purr-upvote")
+        if str(it.get("id", "")) in upvoted:
+            up_btn.add_css_class("active")
+        up_btn.set_valign(Gtk.Align.CENTER)
+        up_btn.connect("clicked", lambda _b, item=it: self._on_upvote_community(item))
+
+        is_dl = self._is_comm_downloaded(it)
+        dl = Gtk.Button(label="Downloaded" if is_dl else "Download")
+        dl.add_css_class("purr-secondary")
+        dl.set_valign(Gtk.Align.CENTER)
+        dl.set_sensitive(not is_dl)
+        dl.connect("clicked", lambda b, item=it: self.on_download_community(item, b))
+
+        if portrait:
+            card.append(meta)
+            actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            dl.set_hexpand(True)
+            actions.append(up_btn)
+            actions.append(dl)
+            card.append(actions)
+        else:
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            row.append(meta)
+            row.append(up_btn)
+            row.append(dl)
+            card.append(row)
+
+        self._reveal_card(card, idx)
+        return card
+
     def _render_community(self, items: list[dict], err: str | None) -> bool:
         self._stop_comm_preview()
-        while (ch := self.comm_grid.get_first_child()) is not None:
-            self.comm_grid.remove(ch)
+        while (ch := self.comm_sections.get_first_child()) is not None:
+            self.comm_sections.remove(ch)
         if err:
             self.comm_empty.set_label(err)
             return False
         if not items:
-            self.comm_empty.set_label(
-                "No wallpapers match this display orientation."
-                if self._comm_items_raw and self.community_compat == "compatible"
-                else "No approved community wallpapers yet."
-            )
+            if self._comm_items_raw and self.community_compat == "mobile":
+                msg = "No mobile wallpapers yet."
+            elif self._comm_items_raw and self.community_compat == "compatible":
+                msg = "No wallpapers match this display orientation."
+            else:
+                msg = "No approved community wallpapers yet."
+            self.comm_empty.set_label(msg)
             return False
         self.comm_empty.set_label("")
 
-        cols = 3
+        desktop_items = [it for it in items if not self._is_portrait_item(it)]
+        mobile_items = [it for it in items if self._is_portrait_item(it)]
+        show_headers = bool(desktop_items and mobile_items)
         upvoted = self._upvoted_set()
-        for idx, it in enumerate(items):
-            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-            card.set_hexpand(True)
-            card.set_halign(Gtk.Align.FILL)
 
-            aspect = Gtk.AspectFrame(xalign=0.5, yalign=0.5, ratio=1.6, obey_child=False)
-            aspect.set_hexpand(True)
-            aspect.set_halign(Gtk.Align.FILL)
-            fr = Gtk.Frame()
-            fr.add_css_class("purr-thumb-frame")
-            fr.set_overflow(Gtk.Overflow.HIDDEN)
-            fr.set_hexpand(True)
-            fr.set_vexpand(True)
-            lbl = Gtk.Label(label=it.get("kind", "static").capitalize())
-            lbl.add_css_class("purr-muted")
-            fr.set_child(lbl)
-            aspect.set_child(fr)
-            if it.get("thumb_url"):
-                self._fetch_thumb_async(it["thumb_url"], fr)
-            card.append(aspect)
+        def attach_section(title: str, group: list[dict], cols: int, portrait: bool) -> None:
+            if not group:
+                return
+            if show_headers:
+                hdr = Gtk.Label(label=title, xalign=0)
+                hdr.add_css_class("purr-section-title")
+                self.comm_sections.append(hdr)
+            grid = Gtk.Grid()
+            grid.set_column_homogeneous(True)
+            grid.set_row_homogeneous(False)
+            grid.set_column_spacing(16 if portrait else 18)
+            grid.set_row_spacing(22)
+            grid.set_hexpand(True)
+            grid.set_valign(Gtk.Align.START)
+            for idx, it in enumerate(group):
+                grid.attach(self._build_comm_card(it, idx, portrait, upvoted), idx % cols, idx // cols, 1, 1)
+            self.comm_sections.append(grid)
 
-            motion = Gtk.EventControllerMotion.new()
-            turl = it.get("thumb_url")
-            motion.connect("enter", lambda _m, _x, _y, f=fr, item=it: (f.add_css_class("hover"), self._start_comm_preview(item, f)))
-            motion.connect("leave", lambda _m, f=fr, tu=turl: (f.remove_css_class("hover"), self._stop_comm_preview(f, tu)))
-            card.add_controller(motion)
-
-            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-            meta = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
-            meta.set_hexpand(True)
-            tl = Gtk.Label(label=it.get("title", "Untitled"), xalign=0, ellipsize=Pango.EllipsizeMode.END)
-            tl.add_css_class("purr-item-title")
-            res = self._res_label(it)
-            info = f"@{it.get('author', 'anon')} · {it.get('kind', 'static').capitalize()}"
-            if res:
-                info += f" · {res}"
-            ml = Gtk.Label(label=info, xalign=0, ellipsize=Pango.EllipsizeMode.END)
-            ml.add_css_class("purr-item-meta")
-            meta.append(tl)
-            meta.append(ml)
-            row.append(meta)
-
-            votes = self._item_votes(it)
-            up_btn = Gtk.Button(label=f"▲ {votes}")
-            up_btn.add_css_class("purr-upvote")
-            if str(it.get("id", "")) in upvoted:
-                up_btn.add_css_class("active")
-            up_btn.set_valign(Gtk.Align.CENTER)
-            up_btn.connect("clicked", lambda _b, item=it: self._on_upvote_community(item))
-            row.append(up_btn)
-
-            is_dl = self._is_comm_downloaded(it)
-            dl = Gtk.Button(label="Downloaded" if is_dl else "Download")
-            dl.add_css_class("purr-secondary")
-            dl.set_valign(Gtk.Align.CENTER)
-            dl.set_sensitive(not is_dl)
-            dl.connect("clicked", lambda b, item=it: self.on_download_community(item, b))
-            row.append(dl)
-
-            card.append(row)
-            self.comm_grid.attach(card, idx % cols, idx // cols, 1, 1)
-            self._reveal_card(card, idx)
+        attach_section("Desktop", desktop_items, 3, False)
+        attach_section("Mobile", mobile_items, 5, True)
         return False
 
     def on_download_community(self, item: dict, btn: Gtk.Button | None = None) -> None:

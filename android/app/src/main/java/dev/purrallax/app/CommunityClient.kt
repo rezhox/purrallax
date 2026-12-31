@@ -26,6 +26,8 @@ data class CommunityWallpaper(
     val depthUrl: String?,
     val depthSha256: String?,
     val thumbUrl: String?,
+    val previewUrl: String? = null,
+    val previewFrames: Int = 0,
 ) {
     fun isCompatibleWith(screenW: Int, screenH: Int): Boolean {
         if (aspect == "square" || screenW <= 0 || screenH <= 0) return true
@@ -98,6 +100,8 @@ class CommunityClient(private val baseUrlProvider: () -> String) {
                     depthUrl = if (o.isNull("depth_url")) null else o.optString("depth_url").ifBlank { null },
                     depthSha256 = if (o.isNull("depth_sha256")) null else o.optString("depth_sha256").ifBlank { null },
                     thumbUrl = if (o.isNull("thumb_url")) null else o.optString("thumb_url").ifBlank { null },
+                    previewUrl = if (o.isNull("preview_url")) null else o.optString("preview_url").ifBlank { null },
+                    previewFrames = o.optInt("preview_frames", 0),
                 )
             }.filter {
                 (kind == "all" || it.kind == kind) &&
