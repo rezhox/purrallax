@@ -27,11 +27,14 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.provider.OpenableColumns
 import android.text.Editable
 import android.text.TextUtils
 import android.text.TextWatcher
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
@@ -126,7 +129,7 @@ class MainActivity : Activity() {
 
         // Top editorial header with scroll-triggered real frosted blur
         headerContainer = FrameLayout(this)
-        headerBlur = FrostedBlurView(this, scroll, Color.parseColor("#9C111114")).apply {
+        headerBlur = FrostedBlurView(this, scroll, Color.parseColor("#86111114")).apply {
             alpha = 0f
         }
         headerContainer.addView(headerBlur, FrameLayout.LayoutParams(MATCH, MATCH))
@@ -185,7 +188,7 @@ class MainActivity : Activity() {
             }
             elevation = dp(10).toFloat()
         }
-        pillBlur = FrostedBlurView(this, scroll, Color.parseColor("#9C1A1A1E"))
+        pillBlur = FrostedBlurView(this, scroll, Color.parseColor("#7A16161A"))
         pillWrapper.addView(pillBlur, FrameLayout.LayoutParams(MATCH, MATCH))
 
         // Flat uniform hairline border (no vertical gradient / 3D sheen)
@@ -251,13 +254,26 @@ class MainActivity : Activity() {
         }
         root.addView(pillWrapper, pillLp)
 
-        // Real-time frosted blur refresh on scroll
+        // Real-time dynamic frosted blur refresh on scroll, fling, and layout changes
         scroll.setOnScrollChangeListener { _, _, scrollY, _, _ ->
             val p = (scrollY.toFloat() / dp(28)).coerceIn(0f, 1f)
             headerBlur.alpha = p
             headerDivider.alpha = p
             headerBlur.refresh()
             pillBlur.refresh()
+        }
+        scroll.viewTreeObserver.addOnScrollChangedListener {
+            val p = (scroll.scrollY.toFloat() / dp(28)).coerceIn(0f, 1f)
+            headerBlur.alpha = p
+            headerDivider.alpha = p
+            headerBlur.refresh()
+            pillBlur.refresh()
+        }
+        scroll.setOnTouchListener { _, ev ->
+            if (ev.action == MotionEvent.ACTION_MOVE || ev.action == MotionEvent.ACTION_UP) {
+                animateBlurFor(420L)
+            }
+            false
         }
 
         // Android 15+ edge-to-edge safe insets
@@ -341,11 +357,26 @@ class MainActivity : Activity() {
         }, REQ_PICK_VIDEO)
     }
 
-    private fun refreshBlurs() {
-        headerContainer.post {
+    private var blurAnimEndMs = 0L
+    private val blurPump = object : Runnable {
+        override fun run() {
             headerBlur.refresh()
             pillBlur.refresh()
+            if (SystemClock.uptimeMillis() < blurAnimEndMs) {
+                pillBlur.postOnAnimation(this)
+            }
         }
+    }
+
+    private fun animateBlurFor(durationMs: Long) {
+        val target = SystemClock.uptimeMillis() + durationMs
+        if (target > blurAnimEndMs) blurAnimEndMs = target
+        pillBlur.removeCallbacks(blurPump)
+        pillBlur.postOnAnimation(blurPump)
+    }
+
+    private fun refreshBlurs() {
+        animateBlurFor(260L)
     }
 
     private fun animatePillBubble(tab: String, animate: Boolean) {
@@ -476,11 +507,19 @@ class MainActivity : Activity() {
         headerBlur.alpha = 0f
         headerDivider.alpha = 0f
         content.removeAllViews()
+        content.alpha = 0f
+        content.translationY = dp(10).toFloat()
         when (tab) {
             "library" -> renderLibrary()
             "community" -> renderCommunity()
             "settings" -> renderSettings()
         }
+        content.animate()
+            .alpha(1f)
+            .translationY(0f)
+            .setDuration(220L)
+            .setInterpolator(PathInterpolator(0.22f, 1f, 0.36f, 1f))
+            .start()
         refreshBlurs()
     }
 
@@ -656,6 +695,7 @@ class MainActivity : Activity() {
 
         dlg.setContentView(sheet, ViewGroup.LayoutParams(MATCH, WRAP))
         dlg.window?.setLayout(MATCH, WRAP)
+        attachBottomSheetDrag(dlg, sheet)
         dlg.show()
     }
 
@@ -672,6 +712,7 @@ class MainActivity : Activity() {
     private fun addLocalGrid(files: List<File>, portrait: Boolean) {
         val thumbH = if (portrait) dp(248) else dp(112)
         val grid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        var cardIdx = 0
         files.chunked(2).forEach { pair ->
             val r = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -679,8 +720,11 @@ class MainActivity : Activity() {
             }
             for (col in 0..1) {
                 if (col == 1) r.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(12), 1) })
-                if (col < pair.size) r.addView(buildLocalCard(pair[col], thumbH))
-                else r.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) })
+                if (col < pair.size) {
+                    val card = buildLocalCard(pair[col], thumbH)
+                    revealCard(card, cardIdx++)
+                    r.addView(card)
+                } else r.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) })
             }
             grid.addView(r)
         }
@@ -950,6 +994,7 @@ class MainActivity : Activity() {
     }
 
     private fun addCommGrid(holder: LinearLayout, list: List<CommunityWallpaper>, upvoted: Set<String>, portrait: Boolean) {
+        var cardIdx = 0
         list.chunked(2).forEach { pair ->
             val r = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -957,8 +1002,11 @@ class MainActivity : Activity() {
             }
             for (col in 0..1) {
                 if (col == 1) r.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(12), 1) })
-                if (col < pair.size) r.addView(buildCommCard(pair[col], upvoted, portrait))
-                else r.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) })
+                if (col < pair.size) {
+                    val card = buildCommCard(pair[col], upvoted, portrait)
+                    revealCard(card, cardIdx++)
+                    r.addView(card)
+                } else r.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) })
             }
             holder.addView(r)
         }
@@ -997,7 +1045,12 @@ class MainActivity : Activity() {
                 rightMargin = dp(8)
                 bottomMargin = dp(8)
             }
-            setOnClickListener { toggleUpvote(item.id) }
+            setOnClickListener { btn ->
+                btn.animate().scaleX(1.18f).scaleY(1.18f).setDuration(90L).withEndAction {
+                    btn.animate().scaleX(1f).scaleY(1f).setDuration(140L).start()
+                }.start()
+                ui.postDelayed({ toggleUpvote(item.id) }, 95L)
+            }
         })
 
         card.addView(frame, LinearLayout.LayoutParams(MATCH, thumbH))
@@ -1215,6 +1268,7 @@ class MainActivity : Activity() {
 
         dlg.setContentView(sheet, ViewGroup.LayoutParams(MATCH, WRAP))
         dlg.window?.setLayout(MATCH, WRAP)
+        attachBottomSheetDrag(dlg, sheet)
         dlg.show()
     }
 
@@ -1393,13 +1447,67 @@ class MainActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQ_PICK_VIDEO && resultCode == RESULT_OK) {
             val uri = data?.data ?: return
-            try {
-                contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            } catch (_: SecurityException) {}
-            applyWallpaperUri(uri.toString())
+            importLocalVideoToLibrary(uri)
         } else if (requestCode == REQ_SET_WALLPAPER) {
             awaitingPickerResult = false
             syncAppliedStatus(showToast = true)
+        }
+    }
+
+    private fun importLocalVideoToLibrary(uri: Uri) {
+        Toast.makeText(this, "Adding to Library…", Toast.LENGTH_SHORT).show()
+        io.execute {
+            try {
+                val dir = File(filesDir, "community").apply { mkdirs() }
+                var displayName = "video_${System.currentTimeMillis()}.mp4"
+                contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) {
+                        val raw = c.getString(0)?.trim().orEmpty()
+                        if (raw.isNotEmpty()) displayName = raw
+                    }
+                }
+                val safe = displayName.replace(Regex("[^A-Za-z0-9._-]+"), "_").trim('_').ifBlank {
+                    "video_${System.currentTimeMillis()}.mp4"
+                }
+                val dot = safe.lastIndexOf('.')
+                val stem = if (dot > 0) safe.substring(0, dot) else safe
+                val ext = if (dot > 0) safe.substring(dot) else ".mp4"
+                var dst = File(dir, "$stem$ext")
+                var n = 2
+                while (dst.exists()) {
+                    dst = File(dir, "${stem}_${n++}$ext")
+                }
+                val tmp = File(dir, "${dst.name}.part")
+                val input = contentResolver.openInputStream(uri)
+                    ?: throw IllegalStateException("Cannot read selected video")
+                input.use { src ->
+                    FileOutputStream(tmp).use { out ->
+                        val buf = ByteArray(65536)
+                        while (true) {
+                            val r = src.read(buf)
+                            if (r <= 0) break
+                            out.write(buf, 0, r)
+                        }
+                    }
+                }
+                if (!tmp.renameTo(dst)) {
+                    tmp.copyTo(dst, overwrite = true)
+                    tmp.delete()
+                }
+                ui.post {
+                    selectedFile = dst
+                    if (currentTab == "library") {
+                        renderLibrary()
+                    } else {
+                        switchTab("library")
+                    }
+                    Toast.makeText(this, "Added to Library", Toast.LENGTH_SHORT).show()
+                }
+            } catch (e: Exception) {
+                ui.post {
+                    Toast.makeText(this, "Could not import video: ${e.message}", Toast.LENGTH_SHORT).show()
+                }
+            }
         }
     }
 
@@ -1409,25 +1517,169 @@ class MainActivity : Activity() {
         super.onDestroy()
     }
 
+    private fun revealCard(card: View, index: Int) {
+        card.alpha = 0f
+        card.translationY = dp(12).toFloat()
+        val delay = (index * 30L).coerceAtMost(150L)
+        card.animate()
+            .alpha(1f)
+            .translationY(0f)
+            .setStartDelay(delay)
+            .setDuration(240L)
+            .setInterpolator(PathInterpolator(0.22f, 1f, 0.36f, 1f))
+            .withEndAction { refreshBlurs() }
+            .start()
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun attachBottomSheetDrag(dlg: Dialog, sheet: View) {
+        val slideEase = PathInterpolator(0.22f, 1f, 0.36f, 1f)
+        val baseDim = 0.68f
+        val flingThreshold = 900f * resources.displayMetrics.density
+        var downY = 0f
+        var dragging = false
+        var tracker: VelocityTracker? = null
+        var dismissing = false
+
+        sheet.translationY = dp(420).toFloat()
+        sheet.alpha = 0f
+        sheet.post {
+            sheet.translationY = sheet.height.toFloat().coerceAtLeast(dp(360).toFloat())
+            sheet.alpha = 1f
+            sheet.animate()
+                .translationY(0f)
+                .setDuration(260L)
+                .setInterpolator(slideEase)
+                .start()
+        }
+
+        fun animateDismiss() {
+            if (dismissing) return
+            dismissing = true
+            val off = sheet.height.toFloat().coerceAtLeast(dp(400).toFloat())
+            sheet.animate()
+                .translationY(off)
+                .setDuration(190L)
+                .setInterpolator(PathInterpolator(0.4f, 0f, 1f, 1f))
+                .withEndAction { dlg.dismiss() }
+                .start()
+        }
+
+        sheet.setOnTouchListener { v, ev ->
+            if (dismissing) return@setOnTouchListener true
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    v.animate().cancel()
+                    downY = ev.rawY
+                    dragging = false
+                    tracker?.recycle()
+                    tracker = VelocityTracker.obtain().apply { addMovement(ev) }
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    tracker?.addMovement(ev)
+                    val dy = ev.rawY - downY
+                    if (!dragging && kotlin.math.abs(dy) > dp(4)) dragging = true
+                    if (dragging) {
+                        val ty = if (dy >= 0f) dy else dy * 0.10f
+                        v.translationY = ty
+                        val progress = (dy / v.height.coerceAtLeast(dp(240))).coerceIn(0f, 1f)
+                        dlg.window?.setDimAmount(baseDim * (1f - progress * 0.85f))
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    tracker?.addMovement(ev)
+                    tracker?.computeCurrentVelocity(1000)
+                    val vy = tracker?.yVelocity ?: 0f
+                    tracker?.recycle()
+                    tracker = null
+                    val dy = ev.rawY - downY
+                    val distThresh = v.height.coerceAtLeast(dp(240)) * 0.25f
+                    if (dragging && (dy > distThresh || vy > flingThreshold)) {
+                        animateDismiss()
+                    } else {
+                        v.animate()
+                            .translationY(0f)
+                            .setDuration(220L)
+                            .setInterpolator(slideEase)
+                            .start()
+                        dlg.window?.setDimAmount(baseDim)
+                    }
+                    dragging = false
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     private fun attachPressScale(v: View) {
         v.setOnTouchListener { view, ev ->
             when (ev.action) {
-                MotionEvent.ACTION_DOWN -> view.animate().scaleX(0.975f).scaleY(0.975f).setDuration(90L).start()
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> view.animate().scaleX(1f).scaleY(1f).setDuration(130L).start()
+                MotionEvent.ACTION_DOWN -> view.animate()
+                    .scaleX(0.965f)
+                    .scaleY(0.965f)
+                    .alpha(0.84f)
+                    .setDuration(85L)
+                    .start()
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> view.animate()
+                    .scaleX(1f)
+                    .scaleY(1f)
+                    .alpha(1f)
+                    .setDuration(140L)
+                    .setInterpolator(PathInterpolator(0.22f, 1f, 0.36f, 1f))
+                    .start()
             }
             false
         }
     }
 
     private fun segmented(opts: List<Pair<String, String>>, active: String, onPick: (String) -> Unit): View {
-        val bar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
+        val wrap = FrameLayout(this).apply {
             background = rounded(Color.parseColor("#18181B"), 999)
             setPadding(dp(3), dp(3), dp(3), dp(3))
         }
+        val activePill = View(this).apply {
+            background = rounded(Color.parseColor("#2E2E33"), 999)
+            visibility = View.INVISIBLE
+        }
+        wrap.addView(activePill, FrameLayout.LayoutParams(dp(48), dp(28), Gravity.START or Gravity.CENTER_VERTICAL))
+
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
         var cur = active
         val views = mutableListOf<Pair<String, TextView>>()
+
+        fun movePill(animate: Boolean) {
+            val idx = opts.indexOfFirst { it.second == cur }.coerceAtLeast(0)
+            bar.post {
+                val tw = bar.width
+                val th = bar.height
+                if (tw <= 0 || th <= 0) return@post
+                val sw = tw.toFloat() / opts.size
+                val lp = activePill.layoutParams as FrameLayout.LayoutParams
+                lp.width = sw.toInt()
+                lp.height = th
+                activePill.layoutParams = lp
+                activePill.visibility = View.VISIBLE
+                val tx = idx * sw
+                if (!animate) {
+                    activePill.translationX = tx
+                } else {
+                    ValueAnimator.ofFloat(activePill.translationX, tx).apply {
+                        duration = 200L
+                        interpolator = PathInterpolator(0.22f, 1f, 0.36f, 1f)
+                        addUpdateListener { activePill.translationX = it.animatedValue as Float }
+                        start()
+                    }
+                }
+            }
+        }
+
         for ((label, value) in opts) {
             val tv = TextView(this).apply {
                 text = label
@@ -1438,20 +1690,22 @@ class MainActivity : Activity() {
                 layoutParams = LinearLayout.LayoutParams(0, WRAP, 1f)
                 attachPressScale(this)
                 setOnClickListener {
+                    if (cur == value) return@setOnClickListener
                     cur = value
                     for ((v, t) in views) {
                         t.setTextColor(if (v == cur) WHITE else MUTED)
-                        t.background = if (v == cur) rounded(Color.parseColor("#2E2E33"), 999) else null
                     }
+                    movePill(animate = true)
                     onPick(value)
                 }
             }
             views.add(value to tv)
             tv.setTextColor(if (value == cur) WHITE else MUTED)
-            tv.background = if (value == cur) rounded(Color.parseColor("#2E2E33"), 999) else null
             bar.addView(tv)
         }
-        return bar
+        wrap.addView(bar, FrameLayout.LayoutParams(MATCH, WRAP))
+        movePill(animate = false)
+        return wrap
     }
 
     private fun primaryButton(
@@ -1587,10 +1841,14 @@ class MainActivity : Activity() {
         init {
             setOnClickListener {
                 checked = !checked
+                animate().scaleX(0.92f).scaleY(0.92f).setDuration(75L).withEndAction {
+                    animate().scaleX(1f).scaleY(1f).setDuration(130L)
+                        .setInterpolator(PathInterpolator(0.22f, 1f, 0.36f, 1f)).start()
+                }.start()
                 anim?.cancel()
                 anim = ValueAnimator.ofFloat(pos, if (checked) 1f else 0f).apply {
-                    duration = 160L
-                    interpolator = DecelerateInterpolator()
+                    duration = 175L
+                    interpolator = PathInterpolator(0.22f, 1f, 0.36f, 1f)
                     addUpdateListener {
                         pos = it.animatedValue as Float
                         invalidate()
@@ -1723,7 +1981,7 @@ class MainActivity : Activity() {
 
         init {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                setRenderEffect(RenderEffect.createBlurEffect(14f, 14f, Shader.TileMode.CLAMP))
+                setRenderEffect(RenderEffect.createBlurEffect(20f, 20f, Shader.TileMode.CLAMP))
             }
         }
 
