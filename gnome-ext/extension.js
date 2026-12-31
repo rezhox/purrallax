@@ -20,26 +20,28 @@ import Gio from 'gi://Gio';
 import Shell from 'gi://Shell';
 import St from 'gi://St';
 import { Extension } from 'resource:///org/gnome/shell/extensions/extension.js';
-import * as Layout from 'resource:///org/gnome/shell/ui/layout.js';
+import * as Background from 'resource:///org/gnome/shell/ui/background.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as WorkspaceAnimation from 'resource:///org/gnome/shell/ui/workspaceAnimation.js';
 
 const BLUR_EFFECT_NAME = 'purrallax-bar-blur';
-const PANEL_TRANS_STYLE =
-    'background-color: rgba(16, 16, 20, 0.30); border-color: transparent; box-shadow: none; transition-duration: 180ms;';
-const PANEL_BLUR_STYLE =
-    'background-color: rgba(16, 16, 20, 0.24); border-color: rgba(255, 255, 255, 0.08); box-shadow: none; transition-duration: 180ms;';
-const PANEL_BOX_TRANS_STYLE = 'background-color: transparent;';
+const PANEL_TRANSPARENT_STYLE =
+    'background-color: transparent; border-color: transparent; box-shadow: none; transition-duration: 0ms;';
+const PANEL_BOX_TRANS_STYLE = 'background-color: transparent; transition-duration: 0ms;';
+const PANEL_BACKDROP_TRANS_STYLE =
+    'background-color: rgba(16, 16, 22, 0.30); border-bottom: 1px solid rgba(255, 255, 255, 0.06);';
+const PANEL_BACKDROP_BLUR_STYLE =
+    'background-color: rgba(18, 18, 26, 0.22); border-bottom: 1px solid rgba(255, 255, 255, 0.10);';
 const DOCK_TRANS_STYLE =
-    'background-color: rgba(16, 16, 20, 0.30); border: 1px solid rgba(255, 255, 255, 0.08); box-shadow: none; transition-duration: 180ms;';
+    'background-color: rgba(16, 16, 22, 0.30); border: 1px solid rgba(255, 255, 255, 0.08); box-shadow: none; transition-duration: 0ms;';
 const DOCK_BLUR_STYLE =
-    'background-color: rgba(16, 16, 20, 0.24); border: 1px solid rgba(255, 255, 255, 0.12); box-shadow: none; transition-duration: 180ms;';
-const OVERVIEW_BG_TRANS_STYLE = 'background-color: rgba(14, 14, 18, 0.34);';
-const OVERVIEW_BG_BLUR_STYLE = 'background-color: rgba(14, 14, 18, 0.26);';
+    'background-color: rgba(18, 18, 26, 0.22); border: 1px solid rgba(255, 255, 255, 0.14); box-shadow: none; transition-duration: 0ms;';
+const OVERVIEW_VEIL_TRANS_STYLE = 'background-color: rgba(12, 12, 16, 0.34);';
+const OVERVIEW_VEIL_BLUR_STYLE = 'background-color: rgba(12, 12, 18, 0.22);';
 const FOLDER_TRANS_STYLE =
     'background-color: rgba(20, 20, 26, 0.44); border: 1px solid rgba(255, 255, 255, 0.10); box-shadow: none;';
 const FOLDER_BLUR_STYLE =
-    'background-color: rgba(20, 20, 26, 0.34); border: 1px solid rgba(255, 255, 255, 0.14); box-shadow: none;';
+    'background-color: rgba(22, 22, 30, 0.34); border: 1px solid rgba(255, 255, 255, 0.14); box-shadow: none;';
 
 const WORKER_APP_IDS = new Set(['purrallax-render', 'purrallax-video']);
 const WORKER_TITLES = new Set([
@@ -91,7 +93,12 @@ export default class PurrallaxAnchorExtension extends Extension {
 
         this._origStyles = new Map(); // Clutter.Actor -> string | null
         this._blurredActors = new Set();
+        this._panelBackdrops = new Map(); // panelBox -> St.Widget
+        this._panelStyleSigs = new Map(); // panel -> signal id
+        this._applyingBarStyles = false;
         this._overviewBackdrop = null;
+        this._overviewBgManagers = [];
+        this._overviewChildSigs = [];
         this._overviewChildAddedId = 0;
         this._translucentBars = false;
         this._dynamicBlur = false;
@@ -115,8 +122,14 @@ export default class PurrallaxAnchorExtension extends Extension {
             this._applyBarAppearance();
             this._tick();
         });
-        this._overviewHiddenId = safeShellConnect(Main.overview, 'hidden', () => this._tick());
-        this._overviewHidingId = safeShellConnect(Main.overview, 'hiding', () => this._tick());
+        this._overviewHidingId = safeShellConnect(Main.overview, 'hiding', () => {
+            this._keepPanelsTransparent();
+            this._tick();
+        });
+        this._overviewHiddenId = safeShellConnect(Main.overview, 'hidden', () => {
+            this._keepPanelsTransparent();
+            this._tick();
+        });
         this._switchId = safeShellConnect(global.window_manager, 'switch-workspace', () => this._tick());
         this._shieldId = safeShellConnect(Main.screenShield, 'locked-changed', () => this._tick());
 
@@ -593,7 +606,86 @@ export default class PurrallaxAnchorExtension extends Extension {
         } catch (_e) {}
     }
 
-    _setActorBlur(actor, enabled) {
+    _destroyPanelBackdrops() {
+        if (this._panelStyleSigs) {
+            for (const [panel, id] of this._panelStyleSigs) {
+                try {
+                    panel.disconnect(id);
+                } catch (_e) {}
+            }
+            this._panelStyleSigs.clear();
+        }
+        if (this._panelBackdrops) {
+            for (const [_box, bd] of this._panelBackdrops) {
+                try {
+                    bd.remove_effect_by_name(BLUR_EFFECT_NAME);
+                    const p = bd.get_parent?.();
+                    if (p)
+                        p.remove_child(bd);
+                    bd.destroy();
+                } catch (_e) {}
+            }
+            this._panelBackdrops.clear();
+        }
+    }
+
+    _keepPanelsTransparent() {
+        if (!this._translucentBars && !this._dynamicBlur)
+            return;
+        if (this._applyingBarStyles || !this._panelStyleSigs)
+            return;
+        this._applyingBarStyles = true;
+        try {
+            for (const panel of this._panelStyleSigs.keys()) {
+                try {
+                    if (panel.get_style?.() !== PANEL_TRANSPARENT_STYLE)
+                        panel.set_style(PANEL_TRANSPARENT_STYLE);
+                } catch (_e) {}
+            }
+        } finally {
+            this._applyingBarStyles = false;
+        }
+    }
+
+    _syncPanelBackdrop(panelBox, panel, blur) {
+        if (!panelBox || !panel || !this._panelBackdrops)
+            return;
+        let bd = this._panelBackdrops.get(panelBox);
+        if (!bd || !bd.get_parent?.()) {
+            bd = new St.Widget({
+                name: 'purrallax-panel-blur',
+                reactive: false,
+            });
+            bd.add_constraint(new Clutter.BindConstraint({
+                source: panel,
+                coordinate: Clutter.BindCoordinate.SIZE,
+            }));
+            bd.add_constraint(new Clutter.BindConstraint({
+                source: panel,
+                coordinate: Clutter.BindCoordinate.POSITION,
+            }));
+            panelBox.insert_child_at_index(bd, 0);
+            this._panelBackdrops.set(panelBox, bd);
+        }
+        const style = blur ? PANEL_BACKDROP_BLUR_STYLE : PANEL_BACKDROP_TRANS_STYLE;
+        if (bd.get_style?.() !== style)
+            bd.set_style(style);
+        this._setActorBlur(bd, blur, 42, 0.78);
+
+        // Lock panel transparent so overview/app-drawer exit never leaves it solid black.
+        if (this._panelStyleSigs && !this._panelStyleSigs.has(panel)) {
+            try {
+                const sid = panel.connect('style-changed', () => {
+                    this._keepPanelsTransparent();
+                });
+                this._panelStyleSigs.set(panel, sid);
+            } catch (_e) {}
+        }
+        this._setActorStyle(panelBox, PANEL_BOX_TRANS_STYLE);
+        this._setActorStyle(panel, PANEL_TRANSPARENT_STYLE);
+    }
+
+    _setActorBlur(actor, enabled, radius = 38, brightness = 0.76, mode = Shell.BlurMode.BACKGROUND) {
         if (!actor)
             return;
         try {
@@ -601,12 +693,16 @@ export default class PurrallaxAnchorExtension extends Extension {
             if (enabled) {
                 if (!existing) {
                     const fx = new Shell.BlurEffect({
-                        mode: Shell.BlurMode.BACKGROUND,
-                        radius: 24,
-                        brightness: 0.78,
+                        mode,
+                        radius,
+                        brightness,
                     });
                     actor.add_effect_with_name(BLUR_EFFECT_NAME, fx);
                     this._blurredActors?.add(actor);
+                } else {
+                    existing.mode = mode;
+                    existing.radius = radius;
+                    existing.brightness = brightness;
                 }
             } else if (existing) {
                 actor.remove_effect_by_name(BLUR_EFFECT_NAME);
@@ -623,6 +719,22 @@ export default class PurrallaxAnchorExtension extends Extension {
                 Main.layoutManager.overviewGroup?.disconnect(this._overviewChildAddedId);
             } catch (_e) {}
             this._overviewChildAddedId = 0;
+        }
+        if (this._overviewChildSigs) {
+            for (const [obj, id] of this._overviewChildSigs) {
+                try {
+                    obj.disconnect(id);
+                } catch (_e) {}
+            }
+            this._overviewChildSigs = [];
+        }
+        if (this._overviewBgManagers) {
+            for (const mgr of this._overviewBgManagers) {
+                try {
+                    mgr.destroy();
+                } catch (_e) {}
+            }
+            this._overviewBgManagers = [];
         }
         if (this._overviewBackdrop) {
             try {
@@ -643,43 +755,85 @@ export default class PurrallaxAnchorExtension extends Extension {
             this._destroyOverviewBackdrop();
             return;
         }
+        // Rebuild cleanly if monitor count or blur mode changed.
+        const monitors = Main.layoutManager.monitors || [];
+        if (
+            this._overviewBackdrop &&
+            this._overviewBackdrop._purrBlur === blur &&
+            this._overviewBackdrop._purrMonCount === monitors.length
+        ) {
+            try {
+                overviewGroup.set_child_at_index(this._overviewBackdrop, 0);
+            } catch (_e) {}
+            return;
+        }
+        this._destroyOverviewBackdrop();
         try {
-            if (!this._overviewBackdrop) {
-                this._overviewBackdrop = new Clutter.Actor({
-                    name: 'purrallax-overview-backdrop',
-                    layout_manager: new Clutter.FixedLayout(),
-                });
-                overviewGroup.insert_child_at_index(this._overviewBackdrop, 0);
-                this._overviewChildAddedId = overviewGroup.connect('child-added', (_g, child) => {
-                    try {
-                        if (this._overviewBackdrop && child !== this._overviewBackdrop)
-                            overviewGroup.set_child_at_index(this._overviewBackdrop, 0);
-                    } catch (_e) {}
-                });
-            }
-            this._overviewBackdrop.destroy_all_children();
-            const monitors = Main.layoutManager.monitors || [];
-            const bgStyle = blur ? OVERVIEW_BG_BLUR_STYLE : OVERVIEW_BG_TRANS_STYLE;
+            this._overviewBackdrop = new Clutter.Actor({
+                name: 'purrallax-overview-backdrop',
+                layout_manager: new Clutter.FixedLayout(),
+                reactive: false,
+            });
+            this._overviewBackdrop._purrBlur = blur;
+            this._overviewBackdrop._purrMonCount = monitors.length;
+            overviewGroup.insert_child_at_index(this._overviewBackdrop, 0);
+            this._overviewChildAddedId = overviewGroup.connect('child-added', (_g, child) => {
+                try {
+                    if (this._overviewBackdrop && child !== this._overviewBackdrop)
+                        overviewGroup.set_child_at_index(this._overviewBackdrop, 0);
+                } catch (_e) {}
+            });
+
+            const veilStyle = blur ? OVERVIEW_VEIL_BLUR_STYLE : OVERVIEW_VEIL_TRANS_STYLE;
             for (let i = 0; i < monitors.length; i++) {
-                const w = new St.Widget({
+                const m = monitors[i];
+                // Render the real desktop wallpaper directly inside overviewGroup so
+                // Activities Overview and Show Apps blur the actual wallpaper instead
+                // of GNOME's solid #222226 overview stage color (same approach as BMS).
+                const bgGroup = new Meta.BackgroundGroup({
                     name: `purrallax-overview-bg-${i}`,
-                    style: bgStyle,
+                    x: m.x,
+                    y: m.y,
+                    width: m.width,
+                    height: m.height,
                     reactive: false,
                 });
-                w.add_constraint(new Layout.MonitorConstraint({ index: i }));
+                const mgr = new Background.BackgroundManager({
+                    container: bgGroup,
+                    monitorIndex: i,
+                    controlPosition: false,
+                });
+                const sid = bgGroup.connect('child-added', (container, child) => {
+                    try {
+                        if (child instanceof Meta.BackgroundActor)
+                            container.set_child_below_sibling(child, null);
+                    } catch (_e) {}
+                });
+                this._overviewChildSigs.push([bgGroup, sid]);
+                this._overviewBgManagers.push(mgr);
                 if (blur) {
                     try {
                         const fx = new Shell.BlurEffect({
-                            mode: Shell.BlurMode.BACKGROUND,
-                            radius: 28,
-                            brightness: 0.72,
+                            mode: Shell.BlurMode.ACTOR,
+                            radius: 42,
+                            brightness: 0.68,
                         });
-                        w.add_effect_with_name(BLUR_EFFECT_NAME, fx);
+                        bgGroup.add_effect_with_name(BLUR_EFFECT_NAME, fx);
                     } catch (e) {
-                        this._debug(`overview blur error: ${e}`);
+                        this._debug(`overview actor blur error: ${e}`);
                     }
                 }
-                this._overviewBackdrop.add_child(w);
+                const veil = new St.Widget({
+                    name: `purrallax-overview-veil-${i}`,
+                    x: m.x,
+                    y: m.y,
+                    width: m.width,
+                    height: m.height,
+                    style: veilStyle,
+                    reactive: false,
+                });
+                this._overviewBackdrop.add_child(bgGroup);
+                this._overviewBackdrop.add_child(veil);
             }
         } catch (e) {
             this._debug(`overview backdrop error: ${e}`);
@@ -694,10 +848,11 @@ export default class PurrallaxAnchorExtension extends Extension {
             if (ov)
                 transparentTargets.push(ov);
             const controls = ov?.controls ?? Main.overview?._overview?.controls;
-            const appDisplay = controls?._appDisplay;
-            if (appDisplay)
-                transparentTargets.push(appDisplay);
-            const icons = appDisplay?._folderIcons || [];
+            if (controls?._appDisplay)
+                transparentTargets.push(controls._appDisplay);
+            if (controls?._workspacesDisplay)
+                transparentTargets.push(controls._workspacesDisplay);
+            const icons = controls?._appDisplay?._folderIcons || [];
             for (const icon of icons) {
                 const vb = icon?._dialog?._viewBox;
                 if (vb)
@@ -709,6 +864,7 @@ export default class PurrallaxAnchorExtension extends Extension {
 
     _restoreAllBarChrome() {
         this._destroyOverviewBackdrop();
+        this._destroyPanelBackdrops();
         if (this._blurredActors) {
             for (const actor of Array.from(this._blurredActors)) {
                 try {
@@ -718,67 +874,81 @@ export default class PurrallaxAnchorExtension extends Extension {
             this._blurredActors.clear();
         }
         if (this._origStyles) {
-            for (const [actor, orig] of this._origStyles) {
-                try {
-                    actor.set_style(orig);
-                } catch (_e) {}
+            this._applyingBarStyles = true;
+            try {
+                for (const [actor, orig] of this._origStyles) {
+                    try {
+                        actor.set_style(orig);
+                    } catch (_e) {}
+                }
+            } finally {
+                this._applyingBarStyles = false;
             }
             this._origStyles.clear();
         }
     }
 
     _applyBarAppearance() {
+        if (this._applyingBarStyles)
+            return;
         const trans = Boolean(this._translucentBars);
         const blur = Boolean(this._dynamicBlur);
         if (!trans && !blur) {
             this._restoreAllBarChrome();
             return;
         }
+        this._applyingBarStyles = true;
         try {
             const bms = Main.extensionManager?.lookup?.('blur-my-shell@aunetx');
             if (bms && bms.state === 1)
                 this._debug('note: blur-my-shell is active; disable its panel/dash/overview blur to avoid double blur');
-        } catch (_e) {}
 
-        this._syncOverviewBackdrop(trans, blur);
+            this._syncOverviewBackdrop(trans, blur);
 
-        const { panels, panelBoxes, dockBgs } = this._findBarTargets();
-        const { transparentTargets, folderBoxes } = this._findOverviewTargets();
-        const activeSet = new Set([...panels, ...panelBoxes, ...dockBgs, ...transparentTargets, ...folderBoxes]);
+            const { panels, panelBoxes, dockBgs } = this._findBarTargets();
+            const { transparentTargets, folderBoxes } = this._findOverviewTargets();
+            const activeSet = new Set([...panels, ...panelBoxes, ...dockBgs, ...transparentTargets, ...folderBoxes]);
 
-        // Restore any stale actors that disappeared or changed
-        if (this._origStyles) {
-            for (const [actor, orig] of Array.from(this._origStyles.entries())) {
-                if (!activeSet.has(actor)) {
-                    try {
-                        actor.remove_effect_by_name(BLUR_EFFECT_NAME);
-                        actor.set_style(orig);
-                    } catch (_e) {}
-                    this._origStyles.delete(actor);
-                    this._blurredActors?.delete(actor);
+            // Restore any stale actors that disappeared or changed
+            if (this._origStyles) {
+                for (const [actor, orig] of Array.from(this._origStyles.entries())) {
+                    if (!activeSet.has(actor)) {
+                        try {
+                            actor.remove_effect_by_name(BLUR_EFFECT_NAME);
+                            actor.set_style(orig);
+                        } catch (_e) {}
+                        this._origStyles.delete(actor);
+                        this._blurredActors?.delete(actor);
+                    }
                 }
             }
-        }
 
-        const pStyle = blur ? PANEL_BLUR_STYLE : PANEL_TRANS_STYLE;
-        const dStyle = blur ? DOCK_BLUR_STYLE : DOCK_TRANS_STYLE;
-        const fStyle = blur ? FOLDER_BLUR_STYLE : FOLDER_TRANS_STYLE;
+            // Pair each panelBox with its child panel for a dedicated backdrop blur widget.
+            for (const box of panelBoxes) {
+                const panel = (box === Main.layoutManager?.panelBox && Main.panel)
+                    ? Main.panel
+                    : (box.get_n_children?.() >= 1 ? box.get_child_at_index(box.get_n_children() - 1) : null);
+                if (panel && panel.get_name?.() !== 'purrallax-panel-blur')
+                    this._syncPanelBackdrop(box, panel, blur);
+            }
 
-        for (const box of panelBoxes)
-            this._setActorStyle(box, PANEL_BOX_TRANS_STYLE);
-        for (const panel of panels) {
-            this._setActorStyle(panel, pStyle);
-            this._setActorBlur(panel, blur);
-        }
-        for (const bg of dockBgs) {
-            this._setActorStyle(bg, dStyle);
-            this._setActorBlur(bg, blur);
-        }
-        for (const tgt of transparentTargets)
-            this._setActorStyle(tgt, PANEL_BOX_TRANS_STYLE);
-        for (const vb of folderBoxes) {
-            this._setActorStyle(vb, fStyle);
-            this._setActorBlur(vb, blur);
+            const dStyle = blur ? DOCK_BLUR_STYLE : DOCK_TRANS_STYLE;
+            const fStyle = blur ? FOLDER_BLUR_STYLE : FOLDER_TRANS_STYLE;
+
+            for (const bg of dockBgs) {
+                this._setActorStyle(bg, dStyle);
+                this._setActorBlur(bg, blur, 36, 0.78);
+            }
+            for (const tgt of transparentTargets)
+                this._setActorStyle(tgt, PANEL_BOX_TRANS_STYLE);
+            for (const vb of folderBoxes) {
+                this._setActorStyle(vb, fStyle);
+                this._setActorBlur(vb, blur, 32, 0.76);
+            }
+        } catch (e) {
+            this._debug(`applyBarAppearance error: ${e}`);
+        } finally {
+            this._applyingBarStyles = false;
         }
     }
 
@@ -851,6 +1021,10 @@ export default class PurrallaxAnchorExtension extends Extension {
             this._barsMonitorId = 0;
         }
         this._restoreAllBarChrome();
+        this._panelBackdrops = null;
+        this._panelStyleSigs = null;
+        this._overviewBgManagers = null;
+        this._overviewChildSigs = null;
         this._origStyles = null;
         this._blurredActors = null;
 
