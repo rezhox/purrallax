@@ -10,12 +10,15 @@
 extern "C" {
 #endif
 
-#define RM_MAX_VARS 128
-#define RM_MAX_MEASURES 64
-#define RM_MAX_METERS 96
-#define RM_MAX_UNSUP 16
-#define RM_MAX_SHAPES 8
-#define RM_MAX_SUBS 8
+#define RM_MAX_VARS 256
+#define RM_MAX_MEASURES 128
+#define RM_MAX_METERS 192
+#define RM_MAX_UNSUP 24
+#define RM_MAX_SHAPES 16
+#define RM_MAX_SUBS 16
+#define RM_MAX_STYLES 64
+#define RM_MAX_STYLE_KVS 32
+#define RM_MAX_AUDIO_BANDS 64
 #define RM_HIST_LEN 64
 #define RM_MAX_STR 256
 #define RM_MAX_LONG 512
@@ -28,6 +31,17 @@ typedef struct {
     char key[64];
     char val[RM_MAX_STR];
 } RmVar;
+
+typedef struct {
+    char key[64];
+    char val[RM_MAX_LONG];
+} RmKV;
+
+typedef struct {
+    char name[64];
+    RmKV kvs[RM_MAX_STYLE_KVS];
+    int num_kvs;
+} RmStyle;
 
 typedef enum {
     RM_M_NONE = 0,
@@ -43,7 +57,19 @@ typedef enum {
     RM_M_CALC,
     RM_M_STRING,
     RM_M_MEDIA,      // Plugin=WebNowPlaying / NowPlaying -> Linux MPRIS
-    RM_M_UNSUPPORTED // Windows DLL plugin / Script
+    RM_M_RECYCLE,    // Measure=RecycleManager -> ~/.local/share/Trash
+    RM_M_SYSINFO,    // Measure=SysInfo -> hostname/OS/user/screen/IP
+    RM_M_LOOP,       // Measure=Loop
+    RM_M_AUDIO,      // Plugin=AudioLevel -> PipeWire/PulseAudio FFT
+    RM_M_WEBPARSER,  // Plugin=WebParser -> async HTTPS + GRegex
+    RM_M_HWMON,      // CoreTemp / HWiNFO / SpeedFan / MSIAfterburner -> /sys/class/hwmon & drm
+    RM_M_FOLDERINFO, // FolderInfo / FileView -> directory count & size
+    RM_M_PING,       // Ping -> async TCP latency probe
+    RM_M_QUOTE,      // Quote / QuotePlugin -> random line from file
+    RM_M_CHAMELEON,  // Chameleon / WallpaperColor -> active wallpaper dominant RGB
+    RM_M_ACTIONTIMER,// ActionTimer -> scheduled bang queue
+    RM_M_SCRIPT,     // Measure=Script -> sandboxed Lua 5.4.7 SKIN: API
+    RM_M_UNSUPPORTED // Unknown Windows-only DLL plugin
 } RmMeasureKind;
 
 typedef struct {
@@ -60,12 +86,60 @@ typedef struct {
     char raw_plugin[64];
     char media_type[48]; // Title, Artist, Album, Status, State, Progress, Duration, Position, Cover
     char drive[32];
+    char sysinfo_type[48];
+    char recycle_type[32];
+    char audio_type[24]; // RMS, FFT, Band
+    int audio_band;
     int cpu_index;       // 0 = total, 1..N = core
     int invert;
     int total;
     int percent;
     int max_value_set;
     int regexp_sub;
+    int update_divider;
+
+    // Loop measure state
+    double loop_start;
+    double loop_end;
+    double loop_step;
+    double loop_cur;
+    int loop_count;
+    int loop_done;
+
+    // WebParser measure config & cached result
+    char wp_url[RM_MAX_LONG];
+    char wp_regexp[RM_MAX_LONG];
+    char wp_parent[64];
+    int wp_string_index;
+    int wp_update_rate;
+    int64_t wp_next_ms;
+    char wp_result[RM_MAX_LONG];
+    char wp_raw_body[4096];
+
+    // Native translated plugin fields
+    char sensor_type[32]; // cpu_temp, gpu_temp, gpu_load, fan
+    int sensor_index;
+    char folder_path[RM_MAX_LONG];
+    char folder_type[24]; // FileCount, FolderCount, FolderSize
+    char ping_host[128];
+    int ping_port;
+    double ping_ms;
+    int64_t ping_next_ms;
+    char quote_path[RM_MAX_LONG];
+    char quote_cur[RM_MAX_STR];
+    int64_t quote_next_ms;
+    char script_path[RM_MAX_LONG];
+    void *lua_ctx;
+    char timer_action[RM_MAX_STR];
+    int timer_ms;
+    int64_t timer_next_ms;
+
+    // Conditional actions
+    char if_cond[RM_MAX_STR];
+    char if_true_action[RM_MAX_STR];
+    char if_false_action[RM_MAX_STR];
+    int if_last_state; // -1=unset, 0=false, 1=true
+
     RmSub subs[RM_MAX_SUBS];
     int num_subs;
     double min_val;
@@ -81,7 +155,10 @@ typedef enum {
     RM_T_ROUNDLINE,
     RM_T_HISTOGRAM,
     RM_T_SHAPE,
-    RM_T_IMAGE
+    RM_T_IMAGE,
+    RM_T_LINE,
+    RM_T_ROTATOR,
+    RM_T_BUTTON
 } RmMeterKind;
 
 typedef enum {
@@ -98,6 +175,7 @@ typedef enum {
 
 typedef struct {
     char name[64];
+    char group[48];
     RmMeterKind kind;
     int has_x, has_y;
     char x_expr[48];
@@ -108,6 +186,8 @@ typedef struct {
     int pad_l, pad_t, pad_r, pad_b;
     int hidden;
     int dynamic_vars;
+    int update_divider;
+    double angle;        // radians (String/Image/Rotator rotation)
 
     char measure_names[4][64];
     int num_measures;
@@ -119,20 +199,29 @@ typedef struct {
     char font_face[96];
     double font_size;
     RmColor font_color;
+    char font_color_expr[96];
+    int has_font_effect;
+    RmColor font_effect_color;
     int bold;
     int italic;
+    int underline;
     double char_spacing;
+    int has_inline_color;
+    RmColor inline_color;
+    double inline_size;
+    int inline_weight;
     int str_case; // 0=none, 1=upper, 2=lower, 3=proper
     int num_decimals;
     int autoscale;
     int percentual;
-    int clip_string;
+    int clip_string; // 0=none, 1=ellipsis, 2=word-wrap
     RmAlign align;
     RmVAlign valign;
 
     // Shared fill/background
     int has_solid;
     RmColor solid_color;
+    char solid_color_expr[96];
     int corner_radius;
 
     // Bar
@@ -150,27 +239,41 @@ typedef struct {
     RmColor line_color;
     int solid_round;
 
-    // Histogram
+    // Histogram / Line graph
     RmColor primary_color;
+    RmColor line_colors[4];
     double hist[RM_HIST_LEN];
+    double hist_multi[4][RM_HIST_LEN];
     int hist_head;
     int hist_count;
 
-    // Shape (supports Shape=, Shape2=, ..., Shape8= with dynamic [Measure] refs)
+    // Shape (supports Shape=, Shape2=, ..., Shape16= with dynamic [Measure] refs)
     char shape_specs[RM_MAX_SHAPES][RM_MAX_LONG];
     int num_shapes;
 
-    // Image (supports dynamic ImageName=[MeasureName] and ImageTint)
+    // Image / Rotator / Button
     char image_expr[RM_MAX_LONG];
     char image_path[RM_MAX_LONG];
+    char mask_image_path[RM_MAX_LONG];
+    char button_image_path[RM_MAX_LONG];
     double image_alpha;
     int preserve_aspect;
+    int greyscale;
+    int image_flip; // 0=none, 1=horiz, 2=vert, 3=both
+    double image_rotate_deg;
     int has_tint;
     RmColor image_tint;
+    double offset_x, offset_y; // Rotator pivot offset
+    double rot_start_angle;
+    double rot_angle;
 
-    // Click action (supports MPRIS Previous/Next/PlayPause/Play/Pause/Stop/SetPosition)
+    // Click / hover actions
     char mouse_action[RM_MAX_STR];
-    int action_kind; // 0=none, 1=prev, 2=next, 3=playpause, 4=play, 5=pause, 6=stop, 7=seek
+    char mouse_over_action[RM_MAX_STR];
+    char mouse_leave_action[RM_MAX_STR];
+    char right_mouse_action[RM_MAX_STR];
+    int action_kind; // 0=none, 1=prev, 2=next, 3=playpause, 4=play, 5=pause, 6=stop, 7=seek, 8=bang, 9=url
+    int hovered;
 
     // Last rendered bounds (for relative r/R positioning & hit testing)
     double last_x, last_y, last_w, last_h;
@@ -193,10 +296,13 @@ typedef struct {
     int bg_mode; // 0=image, 1=transparent, 2=solid
     RmColor solid_color;
     int has_solid;
+    int tick_count;
 
-    // Variables
+    // Variables & Styles
     RmVar vars[RM_MAX_VARS];
     int num_vars;
+    RmStyle styles[RM_MAX_STYLES];
+    int num_styles;
 
     // Measures & Meters
     RmMeasure measures[RM_MAX_MEASURES];
@@ -208,9 +314,11 @@ typedef struct {
     char unsupported[RM_MAX_UNSUP][96];
     int num_unsupported;
 
-    // Computed skin canvas size (unscaled)
+    // Computed skin canvas size (unscaled) & visible bounding-box origin offset
     double canvas_w;
     double canvas_h;
+    double canvas_off_x;
+    double canvas_off_y;
 } RmSkin;
 
 typedef struct {
@@ -236,9 +344,36 @@ typedef struct {
     char media_artist[128];
     char media_album[128];
     char media_status[32]; // Playing, Paused, Stopped
+    char media_art_path[RM_MAX_LONG];
     double media_pos_sec;
     double media_len_sec;
     double media_progress; // 0..1
+
+    // Trash (RecycleManager)
+    int64_t trash_count;
+    double trash_bytes;
+
+    // SysInfo
+    char host_name[128];
+    char user_name[64];
+    char os_version[128];
+    char ip_address[64];
+
+    // AudioLevel (PipeWire / PulseAudio loopback FFT)
+    int audio_active;
+    double audio_rms;
+    double audio_bands[RM_MAX_AUDIO_BANDS];
+
+    // Hardware sensors (/sys/class/hwmon & /sys/class/drm)
+    double cpu_temp_c;
+    double gpu_temp_c;
+    double gpu_load_pct;
+    double fan_rpm[4];
+    int num_fans;
+
+    // Chameleon dominant wallpaper color (0..255)
+    int wall_r, wall_g, wall_b;
+    int has_wall_color;
 } RmMetrics;
 
 int rm_parse_color(const char *s, RmColor *out);
@@ -247,9 +382,13 @@ void rm_update_skin(RmSkin *skin, const RmMetrics *metrics, int screen_w, int sc
 void rm_format_bytes(double bytes, int decimals, char *buf, size_t len);
 double rm_eval_expr(const char *expr, const RmSkin *skin);
 void rm_expand_measures(const RmSkin *skin, const char *in, char *out, size_t out_sz);
+void rm_decode_escapes(char *s, size_t sz);
 void rm_resolve_path(const char *base_dir, const char *rel, char *out, size_t out_sz);
 const RmMeasure *rm_find_measure(const RmSkin *skin, const char *name);
+RmMeter *rm_find_meter_mut(RmSkin *skin, const char *name);
+void rm_set_var(RmSkin *skin, const char *key, const char *val);
 void rm_apply_str_case(char *s, int mode);
+int rm_compat_pct(const RmSkin *skin);
 
 #ifdef __cplusplus
 }

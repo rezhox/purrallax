@@ -19,9 +19,11 @@ if pkg-config --exists wayland-client cairo pangocairo glib-2.0 gio-2.0 2>/dev/n
   clang -O2 -Wall -Wextra -o bin/purrallax-widgets \
     widgets/purrallax_widgets.c \
     widgets/rainmeter_ini.c \
+    widgets/rm_lua.c \
+    widgets/lua/*.c \
     video_dmabuf/protocols/wlr-layer-shell-unstable-v1-protocol.c \
     video_dmabuf/protocols/xdg-shell-protocol.c \
-    $(pkg-config --cflags --libs wayland-client cairo pangocairo glib-2.0 gio-2.0) -lm
+    $(pkg-config --cflags --libs wayland-client cairo pangocairo glib-2.0 gio-2.0) -lm -pthread
   strip bin/purrallax-widgets
 fi
 

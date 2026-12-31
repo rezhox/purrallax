@@ -9,15 +9,23 @@
 
 #define _GNU_SOURCE
 #include "rainmeter_ini.h"
+#include "rm_lua.h"
 
 #include <cairo/cairo.h>
+#include <dirent.h>
 #include <gio/gio.h>
 #include <glib.h>
+#include <ifaddrs.h>
 #include <linux/input-event-codes.h>
 #include <math.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 #include <pango/pangocairo.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
+#include <pwd.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,6 +36,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include <wayland-client.h>
@@ -128,8 +137,34 @@ static uint64_t g_prev_rx = 0, g_prev_tx = 0;
 static int64_t g_prev_net_ms = 0;
 static int64_t g_next_metrics_ms = 0;
 static int64_t g_next_mpris_ms = 0;
+static int64_t g_next_trash_ms = 0;
+static int64_t g_next_hwmon_ms = 0;
+static int64_t g_next_folder_ms = 0;
+static int64_t g_next_chameleon_ms = 0;
 static int64_t g_next_watch_ms = 0;
 static GDBusConnection *g_dbus = NULL;
+static void execute_rm_action(WidgetInst *w, const char *action);
+
+static void free_skin_lua(RmSkin *sk) {
+    if (!sk) return;
+    for (int i = 0; i < sk->num_measures; i++) {
+        if (sk->measures[i].lua_ctx) {
+            rm_lua_destroy((RmLuaCtx *)sk->measures[i].lua_ctx);
+            sk->measures[i].lua_ctx = NULL;
+        }
+    }
+}
+
+// Live PipeWire/PulseAudio loopback FFT thread (runs ONLY when an AudioLevel widget is loaded)
+static pthread_t g_audio_thread;
+static volatile sig_atomic_t g_audio_running = 0;
+static pthread_mutex_t g_audio_mtx = PTHREAD_MUTEX_INITIALIZER;
+static double g_audio_rms_buf = 0.0;
+static double g_audio_bands_buf[RM_MAX_AUDIO_BANDS];
+static FILE *g_audio_pipe = NULL;
+
+// Async WebParser mutex
+static pthread_mutex_t g_wp_mtx = PTHREAD_MUTEX_INITIALIZER;
 
 static int64_t mono_ms(void) {
     struct timespec ts;
@@ -508,6 +543,18 @@ static void sample_mpris(void) {
                 g_metrics.media_len_sec = (double)g_variant_get_int64(vl) / 1000000.0;
                 g_variant_unref(vl);
             }
+            GVariant *vart = g_variant_lookup_value(v_meta, "mpris:artUrl", G_VARIANT_TYPE_STRING);
+            if (vart) {
+                const char *au = g_variant_get_string(vart, NULL);
+                if (au && strncmp(au, "file://", 7) == 0) {
+                    gchar *path = g_filename_from_uri(au, NULL, NULL);
+                    if (path) {
+                        copy_cstr(g_metrics.media_art_path, sizeof(g_metrics.media_art_path), path);
+                        g_free(path);
+                    }
+                }
+                g_variant_unref(vart);
+            }
             g_variant_unref(v_meta);
         }
         if (g_metrics.media_len_sec > 0.1) {
@@ -519,6 +566,521 @@ static void sample_mpris(void) {
         g_variant_unref(dict);
     }
     g_variant_unref(props_ret);
+}
+
+static void sample_sysinfo(void) {
+    char hbuf[128] = "";
+    if (gethostname(hbuf, sizeof(hbuf) - 1) == 0)
+        copy_cstr(g_metrics.host_name, sizeof(g_metrics.host_name), hbuf);
+    struct passwd *pw = getpwuid(getuid());
+    if (pw && pw->pw_name)
+        copy_cstr(g_metrics.user_name, sizeof(g_metrics.user_name), pw->pw_name);
+    copy_cstr(g_metrics.os_version, sizeof(g_metrics.os_version), "Linux");
+    FILE *fp = fopen("/etc/os-release", "r");
+    if (fp) {
+        char line[256];
+        while (fgets(line, sizeof(line), fp)) {
+            if (strncmp(line, "PRETTY_NAME=", 12) == 0) {
+                char *v = line + 12;
+                size_t n = strlen(v);
+                while (n > 0 && (v[n - 1] == '\n' || v[n - 1] == '\r' || v[n - 1] == '"')) v[--n] = '\0';
+                if (*v == '"') v++;
+                copy_cstr(g_metrics.os_version, sizeof(g_metrics.os_version), v);
+                break;
+            }
+        }
+        fclose(fp);
+    }
+    struct ifaddrs *ifaddr = NULL;
+    if (getifaddrs(&ifaddr) == 0) {
+        for (struct ifaddrs *ifa = ifaddr; ifa; ifa = ifa->ifa_next) {
+            if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
+            if (ifa->ifa_name && strcmp(ifa->ifa_name, "lo") == 0) continue;
+            char ip[INET_ADDRSTRLEN] = "";
+            struct sockaddr_in *sa = (struct sockaddr_in *)ifa->ifa_addr;
+            if (inet_ntop(AF_INET, &sa->sin_addr, ip, sizeof(ip))) {
+                copy_cstr(g_metrics.ip_address, sizeof(g_metrics.ip_address), ip);
+                break;
+            }
+        }
+        freeifaddrs(ifaddr);
+    }
+}
+
+static void sum_dir_recursive(const char *path, int depth, int64_t *count, double *bytes) {
+    if (depth > 4) return;
+    DIR *d = opendir(path);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.' && (de->d_name[1] == '\0' || (de->d_name[1] == '.' && de->d_name[2] == '\0')))
+            continue;
+        char full[RM_MAX_LONG];
+        snprintf(full, sizeof(full), "%s/%s", path, de->d_name);
+        struct stat st;
+        if (lstat(full, &st) != 0) continue;
+        if (depth == 0) (*count)++;
+        if (S_ISDIR(st.st_mode)) sum_dir_recursive(full, depth + 1, count, bytes);
+        else *bytes += (double)st.st_size;
+    }
+    closedir(d);
+}
+
+static void sample_trash(void) {
+    int need = 0;
+    for (int i = 0; i < g_num_widgets && !need; i++) {
+        if (!g_widgets[i].loaded) continue;
+        for (int j = 0; j < g_widgets[i].skin.num_measures; j++) {
+            if (g_widgets[i].skin.measures[j].kind == RM_M_RECYCLE) { need = 1; break; }
+        }
+    }
+    if (!need) return;
+    const char *home = getenv("HOME");
+    if (!home || !home[0]) return;
+    char tdir[RM_MAX_LONG];
+    snprintf(tdir, sizeof(tdir), "%s/.local/share/Trash/files", home);
+    int64_t cnt = 0;
+    double bytes = 0.0;
+    sum_dir_recursive(tdir, 0, &cnt, &bytes);
+    g_metrics.trash_count = cnt;
+    g_metrics.trash_bytes = bytes;
+}
+
+static void *audio_worker(void *arg) {
+    (void)arg;
+    // Prefer parecord --monitor-stream fallback or pw-record raw s16le mono 22050Hz
+    const char *cmd = (access("/usr/bin/parecord", X_OK) == 0)
+        ? "parecord --raw --rate=22050 --channels=1 --format=s16le -d @DEFAULT_MONITOR@ 2>/dev/null"
+        : "pw-record --rate=22050 --channels=1 --format=s16 - 2>/dev/null";
+    FILE *pipe = popen(cmd, "r");
+    if (!pipe) { g_audio_running = 0; return NULL; }
+    g_audio_pipe = pipe;
+
+    const int N = 256;
+    int16_t pcm[256];
+    double win[256];
+    for (int i = 0; i < N; i++) win[i] = 0.5 - 0.5 * cos(2.0 * M_PI * i / (double)(N - 1));
+
+    while (g_audio_running) {
+        size_t got = fread(pcm, sizeof(int16_t), (size_t)N, pipe);
+        if (got < (size_t)N) break;
+        double sum_sq = 0.0;
+        double samples[256];
+        for (int i = 0; i < N; i++) {
+            double s = (double)pcm[i] / 32768.0;
+            sum_sq += s * s;
+            samples[i] = s * win[i];
+        }
+        double rms = sqrt(sum_sq / (double)N) * 2.5;
+        if (rms > 1.0) rms = 1.0;
+
+        double bands[RM_MAX_AUDIO_BANDS];
+        for (int b = 0; b < RM_MAX_AUDIO_BANDS; b++) {
+            int k = 1 + (b * (N / 2 - 2)) / RM_MAX_AUDIO_BANDS;
+            double re = 0.0, im = 0.0;
+            double w = -2.0 * M_PI * (double)k / (double)N;
+            for (int n = 0; n < N; n++) {
+                double ang = w * (double)n;
+                re += samples[n] * cos(ang);
+                im += samples[n] * sin(ang);
+            }
+            double mag = sqrt(re * re + im * im) / (double)(N / 4);
+            if (mag > 1.0) mag = 1.0;
+            bands[b] = mag;
+        }
+        pthread_mutex_lock(&g_audio_mtx);
+        g_audio_rms_buf = g_audio_rms_buf * 0.45 + rms * 0.55;
+        for (int b = 0; b < RM_MAX_AUDIO_BANDS; b++)
+            g_audio_bands_buf[b] = g_audio_bands_buf[b] * 0.5 + bands[b] * 0.5;
+        pthread_mutex_unlock(&g_audio_mtx);
+    }
+    g_audio_pipe = NULL;
+    pclose(pipe);
+    g_audio_running = 0;
+    return NULL;
+}
+
+static void sync_audio_collector(void) {
+    int need = 0;
+    if (!g_paused) {
+        for (int i = 0; i < g_num_widgets && !need; i++) {
+            if (!g_widgets[i].loaded) continue;
+            for (int j = 0; j < g_widgets[i].skin.num_measures; j++) {
+                if (g_widgets[i].skin.measures[j].kind == RM_M_AUDIO) { need = 1; break; }
+            }
+        }
+    }
+    if (need && !g_audio_running) {
+        g_audio_running = 1;
+        if (pthread_create(&g_audio_thread, NULL, audio_worker, NULL) != 0)
+            g_audio_running = 0;
+        else
+            pthread_detach(g_audio_thread);
+    } else if (!need && g_audio_running) {
+        g_audio_running = 0;
+    }
+    g_metrics.audio_active = g_audio_running ? 1 : 0;
+    if (g_audio_running) {
+        pthread_mutex_lock(&g_audio_mtx);
+        g_metrics.audio_rms = g_audio_rms_buf;
+        memcpy(g_metrics.audio_bands, g_audio_bands_buf, sizeof(g_metrics.audio_bands));
+        pthread_mutex_unlock(&g_audio_mtx);
+    } else {
+        g_metrics.audio_rms = 0.0;
+        memset(g_metrics.audio_bands, 0, sizeof(g_metrics.audio_bands));
+    }
+}
+
+typedef struct {
+    int widget_idx;
+    int measure_idx;
+    char url[RM_MAX_LONG];
+    char regexp[RM_MAX_LONG];
+    int string_index;
+} WpJob;
+
+static void *wp_worker(void *arg) {
+    WpJob *job = (WpJob *)arg;
+    // Strict HTTPS-only fetch with hard timeout and size cap; never executes shell code.
+    if (strncmp(job->url, "https://", 8) == 0 && !strpbrk(job->url, " \t\r\n'\"`;|&$")) {
+        char *argv[] = {
+            "/usr/bin/curl", "--silent", "--location", "--max-time", "8",
+            "--max-filesize", "2097152", "--proto", "=https", "--proto-redir", "=https",
+            job->url, NULL
+        };
+        gchar *out = NULL;
+        gint status = 0;
+        if (g_spawn_sync(NULL, argv, NULL, G_SPAWN_STDERR_TO_DEV_NULL, NULL, NULL,
+                         &out, NULL, &status, NULL) && status == 0 && out) {
+            char extracted[RM_MAX_LONG] = "";
+            if (job->regexp[0]) {
+                GError *err = NULL;
+                GRegex *re = g_regex_new(job->regexp,
+                    (GRegexCompileFlags)(G_REGEX_DOTALL | G_REGEX_CASELESS), (GRegexMatchFlags)0, &err);
+                if (re) {
+                    GMatchInfo *mi = NULL;
+                    if (g_regex_match(re, out, (GRegexMatchFlags)0, &mi)) {
+                        int idx = job->string_index > 0 ? job->string_index : 1;
+                        gchar *cap = g_match_info_fetch(mi, idx);
+                        if (cap) { copy_cstr(extracted, sizeof(extracted), cap); g_free(cap); }
+                    }
+                    if (mi) g_match_info_free(mi);
+                    g_regex_unref(re);
+                }
+                if (err) g_error_free(err);
+            } else {
+                copy_cstr(extracted, sizeof(extracted), out);
+            }
+            if (extracted[0]) {
+                rm_decode_escapes(extracted, sizeof(extracted));
+                pthread_mutex_lock(&g_wp_mtx);
+                if (job->widget_idx >= 0 && job->widget_idx < g_num_widgets &&
+                    job->measure_idx >= 0 && job->measure_idx < g_widgets[job->widget_idx].skin.num_measures) {
+                    RmMeasure *m = &g_widgets[job->widget_idx].skin.measures[job->measure_idx];
+                    copy_cstr(m->wp_result, sizeof(m->wp_result), extracted);
+                    g_dirty = 1;
+                }
+                pthread_mutex_unlock(&g_wp_mtx);
+            }
+            g_free(out);
+        }
+    }
+    free(job);
+    return NULL;
+}
+
+static void tick_webparser(int64_t now_ms) {
+    for (int i = 0; i < g_num_widgets; i++) {
+        WidgetInst *w = &g_widgets[i];
+        if (!w->loaded) continue;
+        for (int j = 0; j < w->skin.num_measures; j++) {
+            RmMeasure *m = &w->skin.measures[j];
+            if (m->kind != RM_M_WEBPARSER || !m->wp_url[0]) continue;
+            if (now_ms < m->wp_next_ms) continue;
+            int rate_s = m->wp_update_rate > 30 ? m->wp_update_rate : 900;
+            m->wp_next_ms = now_ms + (int64_t)rate_s * 1000LL;
+            WpJob *job = (WpJob *)calloc(1, sizeof(WpJob));
+            if (!job) continue;
+            job->widget_idx = i;
+            job->measure_idx = j;
+            copy_cstr(job->url, sizeof(job->url), m->wp_url);
+            copy_cstr(job->regexp, sizeof(job->regexp), m->wp_regexp);
+            job->string_index = m->wp_string_index;
+            pthread_t th;
+            if (pthread_create(&th, NULL, wp_worker, job) == 0) pthread_detach(th);
+            else free(job);
+        }
+    }
+}
+
+static void sample_hwmon(void) {
+    int need = 0;
+    for (int i = 0; i < g_num_widgets && !need; i++) {
+        if (!g_widgets[i].loaded) continue;
+        for (int j = 0; j < g_widgets[i].skin.num_measures; j++) {
+            if (g_widgets[i].skin.measures[j].kind == RM_M_HWMON) { need = 1; break; }
+        }
+    }
+    if (!need) return;
+
+    double cpu_t = 0.0, gpu_t = 0.0, gpu_busy = 0.0;
+    int fans = 0;
+    DIR *hd = opendir("/sys/class/hwmon");
+    if (hd) {
+        struct dirent *de;
+        while ((de = readdir(hd)) != NULL) {
+            if (de->d_name[0] == '.') continue;
+            char base[256];
+            snprintf(base, sizeof(base), "/sys/class/hwmon/%s", de->d_name);
+            char name_p[300], hname[64] = "";
+            snprintf(name_p, sizeof(name_p), "%s/name", base);
+            FILE *nf = fopen(name_p, "r");
+            if (nf) {
+                if (fgets(hname, sizeof(hname), nf)) {
+                    size_t ln = strlen(hname);
+                    while (ln > 0 && hname[ln - 1] <= ' ') hname[--ln] = '\0';
+                }
+                fclose(nf);
+            }
+            int is_gpu = (strcasestr(hname, "amdgpu") || strcasestr(hname, "nouveau") || strcasestr(hname, "i915") || strcasestr(hname, "xe"));
+            char tpath[300];
+            snprintf(tpath, sizeof(tpath), "%s/temp1_input", base);
+            FILE *tf = fopen(tpath, "r");
+            if (tf) {
+                long mc = 0;
+                if (fscanf(tf, "%ld", &mc) == 1 && mc > 0) {
+                    double c = (double)mc / 1000.0;
+                    if (is_gpu && gpu_t <= 0.1) gpu_t = c;
+                    else if (!is_gpu && c > cpu_t) cpu_t = c;
+                }
+                fclose(tf);
+            }
+            for (int fi = 1; fi <= 4 && fans < 4; fi++) {
+                char fpath[300];
+                snprintf(fpath, sizeof(fpath), "%s/fan%d_input", base, fi);
+                FILE *ff = fopen(fpath, "r");
+                if (ff) {
+                    double rpm = 0;
+                    if (fscanf(ff, "%lf", &rpm) == 1) g_metrics.fan_rpm[fans++] = rpm;
+                    fclose(ff);
+                }
+            }
+        }
+        closedir(hd);
+    }
+    g_metrics.cpu_temp_c = cpu_t;
+    g_metrics.gpu_temp_c = gpu_t > 0.1 ? gpu_t : cpu_t;
+    g_metrics.num_fans = fans;
+
+    for (int ci = 0; ci < 4; ci++) {
+        char gp[128];
+        snprintf(gp, sizeof(gp), "/sys/class/drm/card%d/device/gpu_busy_percent", ci);
+        FILE *gf = fopen(gp, "r");
+        if (gf) {
+            if (fscanf(gf, "%lf", &gpu_busy) == 1) { g_metrics.gpu_load_pct = gpu_busy; fclose(gf); break; }
+            fclose(gf);
+        }
+    }
+}
+
+static void sample_folders(void) {
+    for (int i = 0; i < g_num_widgets; i++) {
+        WidgetInst *w = &g_widgets[i];
+        if (!w->loaded) continue;
+        for (int j = 0; j < w->skin.num_measures; j++) {
+            RmMeasure *m = &w->skin.measures[j];
+            if (m->kind != RM_M_FOLDERINFO || !m->folder_path[0]) continue;
+            DIR *d = opendir(m->folder_path);
+            if (!d) continue;
+            int64_t files = 0, dirs = 0;
+            double bytes = 0.0;
+            struct dirent *de;
+            while ((de = readdir(d)) != NULL) {
+                if (de->d_name[0] == '.' && (de->d_name[1] == '\0' || (de->d_name[1] == '.' && de->d_name[2] == '\0')))
+                    continue;
+                char full[RM_MAX_LONG];
+                snprintf(full, sizeof(full), "%s/%s", m->folder_path, de->d_name);
+                struct stat st;
+                if (lstat(full, &st) != 0) continue;
+                if (S_ISDIR(st.st_mode)) dirs++;
+                else { files++; bytes += (double)st.st_size; }
+            }
+            closedir(d);
+            if (strcasecmp(m->folder_type, "FolderCount") == 0) m->num_val = (double)dirs;
+            else if (strcasecmp(m->folder_type, "FolderSize") == 0) m->num_val = bytes;
+            else m->num_val = (double)files;
+        }
+    }
+}
+
+typedef struct {
+    int widget_idx;
+    int measure_idx;
+    char host[128];
+    int port;
+} PingJob;
+
+static void *ping_worker(void *arg) {
+    PingJob *job = (PingJob *)arg;
+    double ms = -1.0;
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_socktype = SOCK_STREAM;
+    char port_s[16];
+    snprintf(port_s, sizeof(port_s), "%d", job->port > 0 ? job->port : 443);
+    if (getaddrinfo(job->host, port_s, &hints, &res) == 0 && res) {
+        int fd = socket(res->ai_family, res->ai_socktype | SOCK_NONBLOCK, res->ai_protocol);
+        if (fd >= 0) {
+            int64_t t0 = mono_ms();
+            int rc = connect(fd, res->ai_addr, res->ai_addrlen);
+            if (rc == 0) {
+                ms = (double)(mono_ms() - t0);
+            } else {
+                struct pollfd pf = { .fd = fd, .events = POLLOUT };
+                if (poll(&pf, 1, 2000) > 0) {
+                    int err = 0; socklen_t el = sizeof(err);
+                    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) == 0 && err == 0)
+                        ms = (double)(mono_ms() - t0);
+                }
+            }
+            close(fd);
+        }
+        freeaddrinfo(res);
+    }
+    pthread_mutex_lock(&g_wp_mtx);
+    if (job->widget_idx >= 0 && job->widget_idx < g_num_widgets &&
+        job->measure_idx >= 0 && job->measure_idx < g_widgets[job->widget_idx].skin.num_measures) {
+        g_widgets[job->widget_idx].skin.measures[job->measure_idx].ping_ms = ms;
+        g_dirty = 1;
+    }
+    pthread_mutex_unlock(&g_wp_mtx);
+    free(job);
+    return NULL;
+}
+
+static void tick_pings(int64_t now_ms) {
+    for (int i = 0; i < g_num_widgets; i++) {
+        WidgetInst *w = &g_widgets[i];
+        if (!w->loaded) continue;
+        for (int j = 0; j < w->skin.num_measures; j++) {
+            RmMeasure *m = &w->skin.measures[j];
+            if (m->kind != RM_M_PING || !m->ping_host[0] || now_ms < m->ping_next_ms) continue;
+            m->ping_next_ms = now_ms + 10000;
+            PingJob *pj = (PingJob *)calloc(1, sizeof(PingJob));
+            if (!pj) continue;
+            pj->widget_idx = i;
+            pj->measure_idx = j;
+            copy_cstr(pj->host, sizeof(pj->host), m->ping_host);
+            pj->port = m->ping_port > 0 ? m->ping_port : 443;
+            pthread_t th;
+            if (pthread_create(&th, NULL, ping_worker, pj) == 0) pthread_detach(th);
+            else free(pj);
+        }
+    }
+}
+
+static void tick_quotes(int64_t now_ms) {
+    for (int i = 0; i < g_num_widgets; i++) {
+        WidgetInst *w = &g_widgets[i];
+        if (!w->loaded) continue;
+        for (int j = 0; j < w->skin.num_measures; j++) {
+            RmMeasure *m = &w->skin.measures[j];
+            if (m->kind != RM_M_QUOTE || !m->quote_path[0] || now_ms < m->quote_next_ms) continue;
+            m->quote_next_ms = now_ms + 30000;
+            FILE *fp = fopen(m->quote_path, "r");
+            if (!fp) continue;
+            char chosen[RM_MAX_STR] = "";
+            char line[RM_MAX_STR];
+            int count = 0;
+            while (fgets(line, sizeof(line), fp)) {
+                size_t n = strlen(line);
+                while (n > 0 && line[n - 1] <= ' ') line[--n] = '\0';
+                if (!n) continue;
+                count++;
+                if ((rand() % count) == 0) copy_cstr(chosen, sizeof(chosen), line);
+            }
+            fclose(fp);
+            if (chosen[0]) copy_cstr(m->quote_cur, sizeof(m->quote_cur), chosen);
+        }
+    }
+}
+
+static void sample_chameleon(void) {
+    int need = 0;
+    for (int i = 0; i < g_num_widgets && !need; i++) {
+        if (!g_widgets[i].loaded) continue;
+        for (int j = 0; j < g_widgets[i].skin.num_measures; j++) {
+            if (g_widgets[i].skin.measures[j].kind == RM_M_CHAMELEON) { need = 1; break; }
+        }
+    }
+    if (!need) return;
+    const char *home = getenv("HOME");
+    if (!home || !home[0]) return;
+    char spath[RM_MAX_LONG];
+    snprintf(spath, sizeof(spath), "%s/.cache/purrallax/static_frame.png", home);
+    cairo_surface_t *img = cairo_image_surface_create_from_png(spath);
+    if (cairo_surface_status(img) != CAIRO_STATUS_SUCCESS) {
+        cairo_surface_destroy(img);
+        snprintf(spath, sizeof(spath), "%s/.cache/purrallax/multi_static.png", home);
+        img = cairo_image_surface_create_from_png(spath);
+    }
+    if (cairo_surface_status(img) == CAIRO_STATUS_SUCCESS) {
+        int iw = cairo_image_surface_get_width(img);
+        int ih = cairo_image_surface_get_height(img);
+        int stride = cairo_image_surface_get_stride(img);
+        const uint8_t *px = cairo_image_surface_get_data(img);
+        double rs = 0, gs = 0, bs = 0; int cnt = 0;
+        if (px && iw > 0 && ih > 0) {
+            int step_x = iw > 32 ? iw / 32 : 1;
+            int step_y = ih > 32 ? ih / 32 : 1;
+            for (int y = 0; y < ih; y += step_y) {
+                for (int x = 0; x < iw; x += step_x) {
+                    const uint8_t *p = px + y * stride + x * 4;
+                    bs += p[0]; gs += p[1]; rs += p[2]; cnt++;
+                }
+            }
+        }
+        if (cnt > 0) {
+            g_metrics.wall_r = (int)(rs / cnt);
+            g_metrics.wall_g = (int)(gs / cnt);
+            g_metrics.wall_b = (int)(bs / cnt);
+            g_metrics.has_wall_color = 1;
+        }
+    }
+    cairo_surface_destroy(img);
+}
+
+static void lua_bang_bridge(void *user_data, const char *bang_cmd) {
+    WidgetInst *w = (WidgetInst *)user_data;
+    if (w && bang_cmd) execute_rm_action(w, bang_cmd);
+}
+
+static void tick_lua_and_timers(int64_t now_ms) {
+    for (int i = 0; i < g_num_widgets; i++) {
+        WidgetInst *w = &g_widgets[i];
+        if (!w->loaded) continue;
+        for (int j = 0; j < w->skin.num_measures; j++) {
+            RmMeasure *m = &w->skin.measures[j];
+            if (m->kind == RM_M_SCRIPT && m->script_path[0]) {
+                if (!m->lua_ctx) {
+                    m->lua_ctx = rm_lua_create(m->script_path, &w->skin, lua_bang_bridge, w);
+                    if (m->lua_ctx) rm_lua_call_init((RmLuaCtx *)m->lua_ctx);
+                }
+                if (m->lua_ctx) {
+                    double nv = 0.0;
+                    char sv[RM_MAX_STR] = "";
+                    if (rm_lua_call_update((RmLuaCtx *)m->lua_ctx, &nv, sv, sizeof(sv))) {
+                        m->num_val = nv;
+                        if (sv[0]) copy_cstr(m->text_val, sizeof(m->text_val), sv);
+                    }
+                }
+            } else if (m->kind == RM_M_ACTIONTIMER && m->timer_action[0] && now_ms >= m->timer_next_ms) {
+                int iv = m->timer_ms >= 50 ? m->timer_ms : 1000;
+                m->timer_next_ms = now_ms + iv;
+                execute_rm_action(w, m->timer_action);
+            }
+        }
+    }
 }
 
 static void tick_metrics(int64_t now_ms) {
@@ -533,13 +1095,35 @@ static void tick_metrics(int64_t now_ms) {
         sample_mpris();
         g_next_mpris_ms = now_ms + 1000;
     }
+    if (now_ms >= g_next_trash_ms) {
+        sample_trash();
+        g_next_trash_ms = now_ms + 3000;
+    }
+    if (now_ms >= g_next_hwmon_ms) {
+        sample_hwmon();
+        g_next_hwmon_ms = now_ms + 2000;
+    }
+    if (now_ms >= g_next_folder_ms) {
+        sample_folders();
+        g_next_folder_ms = now_ms + 5000;
+    }
+    if (now_ms >= g_next_chameleon_ms) {
+        sample_chameleon();
+        g_next_chameleon_ms = now_ms + 5000;
+    }
+    sync_audio_collector();
+    tick_webparser(now_ms);
+    tick_pings(now_ms);
+    tick_quotes(now_ms);
     for (int i = 0; i < g_num_widgets; i++) {
         WidgetInst *w = &g_widgets[i];
         if (!w->loaded) continue;
         int iv = w->refresh_override_ms > 0 ? w->refresh_override_ms : w->skin.update_ms;
         if (iv < 100) iv = 100;
+        if (g_metrics.audio_active && iv > 50) iv = 50;
         if (now_ms >= w->next_update_ms) {
             rm_update_skin(&w->skin, &g_metrics, g_win_w, g_win_h);
+            tick_lua_and_timers(now_ms);
             w->next_update_ms = now_ms + iv;
             g_dirty = 1;
         }
@@ -570,17 +1154,26 @@ static void format_meter_text(const RmSkin *skin, const RmMeter *mt, char *out, 
         for (int mi = 0; mi < mt->num_measures && mi < 4; mi++) {
             const RmMeasure *m = rm_find_measure(skin, mt->measure_names[mi]);
             if (!m) continue;
+            char tok[4] = { '%', (char)('1' + mi), '\0' };
+            char *pos = strstr(base, tok);
+            int is_byte_measure = (m->kind == RM_M_RAM || m->kind == RM_M_SWAP ||
+                                   m->kind == RM_M_DISK || m->kind == RM_M_NET_IN ||
+                                   m->kind == RM_M_NET_OUT ||
+                                   (m->kind == RM_M_RECYCLE && strcasecmp(m->recycle_type, "SIZE") == 0));
             char rep[RM_MAX_STR];
             if (mt->percentual && m->max_val > m->min_val) {
                 double pct = ((m->num_val - m->min_val) / (m->max_val - m->min_val)) * 100.0;
                 snprintf(rep, sizeof(rep), "%.*f", mt->num_decimals, pct);
-            } else if (mt->autoscale) {
+            } else if (mt->autoscale && is_byte_measure) {
                 rm_format_bytes(m->num_val, mt->num_decimals, rep, sizeof(rep));
+                // Avoid double "BB" / "MBB" when a Rainmeter skin already appends 'B' after %2
+                if (pos && (pos[2] == 'B' || pos[2] == 'b')) {
+                    size_t rl = strlen(rep);
+                    if (rl > 0 && rep[rl - 1] == 'B') rep[rl - 1] = '\0';
+                }
             } else {
                 copy_cstr(rep, sizeof(rep), m->text_val);
             }
-            char tok[4] = { '%', (char)('1' + mi), '\0' };
-            char *pos = strstr(base, tok);
             if (pos) {
                 char buf[RM_MAX_LONG];
                 size_t pre = (size_t)(pos - base);
@@ -633,6 +1226,145 @@ static double measure_fraction(const RmSkin *skin, const RmMeter *mt) {
     if (f < 0.0) f = 0.0;
     if (f > 1.0) f = 1.0;
     return f;
+}
+
+static void execute_rm_action(WidgetInst *w, const char *action) {
+    if (!w || !action || !action[0]) return;
+    char buf[RM_MAX_STR];
+    copy_cstr(buf, sizeof(buf), action);
+
+    // Extract safe https:// or http:// URLs (never invokes a shell)
+    const char *url = strcasestr(buf, "https://");
+    if (!url) url = strcasestr(buf, "http://");
+    if (url) {
+        char u[RM_MAX_STR];
+        size_t n = 0;
+        while (url[n] && url[n] != '"' && url[n] != ']' && url[n] != ' ' &&
+               url[n] != ';' && url[n] != '|' && url[n] != '&' && n + 1 < sizeof(u)) {
+            u[n] = url[n];
+            n++;
+        }
+        u[n] = '\0';
+        g_app_info_launch_default_for_uri(u, NULL, NULL);
+        return;
+    }
+
+    // Parse [!Bang arg1 arg2 ...] tokens safely
+    const char *p = buf;
+    while ((p = strchr(p, '!')) != NULL) {
+        char bang[64] = "";
+        char arg1[96] = "";
+        char arg2[96] = "";
+        char arg3[128] = "";
+        char seg[RM_MAX_STR];
+        const char *end = strchr(p, ']');
+        size_t sl = end ? (size_t)(end - p) : strlen(p);
+        if (sl >= sizeof(seg)) sl = sizeof(seg) - 1;
+        memcpy(seg, p, sl);
+        seg[sl] = '\0';
+
+        // Simple quote-aware tokenizer
+        char *q = seg + 1;
+        char *dsts[4] = { bang, arg1, arg2, arg3 };
+        size_t dsz[4] = { sizeof(bang), sizeof(arg1), sizeof(arg2), sizeof(arg3) };
+        int di = 0;
+        while (*q && di < 4) {
+            while (*q == ' ' || *q == '\t') q++;
+            if (!*q) break;
+            char delim = 0;
+            if (*q == '"' || *q == '\'') { delim = *q++; }
+            size_t len = 0;
+            while (*q && (delim ? (*q != delim) : (*q != ' ' && *q != '\t')) && len + 1 < dsz[di])
+                dsts[di][len++] = *q++;
+            dsts[di][len] = '\0';
+            if (delim && *q == delim) q++;
+            di++;
+        }
+
+        if (strcasecmp(bang, "ShowMeter") == 0) {
+            RmMeter *mt = rm_find_meter_mut(&w->skin, arg1);
+            if (mt) { mt->hidden = 0; g_dirty = 1; g_input_dirty = 1; }
+        } else if (strcasecmp(bang, "HideMeter") == 0) {
+            RmMeter *mt = rm_find_meter_mut(&w->skin, arg1);
+            if (mt) { mt->hidden = 1; g_dirty = 1; g_input_dirty = 1; }
+        } else if (strcasecmp(bang, "ToggleMeter") == 0) {
+            RmMeter *mt = rm_find_meter_mut(&w->skin, arg1);
+            if (mt) { mt->hidden = !mt->hidden; g_dirty = 1; g_input_dirty = 1; }
+        } else if (strcasecmp(bang, "ShowMeterGroup") == 0 || strcasecmp(bang, "HideMeterGroup") == 0 ||
+                   strcasecmp(bang, "ToggleMeterGroup") == 0) {
+            for (int i = 0; i < w->skin.num_meters; i++) {
+                if (w->skin.meters[i].group[0] && strcasecmp(w->skin.meters[i].group, arg1) == 0) {
+                    if (strcasecmp(bang, "ShowMeterGroup") == 0) w->skin.meters[i].hidden = 0;
+                    else if (strcasecmp(bang, "HideMeterGroup") == 0) w->skin.meters[i].hidden = 1;
+                    else w->skin.meters[i].hidden = !w->skin.meters[i].hidden;
+                }
+            }
+            g_dirty = 1; g_input_dirty = 1;
+        } else if (strcasecmp(bang, "SetVariable") == 0 && arg1[0]) {
+            rm_set_var(&w->skin, arg1, arg2);
+            rm_update_skin(&w->skin, &g_metrics, g_win_w, g_win_h);
+            g_dirty = 1;
+        } else if (strcasecmp(bang, "SetOption") == 0 && arg1[0] && arg2[0]) {
+            RmMeter *mt = rm_find_meter_mut(&w->skin, arg1);
+            if (mt) {
+                if (strcasecmp(arg2, "Text") == 0) copy_cstr(mt->text, sizeof(mt->text), arg3);
+                else if (strcasecmp(arg2, "FontColor") == 0) rm_parse_color(arg3, &mt->font_color);
+                else if (strcasecmp(arg2, "SolidColor") == 0) {
+                    if (rm_parse_color(arg3, &mt->solid_color) == 0) mt->has_solid = 1;
+                } else if (strcasecmp(arg2, "Hidden") == 0) mt->hidden = atoi(arg3) != 0;
+                else if (strcasecmp(arg2, "ImageTint") == 0) {
+                    if (rm_parse_color(arg3, &mt->image_tint) == 0) mt->has_tint = 1;
+                }
+                g_dirty = 1;
+            }
+        } else if (strcasecmp(bang, "UpdateMeter") == 0 || strcasecmp(bang, "Redraw") == 0) {
+            rm_update_skin(&w->skin, &g_metrics, g_win_w, g_win_h);
+            g_dirty = 1;
+        } else if (strcasecmp(bang, "Refresh") == 0) {
+            if (rm_load_skin(w->skin_path, g_win_w, g_win_h, &w->skin) == 0) {
+                rm_update_skin(&w->skin, &g_metrics, g_win_w, g_win_h);
+                g_dirty = 1; g_input_dirty = 1;
+            }
+        }
+        p = end ? (end + 1) : (p + 1);
+    }
+}
+
+static cairo_surface_t *load_image_surface(const char *path) {
+    if (!path || !path[0]) return NULL;
+    size_t len = strlen(path);
+    if (len >= 4 && strcasecmp(path + len - 4, ".png") == 0) {
+        cairo_surface_t *img = cairo_image_surface_create_from_png(path);
+        if (cairo_surface_status(img) == CAIRO_STATUS_SUCCESS) return img;
+        cairo_surface_destroy(img);
+        return NULL;
+    }
+    // Non-PNG fallback (JPG/WEBP/GIF/BMP) cached via ffmpeg into ~/.cache/purrallax/widget_imgs/
+    const char *home = getenv("HOME");
+    if (!home || !home[0] || strpbrk(path, "\r\n")) return NULL;
+    struct stat st;
+    if (stat(path, &st) != 0) return NULL;
+    char cdir[RM_MAX_LONG];
+    snprintf(cdir, sizeof(cdir), "%s/.cache/purrallax/widget_imgs", home);
+    g_mkdir_with_parents(cdir, 0755);
+    gchar *hash = g_compute_checksum_for_string(G_CHECKSUM_SHA1, path, -1);
+    char cpath[RM_MAX_LONG];
+    snprintf(cpath, sizeof(cpath), "%s/%s_%lld.png", cdir, hash ? hash : "img", (long long)st.st_mtime);
+    if (hash) g_free(hash);
+
+    if (access(cpath, R_OK) != 0) {
+        char *argv[] = {
+            "/usr/bin/ffmpeg", "-loglevel", "error", "-y", "-i", (char *)path,
+            "-frames:v", "1", cpath, NULL
+        };
+        gint status = 0;
+        g_spawn_sync(NULL, argv, NULL, (GSpawnFlags)(G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL),
+                     NULL, NULL, NULL, NULL, &status, NULL);
+    }
+    cairo_surface_t *img = cairo_image_surface_create_from_png(cpath);
+    if (cairo_surface_status(img) == CAIRO_STATUS_SUCCESS) return img;
+    cairo_surface_destroy(img);
+    return NULL;
 }
 
 static void mpris_action(int kind, double seek_frac) {
@@ -693,12 +1425,16 @@ static void draw_shape_spec(cairo_t *cr, const RmSkin *sk, const char *spec, dou
     char buf[RM_MAX_LONG];
     rm_expand_measures(sk, spec, buf, sizeof(buf));
 
-    int is_rect = 0, is_ellipse = 0, is_line = 0;
-    double vals[5] = {0};
+    int is_rect = 0, is_ellipse = 0, is_line = 0, is_arc = 0;
+    double vals[6] = {0};
     RmColor fill = { 0, 0, 0, 0 };
     int has_fill = 0;
+    int has_grad = 0;
+    double grad_angle = 0.0;
+    RmColor gcol1 = { 1, 1, 1, 1 }, gcol2 = { 0.5, 0.5, 0.5, 1 };
     RmColor stroke = { 1, 1, 1, 0.2 };
     double stroke_w = 0.0;
+    double rot_deg = 0.0;
 
     char *save = NULL;
     for (char *tok = strtok_r(buf, "|", &save); tok; tok = strtok_r(NULL, "|", &save)) {
@@ -711,18 +1447,53 @@ static void draw_shape_spec(cairo_t *cr, const RmSkin *sk, const char *spec, dou
             is_ellipse = (n >= 3);
         } else if (strncasecmp(tok, "Line", 4) == 0) {
             is_line = (parse_shape_args(tok + 4, sk, vals, 4) >= 4);
+        } else if (strncasecmp(tok, "Arc", 3) == 0) {
+            is_arc = (parse_shape_args(tok + 3, sk, vals, 6) >= 4);
+        } else if (strncasecmp(tok, "LinearGradient", 14) == 0) {
+            has_grad = 1;
+            grad_angle = rm_eval_expr(tok + 14, sk) * M_PI / 180.0;
         } else if (strncasecmp(tok, "Fill Color", 10) == 0) {
             if (rm_parse_color(tok + 10, &fill) == 0) has_fill = 1;
         } else if (strncasecmp(tok, "Stroke Color", 12) == 0) {
             rm_parse_color(tok + 12, &stroke);
         } else if (strncasecmp(tok, "StrokeWidth", 11) == 0) {
             stroke_w = rm_eval_expr(tok + 11, sk);
+        } else if (strncasecmp(tok, "Rotate", 6) == 0) {
+            rot_deg = rm_eval_expr(tok + 6, sk);
+        } else if (has_grad && strchr(tok, ';')) {
+            char cbuf[96];
+            copy_cstr(cbuf, sizeof(cbuf), tok);
+            char *semi = strchr(cbuf, ';');
+            if (semi) {
+                *semi = '\0';
+                double pos = strtod(semi + 1, NULL);
+                if (pos < 0.5) rm_parse_color(cbuf, &gcol1);
+                else rm_parse_color(cbuf, &gcol2);
+            }
         }
+    }
+
+    cairo_save(cr);
+    if (fabs(rot_deg) > 0.01) {
+        cairo_translate(cr, ox + vals[0] + vals[2] * 0.5, oy + vals[1] + vals[3] * 0.5);
+        cairo_rotate(cr, rot_deg * M_PI / 180.0);
+        cairo_translate(cr, -(ox + vals[0] + vals[2] * 0.5), -(oy + vals[1] + vals[3] * 0.5));
     }
 
     if (is_rect) {
         round_rect(cr, ox + vals[0], oy + vals[1], vals[2], vals[3], vals[4]);
-        if (has_fill) {
+        if (has_grad) {
+            cairo_pattern_t *pat = cairo_pattern_create_linear(
+                ox + vals[0], oy + vals[1],
+                ox + vals[0] + cos(grad_angle) * vals[2],
+                oy + vals[1] + sin(grad_angle) * vals[3]);
+            cairo_pattern_add_color_stop_rgba(pat, 0.0, gcol1.r, gcol1.g, gcol1.b, gcol1.a);
+            cairo_pattern_add_color_stop_rgba(pat, 1.0, gcol2.r, gcol2.g, gcol2.b, gcol2.a);
+            cairo_set_source(cr, pat);
+            if (stroke_w > 0) cairo_fill_preserve(cr);
+            else cairo_fill(cr);
+            cairo_pattern_destroy(pat);
+        } else if (has_fill) {
             cairo_set_source_rgba(cr, fill.r, fill.g, fill.b, fill.a);
             if (stroke_w > 0) cairo_fill_preserve(cr);
             else cairo_fill(cr);
@@ -760,7 +1531,19 @@ static void draw_shape_spec(cairo_t *cr, const RmSkin *sk, const char *spec, dou
         cairo_stroke(cr);
         if (out_w && fmax(vals[0], vals[2]) > *out_w) *out_w = fmax(vals[0], vals[2]);
         if (out_h && fmax(vals[1], vals[3]) > *out_h) *out_h = fmax(vals[1], vals[3]);
+    } else if (is_arc) {
+        // Arc StartX,StartY,EndX,EndY,RadiusX,RadiusY (simplified smooth quadratic/circle arc)
+        double r = fmax(2.0, vals[4] > 0 ? vals[4] : 24.0);
+        double cx = ox + (vals[0] + vals[2]) * 0.5;
+        double cy = oy + (vals[1] + vals[3]) * 0.5;
+        cairo_arc(cr, cx, cy, r, atan2(vals[1] - cy, vals[0] - cx), atan2(vals[3] - cy, vals[2] - cx));
+        cairo_set_source_rgba(cr, stroke.r, stroke.g, stroke.b, stroke.a);
+        cairo_set_line_width(cr, stroke_w > 0 ? stroke_w : 2.0);
+        cairo_stroke(cr);
+        if (out_w && cx - ox + r > *out_w) *out_w = cx - ox + r;
+        if (out_h && cy - oy + r > *out_h) *out_h = cy - oy + r;
     }
+    cairo_restore(cr);
 }
 
 static int clamp_scale_pct(int v) {
@@ -789,6 +1572,10 @@ static void layout_and_draw_skin(cairo_t *cr, WidgetInst *w, int draw) {
         cairo_set_source_rgba(cr, sk->solid_color.r, sk->solid_color.g, sk->solid_color.b, sk->solid_color.a);
         cairo_rectangle(cr, 0, 0, sk->canvas_w, sk->canvas_h);
         cairo_fill(cr);
+    }
+    if (draw) {
+        cairo_save(cr);
+        cairo_translate(cr, sk->canvas_off_x, sk->canvas_off_y);
     }
 
     for (int i = 0; i < sk->num_meters; i++) {
@@ -833,15 +1620,32 @@ static void layout_and_draw_skin(cairo_t *cr, WidgetInst *w, int draw) {
                 pango_layout_set_font_description(layout, desc);
                 pango_font_description_free(desc);
                 pango_layout_set_text(layout, text, -1);
-                if (fabs(mt->char_spacing) > 0.05) {
+                if (fabs(mt->char_spacing) > 0.05 || mt->underline || mt->has_inline_color ||
+                    mt->inline_size > 1.0 || mt->inline_weight > 0) {
                     PangoAttrList *attrs = pango_attr_list_new();
-                    pango_attr_list_insert(attrs, pango_attr_letter_spacing_new((int)(mt->char_spacing * PANGO_SCALE)));
+                    if (fabs(mt->char_spacing) > 0.05)
+                        pango_attr_list_insert(attrs, pango_attr_letter_spacing_new((int)(mt->char_spacing * PANGO_SCALE)));
+                    if (mt->underline)
+                        pango_attr_list_insert(attrs, pango_attr_underline_new(PANGO_UNDERLINE_SINGLE));
+                    if (mt->has_inline_color)
+                        pango_attr_list_insert(attrs, pango_attr_foreground_new(
+                            (guint16)(mt->inline_color.r * 65535),
+                            (guint16)(mt->inline_color.g * 65535),
+                            (guint16)(mt->inline_color.b * 65535)));
+                    if (mt->inline_size > 1.0)
+                        pango_attr_list_insert(attrs, pango_attr_size_new((int)(mt->inline_size * PANGO_SCALE)));
+                    if (mt->inline_weight > 0)
+                        pango_attr_list_insert(attrs, pango_attr_weight_new((PangoWeight)mt->inline_weight));
                     pango_layout_set_attributes(layout, attrs);
                     pango_attr_list_unref(attrs);
                 }
-                if (mt->has_w && mt->w > 0 && mt->clip_string) {
+                if (mt->has_w && mt->w > 0 && mt->clip_string > 0) {
                     pango_layout_set_width(layout, (int)(mt->w * PANGO_SCALE));
-                    pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
+                    if (mt->clip_string == 2) {
+                        pango_layout_set_wrap(layout, PANGO_WRAP_WORD_CHAR);
+                    } else {
+                        pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
+                    }
                 }
                 int tw = 0, th = 0;
                 pango_layout_get_pixel_size(layout, &tw, &th);
@@ -852,6 +1656,12 @@ static void layout_and_draw_skin(cairo_t *cr, WidgetInst *w, int draw) {
                 if (mt->valign == RM_VALIGN_CENTER) draw_y -= th * 0.5;
                 else if (mt->valign == RM_VALIGN_BOTTOM) draw_y -= th;
                 if (draw) {
+                    cairo_save(cr);
+                    if (fabs(mt->angle) > 0.001) {
+                        cairo_translate(cr, draw_x + tw * 0.5, draw_y + th * 0.5);
+                        cairo_rotate(cr, mt->angle);
+                        cairo_translate(cr, -(draw_x + tw * 0.5), -(draw_y + th * 0.5));
+                    }
                     if (mt->has_solid) {
                         cairo_set_source_rgba(cr, mt->solid_color.r, mt->solid_color.g,
                                               mt->solid_color.b, mt->solid_color.a);
@@ -860,10 +1670,17 @@ static void layout_and_draw_skin(cairo_t *cr, WidgetInst *w, int draw) {
                                    mt->corner_radius);
                         cairo_fill(cr);
                     }
+                    if (mt->has_font_effect) {
+                        cairo_move_to(cr, draw_x + 1.0, draw_y + 1.5);
+                        cairo_set_source_rgba(cr, mt->font_effect_color.r, mt->font_effect_color.g,
+                                              mt->font_effect_color.b, mt->font_effect_color.a);
+                        pango_cairo_show_layout(cr, layout);
+                    }
                     cairo_move_to(cr, draw_x, draw_y);
                     cairo_set_source_rgba(cr, mt->font_color.r, mt->font_color.g,
                                           mt->font_color.b, mt->font_color.a);
                     pango_cairo_show_layout(cr, layout);
+                    cairo_restore(cr);
                 }
                 g_object_unref(layout);
                 mw = fmax(mw, tw);
@@ -971,16 +1788,21 @@ static void layout_and_draw_skin(cairo_t *cr, WidgetInst *w, int draw) {
                     copy_cstr(resolved, sizeof(resolved), mt->image_path);
                 }
                 if (resolved[0]) {
-                    cairo_surface_t *img = cairo_image_surface_create_from_png(resolved);
-                    if (cairo_surface_status(img) == CAIRO_STATUS_SUCCESS) {
+                    cairo_surface_t *img = load_image_surface(resolved);
+                    if (img && cairo_surface_status(img) == CAIRO_STATUS_SUCCESS) {
                         int iw = cairo_image_surface_get_width(img);
                         int ih = cairo_image_surface_get_height(img);
                         double dw = mt->has_w ? mt->w : (double)iw;
                         double dh = mt->has_h ? mt->h : (mt->has_w && iw > 0 ? ((double)ih * (dw / (double)iw)) : (double)ih);
                         if (draw && dw > 0 && dh > 0 && iw > 0 && ih > 0) {
                             cairo_save(cr);
-                            cairo_translate(cr, mx, my);
-                            cairo_scale(cr, dw / (double)iw, dh / (double)ih);
+                            cairo_translate(cr, mx + dw * 0.5, my + dh * 0.5);
+                            double rot = mt->angle + (mt->image_rotate_deg * M_PI / 180.0);
+                            if (fabs(rot) > 0.001) cairo_rotate(cr, rot);
+                            double fx = (mt->image_flip & 1) ? -1.0 : 1.0;
+                            double fy = (mt->image_flip & 2) ? -1.0 : 1.0;
+                            cairo_scale(cr, (dw / (double)iw) * fx, (dh / (double)ih) * fy);
+                            cairo_translate(cr, -iw * 0.5, -ih * 0.5);
                             if (mt->has_tint) {
                                 cairo_set_source_rgba(cr, mt->image_tint.r, mt->image_tint.g,
                                                       mt->image_tint.b, mt->image_tint.a * mt->image_alpha);
@@ -988,13 +1810,99 @@ static void layout_and_draw_skin(cairo_t *cr, WidgetInst *w, int draw) {
                             } else {
                                 cairo_set_source_surface(cr, img, 0, 0);
                                 cairo_paint_with_alpha(cr, mt->image_alpha);
+                                if (mt->greyscale) {
+                                    cairo_set_operator(cr, CAIRO_OPERATOR_HSL_SATURATION);
+                                    cairo_set_source_rgb(cr, 0.5, 0.5, 0.5);
+                                    cairo_rectangle(cr, 0, 0, iw, ih);
+                                    cairo_fill(cr);
+                                    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+                                }
                             }
                             cairo_restore(cr);
                         }
                         mw = dw; mh = dh;
                     }
-                    cairo_surface_destroy(img);
+                    if (img) cairo_surface_destroy(img);
                 }
+                break;
+            }
+            case RM_T_LINE: {
+                double lw = mt->has_w ? mt->w : 200.0;
+                double lh = mt->has_h ? mt->h : 48.0;
+                if (draw && mt->has_solid) {
+                    cairo_set_source_rgba(cr, mt->solid_color.r, mt->solid_color.g,
+                                          mt->solid_color.b, mt->solid_color.a);
+                    round_rect(cr, mx, my, lw, lh, mt->corner_radius);
+                    cairo_fill(cr);
+                }
+                if (draw && mt->hist_count > 1) {
+                    double step_x = lw / (double)(RM_HIST_LEN - 1);
+                    int start = (mt->hist_head - mt->hist_count + RM_HIST_LEN) % RM_HIST_LEN;
+                    double x0 = mx + (double)(RM_HIST_LEN - mt->hist_count) * step_x;
+                    for (int m_i = 0; m_i < mt->num_measures && m_i < 4; m_i++) {
+                        cairo_new_path(cr);
+                        for (int k = 0; k < mt->hist_count; k++) {
+                            double val = mt->hist_multi[m_i][(start + k) % RM_HIST_LEN];
+                            double px = x0 + (double)k * step_x;
+                            double py = my + lh - val * (lh - 2.0) - 1.0;
+                            if (k == 0) cairo_move_to(cr, px, py);
+                            else cairo_line_to(cr, px, py);
+                        }
+                        RmColor lc = mt->line_colors[m_i];
+                        cairo_set_source_rgba(cr, lc.r, lc.g, lc.b, lc.a);
+                        cairo_set_line_width(cr, mt->line_width > 0 ? mt->line_width : 1.75);
+                        cairo_stroke(cr);
+                    }
+                }
+                mw = lw; mh = lh;
+                break;
+            }
+            case RM_T_ROTATOR: {
+                double rw = mt->has_w ? mt->w : 64.0;
+                double rh = mt->has_h ? mt->h : 64.0;
+                cairo_surface_t *img = load_image_surface(mt->image_path);
+                if (img && cairo_surface_status(img) == CAIRO_STATUS_SUCCESS) {
+                    int iw = cairo_image_surface_get_width(img);
+                    int ih = cairo_image_surface_get_height(img);
+                    double frac = measure_fraction(sk, mt);
+                    double ang = mt->rot_start_angle + mt->rot_angle * frac;
+                    if (draw && iw > 0 && ih > 0) {
+                        cairo_save(cr);
+                        cairo_translate(cr, mx + rw * 0.5, my + rh * 0.5);
+                        cairo_rotate(cr, ang);
+                        cairo_translate(cr, -mt->offset_x, -mt->offset_y);
+                        cairo_set_source_surface(cr, img, 0, 0);
+                        cairo_paint_with_alpha(cr, mt->image_alpha);
+                        cairo_restore(cr);
+                    }
+                }
+                if (img) cairo_surface_destroy(img);
+                mw = rw; mh = rh;
+                break;
+            }
+            case RM_T_BUTTON: {
+                cairo_surface_t *img = load_image_surface(mt->button_image_path[0] ? mt->button_image_path : mt->image_path);
+                if (img && cairo_surface_status(img) == CAIRO_STATUS_SUCCESS) {
+                    int iw = cairo_image_surface_get_width(img);
+                    int ih = cairo_image_surface_get_height(img);
+                    int frame_w = iw / 3;
+                    if (frame_w < 1) frame_w = iw;
+                    double dw = mt->has_w ? mt->w : (double)frame_w;
+                    double dh = mt->has_h ? mt->h : (double)ih;
+                    int st = mt->hovered ? 1 : 0;
+                    if (draw && frame_w > 0 && ih > 0) {
+                        cairo_save(cr);
+                        cairo_translate(cr, mx, my);
+                        cairo_scale(cr, dw / (double)frame_w, dh / (double)ih);
+                        cairo_rectangle(cr, 0, 0, frame_w, ih);
+                        cairo_clip(cr);
+                        cairo_set_source_surface(cr, img, -st * frame_w, 0);
+                        cairo_paint_with_alpha(cr, mt->image_alpha);
+                        cairo_restore(cr);
+                    }
+                    mw = dw; mh = dh;
+                }
+                if (img) cairo_surface_destroy(img);
                 break;
             }
             default:
@@ -1015,27 +1923,43 @@ static void layout_and_draw_skin(cairo_t *cr, WidgetInst *w, int draw) {
                 any_bounds = 1;
             }
         }
-        if (mt->action_kind > 0) {
+        if (mt->action_kind > 0 || mt->mouse_over_action[0] || mt->right_mouse_action[0]) {
             double pad = (mt->action_kind == 7) ? 8.0 : 4.0;
-            mt->hit_x = w->box_x + (mx - pad) * sc_x;
-            mt->hit_y = w->box_y + (my - pad) * sc_y;
-            mt->hit_w = (mw + pad * 2.0) * sc_x;
-            mt->hit_h = (mh + pad * 2.0) * sc_y;
+            double nhx = w->box_x + (mx + sk->canvas_off_x - pad) * sc_x;
+            double nhy = w->box_y + (my + sk->canvas_off_y - pad) * sc_y;
+            double nhw = (mw + pad * 2.0) * sc_x;
+            double nhh = (mh + pad * 2.0) * sc_y;
+            if (fabs(nhx - mt->hit_x) > 1.0 || fabs(nhy - mt->hit_y) > 1.0 ||
+                fabs(nhw - mt->hit_w) > 1.0 || fabs(nhh - mt->hit_h) > 1.0) {
+                g_input_dirty = 1;
+            }
+            mt->hit_x = nhx;
+            mt->hit_y = nhy;
+            mt->hit_w = nhw;
+            mt->hit_h = nhh;
         }
         prev_x = mx; prev_y = my; prev_w = mw; prev_h = mh;
         if (mx + mw > max_x) max_x = mx + mw;
         if (my + mh > max_y) max_y = my + mh;
     }
 
-    if (!draw) {
-        sk->canvas_w = max_x;
-        sk->canvas_h = max_y;
+    if (draw) {
+        cairo_restore(cr);
+    } else {
         if (any_bounds && bmax_x > bmin_x && bmax_y > bmin_y) {
+            sk->canvas_off_x = -bmin_x;
+            sk->canvas_off_y = -bmin_y;
+            sk->canvas_w = bmax_x - bmin_x;
+            sk->canvas_h = bmax_y - bmin_y;
             g_bbox_min_x = bmin_x;
             g_bbox_min_y = bmin_y;
             g_bbox_max_x = bmax_x;
             g_bbox_max_y = bmax_y;
         } else {
+            sk->canvas_off_x = 0.0;
+            sk->canvas_off_y = 0.0;
+            sk->canvas_w = max_x;
+            sk->canvas_h = max_y;
             g_bbox_min_x = 0.0;
             g_bbox_min_y = 0.0;
             g_bbox_max_x = max_x;
@@ -1402,13 +2326,35 @@ static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, 
         set_anchor_pos_from_topleft(w, nx, ny);
         g_dirty = 1;
         g_input_dirty = 1;
+    } else if (!g_edit_mode) {
+        // Track hover state for RM_T_BUTTON sprites and MouseOverAction / MouseLeaveAction
+        for (int i = 0; i < g_num_widgets; i++) {
+            WidgetInst *w = &g_widgets[i];
+            if (!w->loaded || w->click_through) continue;
+            for (int j = 0; j < w->skin.num_meters; j++) {
+                RmMeter *mt = &w->skin.meters[j];
+                if (mt->kind != RM_T_BUTTON && !mt->mouse_over_action[0] && !mt->mouse_leave_action[0]) continue;
+                int inside = (mt->hit_w > 0 && mt->hit_h > 0 &&
+                              g_ptr_x >= mt->hit_x && g_ptr_x <= mt->hit_x + mt->hit_w &&
+                              g_ptr_y >= mt->hit_y && g_ptr_y <= mt->hit_y + mt->hit_h);
+                if (inside && !mt->hovered) {
+                    mt->hovered = 1;
+                    if (mt->mouse_over_action[0]) execute_rm_action(w, mt->mouse_over_action);
+                    g_dirty = 1;
+                } else if (!inside && mt->hovered) {
+                    mt->hovered = 0;
+                    if (mt->mouse_leave_action[0]) execute_rm_action(w, mt->mouse_leave_action);
+                    g_dirty = 1;
+                }
+            }
+        }
     }
 }
 static void ptr_button(void *d, struct wl_pointer *p, uint32_t s, uint32_t t, uint32_t btn, uint32_t state) {
     (void)d; (void)p; (void)s; (void)t;
-    if (btn != BTN_LEFT) return;
+    if (btn != BTN_LEFT && btn != BTN_RIGHT) return;
 
-    // Normal mode: dispatch clickable widget buttons / progress seek bars (MPRIS)
+    // Normal mode: dispatch clickable widget buttons / seek bars / bangs / URLs
     if (!g_edit_mode) {
         if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
             for (int i = g_num_widgets - 1; i >= 0; i--) {
@@ -1416,11 +2362,20 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t s, uint32_t t, ui
                 if (!w->loaded || w->click_through) continue;
                 for (int j = w->skin.num_meters - 1; j >= 0; j--) {
                     RmMeter *mt = &w->skin.meters[j];
-                    if (mt->action_kind > 0 &&
-                        g_ptr_x >= mt->hit_x && g_ptr_x <= mt->hit_x + mt->hit_w &&
-                        g_ptr_y >= mt->hit_y && g_ptr_y <= mt->hit_y + mt->hit_h) {
-                        double frac = (mt->hit_w > 1.0) ? ((g_ptr_x - mt->hit_x) / mt->hit_w) : 0.0;
-                        mpris_action(mt->action_kind, frac);
+                    int hit = (g_ptr_x >= mt->hit_x && g_ptr_x <= mt->hit_x + mt->hit_w &&
+                               g_ptr_y >= mt->hit_y && g_ptr_y <= mt->hit_y + mt->hit_h);
+                    if (!hit) continue;
+                    if (btn == BTN_RIGHT && mt->right_mouse_action[0]) {
+                        execute_rm_action(w, mt->right_mouse_action);
+                        return;
+                    }
+                    if (btn == BTN_LEFT && mt->action_kind > 0) {
+                        if (mt->action_kind >= 1 && mt->action_kind <= 7) {
+                            double frac = (mt->hit_w > 1.0) ? ((g_ptr_x - mt->hit_x) / mt->hit_w) : 0.0;
+                            mpris_action(mt->action_kind, frac);
+                        } else {
+                            execute_rm_action(w, mt->mouse_action);
+                        }
                         return;
                     }
                 }
@@ -1428,6 +2383,7 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t s, uint32_t t, ui
         }
         return;
     }
+    if (btn != BTN_LEFT) return;
 
     if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
         for (int i = g_num_widgets - 1; i >= 0; i--) {
@@ -1676,6 +2632,15 @@ static int render_skin_preview(const char *ini_path, const char *out_path) {
     sm.media_pos_sec = 124.0;
     sm.media_len_sec = 212.0;
     sm.media_progress = 124.0 / 212.0;
+    sm.trash_count = 3;
+    sm.trash_bytes = 18.4 * 1024.0 * 1024.0;
+    copy_cstr(sm.host_name, sizeof(sm.host_name), "purrallax-linux");
+    copy_cstr(sm.user_name, sizeof(sm.user_name), "user");
+    copy_cstr(sm.os_version, sizeof(sm.os_version), "Ubuntu Linux");
+    copy_cstr(sm.ip_address, sizeof(sm.ip_address), "192.168.1.42");
+    sm.audio_rms = 0.62;
+    for (int b = 0; b < RM_MAX_AUDIO_BANDS; b++)
+        sm.audio_bands[b] = 0.2 + 0.55 * fabs(sin((double)b * 0.28));
 
     WidgetInst w;
     memset(&w, 0, sizeof(w));
@@ -1719,8 +2684,8 @@ static int render_skin_preview(const char *ini_path, const char *out_path) {
     double pad = 16.0;
     double raw_w = fmax(64.0, (g_bbox_max_x - g_bbox_min_x) + pad * 2.0);
     double raw_h = fmax(32.0, (g_bbox_max_y - g_bbox_min_y) + pad * 2.0);
-    double ox = pad - g_bbox_min_x;
-    double oy = pad - g_bbox_min_y;
+    double ox = pad;
+    double oy = pad;
 
     // Fit oversized skins cleanly within 960x640 max preview size
     double fit = 1.0;
@@ -1822,7 +2787,9 @@ int main(int argc, char **argv) {
     sample_mem_uptime();
     sample_net(mono_ms());
     sample_battery();
+    sample_sysinfo();
     load_conf();
+    sample_trash();
     update_input_region();
 
     fprintf(stdout, "ready surface=%s size=%dx%d widgets=%d\n",
@@ -1870,6 +2837,8 @@ int main(int argc, char **argv) {
         }
     }
 
+    g_audio_running = 0;
+    for (int i = 0; i < g_num_widgets; i++) free_skin_lua(&g_widgets[i].skin);
     if (g_ipc_fd >= 0) { close(g_ipc_fd); unlink(g_ipc_path); }
     if (lock_fd >= 0) { close(lock_fd); }
     for (int i = 0; i < SHM_SLOTS; i++) free_shm(&g_shm_bufs[i]);

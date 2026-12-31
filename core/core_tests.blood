@@ -253,6 +253,8 @@ test "widget validation clamps bounds and rejects unsafe paths" {
         monitor: 99
         opacity_pct: 1
         scale_pct: 500
+        scale_x_pct: 500
+        scale_y_pct: 20
         click_through: true
         pause_fullscreen: true
         refresh_override_ms: 5
@@ -262,8 +264,44 @@ test "widget validation clamps bounds and rejects unsafe paths" {
     assert clamped.anchor == .BottomRight
     assert clamped.monitor == 15
     assert clamped.opacity_pct == 10
-    assert clamped.scale_pct == 200
+    assert clamped.scale_x_pct == 400
+    assert clamped.scale_y_pct == 50
+    assert clamped.scale_pct == 225
     assert clamped.refresh_override_ms == 100
+
+    let reset = reset_widget_aspect(clamped)
+    assert reset.scale_x_pct == 225
+    assert reset.scale_y_pct == 225
+    assert format_widget_line(reset).contains("\t225\t225\n")
+
+    assert is_supported_measure("RecycleManager")
+    assert is_supported_measure("WebParser")
+    assert is_supported_measure("SysInfo")
+    assert is_supported_measure("Loop")
+    assert is_supported_plugin("AudioLevel")
+    assert is_supported_plugin("WebNowPlaying")
+    assert is_supported_plugin("CoreTemp")
+    assert is_supported_plugin("HWiNFO")
+    assert is_supported_plugin("FolderInfo")
+    assert is_supported_plugin("ActionTimer")
+    assert is_supported_plugin("Ping")
+    assert is_supported_plugin("Quote")
+    assert is_supported_plugin("Chameleon")
+    assert translate_plugin("HWiNFO") == "linux_hwmon"
+    assert translate_plugin("Chameleon") == "wallpaper_color"
+    assert translate_plugin("UnknownWin32Dll") == "unsupported"
+    assert !is_supported_plugin("UnknownWin32Dll")
+    assert is_supported_meter("Line")
+    assert is_supported_meter("Rotator")
+    assert is_supported_meter("Button")
+    assert classify_action("[!ToggleMeterGroup \"Stats\"]") == "toggle_group"
+    assert classify_action("[!SetVariable Accent 255,0,0]") == "set_var"
+    assert classify_action("[\"https://example.com\"]") == "open_url"
+    assert is_safe_open_url("https://github.com/rezhox/purrallax")
+    assert !is_safe_open_url("https://evil.test; rm -rf /")
+    assert !is_safe_open_url("file:///etc/passwd")
+    assert compat_score_pct(3, 4) == 75
+    assert compat_score_pct(0, 0) == 100
 
     let bad = default_widget("evil", "../secret.ini")
     let rejected = try {

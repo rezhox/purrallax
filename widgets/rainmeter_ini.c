@@ -3,6 +3,7 @@
 #include "rainmeter_ini.h"
 
 #include <ctype.h>
+#include <glib.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -48,6 +49,88 @@ static void set_var(RmSkin *skin, const char *key, const char *val) {
         copy_str(skin->vars[skin->num_vars].val, sizeof(skin->vars[0].val), val);
         skin->num_vars++;
     }
+}
+
+void rm_set_var(RmSkin *skin, const char *key, const char *val) {
+    if (skin && key && val) set_var(skin, key, val);
+}
+
+static RmStyle *find_style(RmSkin *skin, const char *name) {
+    for (int i = 0; i < skin->num_styles; i++) {
+        if (strcasecmp(skin->styles[i].name, name) == 0) return &skin->styles[i];
+    }
+    return NULL;
+}
+
+static void record_style_kv(RmSkin *skin, const char *sec, const char *key, const char *val) {
+    if (!sec || !sec[0] || strcasecmp(sec, "Variables") == 0 ||
+        strcasecmp(sec, "Rainmeter") == 0 || strcasecmp(sec, "Metadata") == 0) return;
+    RmStyle *st = find_style(skin, sec);
+    if (!st) {
+        if (skin->num_styles >= RM_MAX_STYLES) return;
+        st = &skin->styles[skin->num_styles++];
+        memset(st, 0, sizeof(*st));
+        copy_str(st->name, sizeof(st->name), sec);
+    }
+    if (st->num_kvs < RM_MAX_STYLE_KVS) {
+        copy_str(st->kvs[st->num_kvs].key, sizeof(st->kvs[0].key), key);
+        copy_str(st->kvs[st->num_kvs].val, sizeof(st->kvs[0].val), val);
+        st->num_kvs++;
+    }
+}
+
+static size_t encode_utf8(uint32_t cp, char *out) {
+    if (cp < 0x80) {
+        out[0] = (char)cp;
+        return 1;
+    } else if (cp < 0x800) {
+        out[0] = (char)(0xC0 | (cp >> 6));
+        out[1] = (char)(0x80 | (cp & 0x3F));
+        return 2;
+    } else if (cp < 0x10000) {
+        out[0] = (char)(0xE0 | (cp >> 12));
+        out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[2] = (char)(0x80 | (cp & 0x3F));
+        return 3;
+    } else if (cp <= 0x10FFFF) {
+        out[0] = (char)(0xF0 | (cp >> 18));
+        out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+        out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[3] = (char)(0x80 | (cp & 0x3F));
+        return 4;
+    }
+    return 0;
+}
+
+// Decode Rainmeter Unicode escapes like [\x00B0] / [\X00B0] / [\x2665] / [\xB0] to UTF-8.
+void rm_decode_escapes(char *s, size_t sz) {
+    if (!s || sz == 0 || !strchr(s, '\\')) return;
+    char out[RM_MAX_LONG];
+    size_t o = 0;
+    for (size_t i = 0; s[i] && o + 4 < sizeof(out); ) {
+        if (s[i] == '[' && s[i + 1] == '\\' && (s[i + 2] == 'x' || s[i + 2] == 'X')) {
+            size_t j = i + 3;
+            uint32_t cp = 0;
+            int digits = 0;
+            while (digits < 6 && isxdigit((unsigned char)s[j])) {
+                char c = s[j];
+                uint32_t hv = (c >= '0' && c <= '9') ? (uint32_t)(c - '0')
+                            : (c >= 'a' && c <= 'f') ? (uint32_t)(c - 'a' + 10)
+                            : (uint32_t)(c - 'A' + 10);
+                cp = (cp << 4) | hv;
+                digits++;
+                j++;
+            }
+            if (digits >= 2 && s[j] == ']') {
+                o += encode_utf8(cp, out + o);
+                i = j + 1;
+                continue;
+            }
+        }
+        out[o++] = s[i++];
+    }
+    out[o] = '\0';
+    copy_str(s, sz, out);
 }
 
 static const char *get_var(const RmSkin *skin, const char *key) {
@@ -434,24 +517,50 @@ static void parse_substitutes(RmMeasure *ms, const char *spec) {
 
 static void apply_substitutes(const RmMeasure *ms, char *text, size_t sz) {
     if (ms->num_subs <= 0 || !text) return;
+    char cur[RM_MAX_STR];
+    copy_str(cur, sizeof(cur), text);
     for (int i = 0; i < ms->num_subs; i++) {
         const char *f = ms->subs[i].from;
         const char *t = ms->subs[i].to;
+        if (!f[0]) continue;
         if (ms->regexp_sub) {
-            // Common Rainmeter zero-pad regex: "^(.)$":"0\1"
-            if (strcmp(f, "^(.)$") == 0 && strcmp(t, "0\\1") == 0 && strlen(text) == 1) {
-                char buf[RM_MAX_STR];
-                snprintf(buf, sizeof(buf), "0%s", text);
-                copy_str(text, sz, buf);
-                return;
+            // Convert Rainmeter \1..\9 backreferences to GLib GRegex syntax seamlessly
+            GError *err = NULL;
+            GRegex *re = g_regex_new(f, (GRegexCompileFlags)0, (GRegexMatchFlags)0, &err);
+            if (re) {
+                gchar *rep = g_regex_replace(re, cur, -1, 0, t, (GRegexMatchFlags)0, &err);
+                if (rep) {
+                    copy_str(cur, sizeof(cur), rep);
+                    g_free(rep);
+                }
+                g_regex_unref(re);
             }
+            if (err) g_error_free(err);
         } else {
-            if (strcmp(text, f) == 0) {
-                copy_str(text, sz, t);
-                return;
+            // Non-regex Rainmeter Substitute replaces all occurrences of `from` with `to`
+            if (strcmp(cur, f) == 0) {
+                copy_str(cur, sizeof(cur), t);
+            } else if (strstr(cur, f)) {
+                char out[RM_MAX_STR];
+                size_t fl = strlen(f), tl = strlen(t), o = 0;
+                const char *p = cur;
+                while (*p && o + 1 < sizeof(out)) {
+                    if (strncmp(p, f, fl) == 0) {
+                        size_t n = (tl < sizeof(out) - 1 - o) ? tl : (sizeof(out) - 1 - o);
+                        memcpy(out + o, t, n);
+                        o += n;
+                        p += fl;
+                    } else {
+                        out[o++] = *p++;
+                    }
+                }
+                out[o] = '\0';
+                copy_str(cur, sizeof(cur), out);
             }
         }
     }
+    copy_str(text, sz, cur);
+    rm_decode_escapes(text, sz);
 }
 
 static void apply_kv(RmSkin *skin, const char *sec, const char *key, const char *raw_val,
@@ -502,12 +611,66 @@ static void init_default_meter(RmMeter *m) {
     m->line_width = 4.0;
     m->image_alpha = 1.0;
     m->num_decimals = 0;
+    m->update_divider = 1;
+    m->rot_angle = 2.0 * M_PI;
+    m->line_colors[0] = (RmColor){ 0.48, 0.72, 1.0, 0.95 };
+    m->line_colors[1] = (RmColor){ 0.62, 0.86, 0.68, 0.95 };
+    m->line_colors[2] = (RmColor){ 0.96, 0.77, 0.47, 0.95 };
+    m->line_colors[3] = (RmColor){ 0.95, 0.55, 0.60, 0.95 };
+}
+
+static void apply_meter_kv(RmSkin *skin, RmMeter *mt, const char *key, const char *raw_val,
+                           int screen_w, int screen_h, int depth);
+
+static void apply_style_chain(RmSkin *skin, RmMeter *mt, const char *spec,
+                              int screen_w, int screen_h, int depth) {
+    if (depth > 4 || !spec || !spec[0]) return;
+    char buf[RM_MAX_STR];
+    copy_str(buf, sizeof(buf), spec);
+    char *save = NULL;
+    for (char *tok = strtok_r(buf, "|", &save); tok; tok = strtok_r(NULL, "|", &save)) {
+        char *sname = trim_ws(tok);
+        if (!*sname) continue;
+        RmStyle *st = find_style(skin, sname);
+        if (!st) continue;
+        for (int i = 0; i < st->num_kvs; i++) {
+            if (strcasecmp(st->kvs[i].key, "MeterStyle") == 0) {
+                apply_style_chain(skin, mt, st->kvs[i].val, screen_w, screen_h, depth + 1);
+            } else {
+                apply_meter_kv(skin, mt, st->kvs[i].key, st->kvs[i].val, screen_w, screen_h, depth + 1);
+            }
+        }
+    }
+}
+
+static int classify_mouse_action(const char *val) {
+    if (!val || !val[0]) return 0;
+    if (strcasestr(val, "SetPosition")) return 7;
+    if (strcasestr(val, "Previous")) return 1;
+    if (strcasestr(val, "Next")) return 2;
+    if (strcasestr(val, "PlayPause")) return 3;
+    if (strcasestr(val, "Pause")) return 5;
+    if (strcasestr(val, "Play")) return 4;
+    if (strcasestr(val, "Stop")) return 6;
+    if (strcasestr(val, "!ShowMeter") || strcasestr(val, "!HideMeter") ||
+        strcasestr(val, "!ToggleMeter") || strcasestr(val, "!SetOption") ||
+        strcasestr(val, "!SetVariable") || strcasestr(val, "!UpdateMeter") ||
+        strcasestr(val, "!Redraw") || strcasestr(val, "!Refresh")) return 8;
+    if (strcasestr(val, "https://") || strcasestr(val, "http://")) return 9;
+    return 0;
 }
 
 static void apply_kv(RmSkin *skin, const char *sec, const char *key, const char *raw_val,
                      int screen_w, int screen_h, int depth) {
     char val[RM_MAX_LONG];
     expand_vars(skin, raw_val, val, sizeof(val));
+    rm_decode_escapes(val, sizeof(val));
+
+    // Record raw section KVs for MeterStyle= inheritance (skipping reserved headers & @include)
+    if (strncasecmp(key, "@include", 8) != 0 && strcasecmp(key, "Measure") != 0 &&
+        strcasecmp(key, "Meter") != 0) {
+        record_style_kv(skin, sec, key, raw_val);
+    }
 
     // Handle @include in any section (including [Variables], as used by Mond & most .rmskin packs).
     if (strncasecmp(key, "@include", 8) == 0) {
@@ -568,6 +731,10 @@ static void apply_kv(RmSkin *skin, const char *sec, const char *key, const char 
         else if (strcasecmp(val, "Battery") == 0 || strcasecmp(val, "Power") == 0) ms->kind = RM_M_BATTERY;
         else if (strcasecmp(val, "Calc") == 0) ms->kind = RM_M_CALC;
         else if (strcasecmp(val, "String") == 0) ms->kind = RM_M_STRING;
+        else if (strcasecmp(val, "Loop") == 0) { ms->kind = RM_M_LOOP; ms->loop_start = 1; ms->loop_end = 100; ms->loop_step = 1; ms->loop_cur = 0; }
+        else if (strcasecmp(val, "RecycleManager") == 0) ms->kind = RM_M_RECYCLE;
+        else if (strcasecmp(val, "SysInfo") == 0) ms->kind = RM_M_SYSINFO;
+        else if (strcasecmp(val, "Script") == 0) ms->kind = RM_M_SCRIPT;
         else if (strcasecmp(val, "Plugin") == 0) ms->kind = RM_M_UNSUPPORTED;
         else {
             ms->kind = RM_M_UNSUPPORTED;
@@ -588,10 +755,75 @@ static void apply_kv(RmSkin *skin, const char *sec, const char *key, const char 
         else if (strcasecmp(key, "Total") == 0) ms->total = atoi(val) != 0;
         else if (strcasecmp(key, "MinValue") == 0) ms->min_val = strtod(val, NULL);
         else if (strcasecmp(key, "MaxValue") == 0) { ms->max_val = strtod(val, NULL); ms->max_value_set = 1; }
+        else if (strcasecmp(key, "UpdateDivider") == 0) ms->update_divider = atoi(val) > 0 ? atoi(val) : 1;
+        else if (strcasecmp(key, "DrvType") == 0 || strcasecmp(key, "RecycleType") == 0)
+            copy_str(ms->recycle_type, sizeof(ms->recycle_type), val);
+        else if (strcasecmp(key, "SysInfoType") == 0)
+            copy_str(ms->sysinfo_type, sizeof(ms->sysinfo_type), val);
+        else if (strcasecmp(key, "StartValue") == 0) { ms->loop_start = strtod(val, NULL); ms->loop_cur = ms->loop_start - ms->loop_step; }
+        else if (strcasecmp(key, "EndValue") == 0) ms->loop_end = strtod(val, NULL);
+        else if (strcasecmp(key, "Increment") == 0) ms->loop_step = strtod(val, NULL);
+        else if (strcasecmp(key, "LoopCount") == 0) ms->loop_count = atoi(val);
+        else if (strcasecmp(key, "URL") == 0) {
+            if (strncmp(val, "[", 1) == 0) copy_str(ms->wp_parent, sizeof(ms->wp_parent), val);
+            else copy_str(ms->wp_url, sizeof(ms->wp_url), val);
+        } else if (strcasecmp(key, "RegExp") == 0) copy_str(ms->wp_regexp, sizeof(ms->wp_regexp), val);
+        else if (strcasecmp(key, "StringIndex") == 0) ms->wp_string_index = atoi(val);
+        else if (strcasecmp(key, "UpdateRate") == 0) ms->wp_update_rate = atoi(val) > 0 ? atoi(val) : 900;
+        else if (strcasecmp(key, "Type") == 0) copy_str(ms->audio_type, sizeof(ms->audio_type), val);
+        else if (strcasecmp(key, "BandIdx") == 0) ms->audio_band = atoi(val);
+        else if (strcasecmp(key, "ScriptFile") == 0) {
+            if (val[0] && strstr(val, "..") == NULL)
+                resolve_rel_path(skin->skin_dir, val, ms->script_path, sizeof(ms->script_path));
+        } else if (strcasecmp(key, "Folder") == 0) {
+            if (val[0] && strstr(val, "..") == NULL)
+                resolve_rel_path(skin->skin_dir, val, ms->folder_path, sizeof(ms->folder_path));
+        } else if (strcasecmp(key, "InfoType") == 0) {
+            copy_str(ms->folder_type, sizeof(ms->folder_type), val);
+        } else if (strcasecmp(key, "DestAddress") == 0 || strcasecmp(key, "Host") == 0) {
+            copy_str(ms->ping_host, sizeof(ms->ping_host), val);
+        } else if (strcasecmp(key, "Port") == 0) {
+            ms->ping_port = atoi(val);
+        } else if (strcasecmp(key, "PathName") == 0 || strcasecmp(key, "QuoteFile") == 0) {
+            if (val[0] && strstr(val, "..") == NULL)
+                resolve_rel_path(skin->skin_dir, val, ms->quote_path, sizeof(ms->quote_path));
+        } else if (strcasecmp(key, "HWiNFOSensorInstance") == 0 || strcasecmp(key, "Index") == 0) {
+            ms->sensor_index = atoi(val);
+        } else if (strcasecmp(key, "ActionList1") == 0) {
+            copy_str(ms->timer_action, sizeof(ms->timer_action), val);
+        } else if (strcasecmp(key, "IfCondition") == 0) copy_str(ms->if_cond, sizeof(ms->if_cond), val);
+        else if (strcasecmp(key, "IfTrueAction") == 0) copy_str(ms->if_true_action, sizeof(ms->if_true_action), val);
+        else if (strcasecmp(key, "IfFalseAction") == 0) copy_str(ms->if_false_action, sizeof(ms->if_false_action), val);
         else if (strcasecmp(key, "Plugin") == 0) {
             copy_str(ms->raw_plugin, sizeof(ms->raw_plugin), val);
             if (strcasecmp(val, "WebNowPlaying") == 0 || strcasecmp(val, "NowPlaying") == 0) {
                 ms->kind = RM_M_MEDIA;
+            } else if (strcasecmp(val, "AudioLevel") == 0) {
+                ms->kind = RM_M_AUDIO;
+                ms->min_val = 0.0;
+                ms->max_val = 1.0;
+            } else if (strcasecmp(val, "WebParser") == 0) {
+                ms->kind = RM_M_WEBPARSER;
+                if (ms->wp_update_rate <= 0) ms->wp_update_rate = 900;
+            } else if (strcasecmp(val, "RecycleManager") == 0) {
+                ms->kind = RM_M_RECYCLE;
+            } else if (strcasecmp(val, "SysInfo") == 0) {
+                ms->kind = RM_M_SYSINFO;
+            } else if (strcasecmp(val, "CoreTemp") == 0 || strcasecmp(val, "HWiNFO") == 0 ||
+                       strcasecmp(val, "SpeedFan") == 0 || strcasecmp(val, "MSIAfterburner") == 0) {
+                ms->kind = RM_M_HWMON;
+                copy_str(ms->sensor_type, sizeof(ms->sensor_type),
+                         strcasestr(val, "Afterburner") ? "gpu_load" : "cpu_temp");
+            } else if (strcasecmp(val, "FolderInfo") == 0 || strcasecmp(val, "FileView") == 0) {
+                ms->kind = RM_M_FOLDERINFO;
+            } else if (strcasecmp(val, "Ping") == 0 || strcasecmp(val, "PingPlugin") == 0) {
+                ms->kind = RM_M_PING;
+            } else if (strcasecmp(val, "Quote") == 0 || strcasecmp(val, "QuotePlugin") == 0) {
+                ms->kind = RM_M_QUOTE;
+            } else if (strcasecmp(val, "Chameleon") == 0 || strcasecmp(val, "WallpaperColor") == 0) {
+                ms->kind = RM_M_CHAMELEON;
+            } else if (strcasecmp(val, "ActionTimer") == 0) {
+                ms->kind = RM_M_ACTIONTIMER;
             } else {
                 ms->kind = RM_M_UNSUPPORTED;
                 char note[96];
@@ -623,15 +855,34 @@ static void apply_kv(RmSkin *skin, const char *sec, const char *key, const char 
         else if (strcasecmp(val, "Histogram") == 0) mt->kind = RM_T_HISTOGRAM;
         else if (strcasecmp(val, "Shape") == 0) mt->kind = RM_T_SHAPE;
         else if (strcasecmp(val, "Image") == 0) mt->kind = RM_T_IMAGE;
+        else if (strcasecmp(val, "Line") == 0) mt->kind = RM_T_LINE;
+        else if (strcasecmp(val, "Rotator") == 0) mt->kind = RM_T_ROTATOR;
+        else if (strcasecmp(val, "Button") == 0) mt->kind = RM_T_BUTTON;
         return;
     }
 
     if (!mt) return;
+    if (strcasecmp(key, "MeterStyle") == 0) {
+        apply_style_chain(skin, mt, val, screen_w, screen_h, depth + 1);
+        return;
+    }
+    apply_meter_kv(skin, mt, key, raw_val, screen_w, screen_h, depth);
+}
 
-    if (strcasecmp(key, "X") == 0) { mt->has_x = 1; copy_str(mt->x_expr, sizeof(mt->x_expr), val); }
+static void apply_meter_kv(RmSkin *skin, RmMeter *mt, const char *key, const char *raw_val,
+                           int screen_w, int screen_h, int depth) {
+    (void)screen_w; (void)screen_h; (void)depth;
+    char val[RM_MAX_LONG];
+    expand_vars(skin, raw_val, val, sizeof(val));
+    rm_decode_escapes(val, sizeof(val));
+
+    if (strcasecmp(key, "Group") == 0) copy_str(mt->group, sizeof(mt->group), val);
+    else if (strcasecmp(key, "UpdateDivider") == 0) mt->update_divider = atoi(val) > 0 ? atoi(val) : 1;
+    else if (strcasecmp(key, "X") == 0) { mt->has_x = 1; copy_str(mt->x_expr, sizeof(mt->x_expr), val); }
     else if (strcasecmp(key, "Y") == 0) { mt->has_y = 1; copy_str(mt->y_expr, sizeof(mt->y_expr), val); }
     else if (strcasecmp(key, "W") == 0) { mt->has_w = 1; mt->w = rm_eval_expr(val, skin); }
     else if (strcasecmp(key, "H") == 0) { mt->has_h = 1; mt->h = rm_eval_expr(val, skin); }
+    else if (strcasecmp(key, "Angle") == 0) mt->angle = rm_eval_expr(val, skin);
     else if (strcasecmp(key, "Padding") == 0) {
         int l = 0, t = 0, r = 0, b = 0;
         int n = sscanf(val, " %d , %d , %d , %d", &l, &t, &r, &b);
@@ -654,28 +905,40 @@ static void apply_kv(RmSkin *skin, const char *sec, const char *key, const char 
     else if (strcasecmp(key, "FontSize") == 0) {
         double fs = rm_eval_expr(val, skin);
         if (fs >= 4.0 && fs <= 240.0) mt->font_size = fs;
-    } else if (strcasecmp(key, "FontColor") == 0) rm_parse_color(val, &mt->font_color);
-    else if (strcasecmp(key, "StringStyle") == 0) {
+    } else if (strcasecmp(key, "FontColor") == 0) {
+        copy_str(mt->font_color_expr, sizeof(mt->font_color_expr), raw_val);
+        rm_parse_color(val, &mt->font_color);
+    } else if (strcasecmp(key, "FontEffectColor") == 0) {
+        if (rm_parse_color(val, &mt->font_effect_color) == 0) mt->has_font_effect = 1;
+    } else if (strcasecmp(key, "StringStyle") == 0) {
         mt->bold = strcasestr(val, "Bold") != NULL;
         mt->italic = strcasestr(val, "Italic") != NULL;
     } else if (strncasecmp(key, "InlineSetting", 13) == 0) {
-        if (strncasecmp(val, "CharacterSpacing", 16) == 0) {
-            const char *bar = strchr(val, '|');
-            if (bar) {
-                bar++;
-                const char *bar2 = strchr(bar, '|');
-                char expr[64];
-                if (bar2) {
-                    size_t en = (size_t)(bar2 - bar);
-                    if (en >= sizeof(expr)) en = sizeof(expr) - 1;
-                    memcpy(expr, bar, en);
-                    expr[en] = '\0';
-                } else {
-                    copy_str(expr, sizeof(expr), bar);
-                }
-                mt->char_spacing = rm_eval_expr(expr, skin);
+        const char *bar = strchr(val, '|');
+        if (bar) {
+            bar++;
+            const char *bar2 = strchr(bar, '|');
+            char arg[96];
+            if (bar2) {
+                size_t en = (size_t)(bar2 - bar);
+                if (en >= sizeof(arg)) en = sizeof(arg) - 1;
+                memcpy(arg, bar, en);
+                arg[en] = '\0';
+            } else {
+                copy_str(arg, sizeof(arg), bar);
+            }
+            char *ta = trim_ws(arg);
+            if (strncasecmp(val, "CharacterSpacing", 16) == 0) {
+                mt->char_spacing = rm_eval_expr(ta, skin);
+            } else if (strncasecmp(val, "Color", 5) == 0) {
+                if (rm_parse_color(ta, &mt->inline_color) == 0) mt->has_inline_color = 1;
+            } else if (strncasecmp(val, "Size", 4) == 0) {
+                mt->inline_size = rm_eval_expr(ta, skin);
+            } else if (strncasecmp(val, "Weight", 6) == 0) {
+                mt->inline_weight = atoi(ta);
             }
         }
+        if (strncasecmp(val, "Underline", 9) == 0) mt->underline = 1;
     } else if (strcasecmp(key, "StringCase") == 0) {
         if (strcasecmp(val, "Upper") == 0) mt->str_case = 1;
         else if (strcasecmp(val, "Lower") == 0) mt->str_case = 2;
@@ -695,8 +958,9 @@ static void apply_kv(RmSkin *skin, const char *sec, const char *key, const char 
     } else if (strcasecmp(key, "NumOfDecimals") == 0) mt->num_decimals = atoi(val);
     else if (strcasecmp(key, "AutoScale") == 0) mt->autoscale = atoi(val) != 0;
     else if (strcasecmp(key, "Percentual") == 0) mt->percentual = atoi(val) != 0;
-    else if (strcasecmp(key, "ClipString") == 0) mt->clip_string = atoi(val) != 0;
+    else if (strcasecmp(key, "ClipString") == 0) mt->clip_string = atoi(val);
     else if (strcasecmp(key, "SolidColor") == 0) {
+        copy_str(mt->solid_color_expr, sizeof(mt->solid_color_expr), raw_val);
         if (rm_parse_color(val, &mt->solid_color) == 0) mt->has_solid = 1;
     } else if (strcasecmp(key, "CornerRadius") == 0) mt->corner_radius = atoi(val);
     else if (strcasecmp(key, "BarColor") == 0) {
@@ -704,13 +968,22 @@ static void apply_kv(RmSkin *skin, const char *sec, const char *key, const char 
     } else if (strcasecmp(key, "BarOrientation") == 0) {
         mt->bar_vertical = (strcasecmp(val, "Vertical") == 0);
     } else if (strcasecmp(key, "Flip") == 0) mt->bar_flip = atoi(val) != 0;
-    else if (strcasecmp(key, "StartAngle") == 0) mt->start_angle = rm_eval_expr(val, skin);
-    else if (strcasecmp(key, "RotationAngle") == 0) mt->rotation_angle = rm_eval_expr(val, skin);
-    else if (strcasecmp(key, "LineLength") == 0) mt->line_length = rm_eval_expr(val, skin);
+    else if (strcasecmp(key, "StartAngle") == 0) {
+        mt->start_angle = rm_eval_expr(val, skin);
+        mt->rot_start_angle = mt->start_angle;
+    } else if (strcasecmp(key, "RotationAngle") == 0) {
+        mt->rotation_angle = rm_eval_expr(val, skin);
+        mt->rot_angle = mt->rotation_angle;
+    } else if (strcasecmp(key, "LineLength") == 0) mt->line_length = rm_eval_expr(val, skin);
     else if (strcasecmp(key, "LineStart") == 0) mt->line_start = rm_eval_expr(val, skin);
     else if (strcasecmp(key, "LineWidth") == 0) mt->line_width = rm_eval_expr(val, skin);
-    else if (strcasecmp(key, "LineColor") == 0) rm_parse_color(val, &mt->line_color);
-    else if (strcasecmp(key, "Solid") == 0) mt->solid_round = atoi(val) != 0;
+    else if (strcasecmp(key, "LineColor") == 0) {
+        rm_parse_color(val, &mt->line_color);
+        rm_parse_color(val, &mt->line_colors[0]);
+    } else if (strncasecmp(key, "LineColor", 9) == 0 && isdigit((unsigned char)key[9])) {
+        int ci = atoi(key + 9) - 1;
+        if (ci >= 0 && ci < 4) rm_parse_color(val, &mt->line_colors[ci]);
+    } else if (strcasecmp(key, "Solid") == 0) mt->solid_round = atoi(val) != 0;
     else if (strcasecmp(key, "PrimaryColor") == 0) rm_parse_color(val, &mt->primary_color);
     else if (strcasecmp(key, "Shape") == 0 || (strncasecmp(key, "Shape", 5) == 0 && isdigit((unsigned char)key[5]))) {
         int si = (key[5] == '\0') ? 0 : (atoi(key + 5) - 1);
@@ -722,17 +995,31 @@ static void apply_kv(RmSkin *skin, const char *sec, const char *key, const char 
         copy_str(mt->image_expr, sizeof(mt->image_expr), val);
         if (val[0] != '[' && strstr(val, "..") == NULL)
             resolve_rel_path(skin->skin_dir, val, mt->image_path, sizeof(mt->image_path));
-    } else if (strcasecmp(key, "ImageTint") == 0) {
+    } else if (strcasecmp(key, "MaskImageName") == 0) {
+        if (val[0] && strstr(val, "..") == NULL)
+            resolve_rel_path(skin->skin_dir, val, mt->mask_image_path, sizeof(mt->mask_image_path));
+    } else if (strcasecmp(key, "ButtonImage") == 0) {
+        if (val[0] && strstr(val, "..") == NULL)
+            resolve_rel_path(skin->skin_dir, val, mt->button_image_path, sizeof(mt->button_image_path));
+    } else if (strcasecmp(key, "Greyscale") == 0) mt->greyscale = atoi(val) != 0;
+    else if (strcasecmp(key, "ImageFlip") == 0) {
+        if (strcasecmp(val, "Horizontal") == 0) mt->image_flip = 1;
+        else if (strcasecmp(val, "Vertical") == 0) mt->image_flip = 2;
+        else if (strcasecmp(val, "Both") == 0) mt->image_flip = 3;
+    } else if (strcasecmp(key, "ImageRotate") == 0) mt->image_rotate_deg = rm_eval_expr(val, skin);
+    else if (strcasecmp(key, "OffsetX") == 0) mt->offset_x = rm_eval_expr(val, skin);
+    else if (strcasecmp(key, "OffsetY") == 0) mt->offset_y = rm_eval_expr(val, skin);
+    else if (strcasecmp(key, "ImageTint") == 0) {
         if (rm_parse_color(val, &mt->image_tint) == 0) mt->has_tint = 1;
     } else if (strcasecmp(key, "LeftMouseUpAction") == 0) {
         copy_str(mt->mouse_action, sizeof(mt->mouse_action), val);
-        if (strcasestr(val, "SetPosition")) mt->action_kind = 7;
-        else if (strcasestr(val, "Previous")) mt->action_kind = 1;
-        else if (strcasestr(val, "Next")) mt->action_kind = 2;
-        else if (strcasestr(val, "PlayPause")) mt->action_kind = 3;
-        else if (strcasestr(val, "Pause")) mt->action_kind = 5;
-        else if (strcasestr(val, "Play")) mt->action_kind = 4;
-        else if (strcasestr(val, "Stop")) mt->action_kind = 6;
+        mt->action_kind = classify_mouse_action(val);
+    } else if (strcasecmp(key, "MouseOverAction") == 0) {
+        copy_str(mt->mouse_over_action, sizeof(mt->mouse_over_action), val);
+    } else if (strcasecmp(key, "MouseLeaveAction") == 0) {
+        copy_str(mt->mouse_leave_action, sizeof(mt->mouse_leave_action), val);
+    } else if (strcasecmp(key, "RightMouseUpAction") == 0) {
+        copy_str(mt->right_mouse_action, sizeof(mt->right_mouse_action), val);
     } else if (strcasecmp(key, "ImageAlpha") == 0) {
         double a = strtod(val, NULL);
         mt->image_alpha = (a > 1.0) ? (a / 255.0) : a;
@@ -806,6 +1093,20 @@ const RmMeasure *rm_find_measure(const RmSkin *skin, const char *name) {
     return find_measure_const(skin, name);
 }
 
+RmMeter *rm_find_meter_mut(RmSkin *skin, const char *name) {
+    return skin && name ? find_meter(skin, name) : NULL;
+}
+
+int rm_compat_pct(const RmSkin *skin) {
+    if (!skin || skin->num_measures <= 0) return 100;
+    int sup = 0;
+    for (int i = 0; i < skin->num_measures; i++) {
+        if (skin->measures[i].kind != RM_M_UNSUPPORTED && skin->measures[i].kind != RM_M_NONE)
+            sup++;
+    }
+    return (sup * 100) / skin->num_measures;
+}
+
 void rm_apply_str_case(char *s, int mode) {
     if (mode == 1) {
         for (; *s; s++) *s = (char)toupper((unsigned char)*s);
@@ -822,14 +1123,15 @@ void rm_apply_str_case(char *s, int mode) {
 }
 
 void rm_update_skin(RmSkin *skin, const RmMetrics *metrics, int screen_w, int screen_h) {
-    (void)screen_w;
-    (void)screen_h;
     time_t now = time(NULL);
     struct tm tmv;
     localtime_r(&now, &tmv);
+    skin->tick_count++;
 
     for (int i = 0; i < skin->num_measures; i++) {
         RmMeasure *m = &skin->measures[i];
+        if (m->update_divider > 1 && (skin->tick_count % m->update_divider) != 1)
+            continue;
         switch (m->kind) {
             case RM_M_TIME: {
                 const char *fmt = m->format[0] ? m->format : "%H:%M";
@@ -963,6 +1265,8 @@ void rm_update_skin(RmSkin *skin, const RmMetrics *metrics, int screen_w, int sc
                     long s = (long)metrics->media_len_sec;
                     snprintf(m->text_val, sizeof(m->text_val), "%ld:%02ld", s / 60, s % 60);
                     m->num_val = (double)s;
+                } else if (strcasecmp(pt, "Cover") == 0) {
+                    copy_str(m->text_val, sizeof(m->text_val), metrics->media_art_path);
                 } else {
                     copy_str(m->text_val, sizeof(m->text_val),
                              metrics->has_media && metrics->media_title[0] ? metrics->media_title : "Nothing playing");
@@ -970,25 +1274,171 @@ void rm_update_skin(RmSkin *skin, const RmMetrics *metrics, int screen_w, int sc
                 apply_substitutes(m, m->text_val, sizeof(m->text_val));
                 break;
             }
+            case RM_M_RECYCLE: {
+                if (strcasecmp(m->recycle_type, "SIZE") == 0) {
+                    m->num_val = metrics->trash_bytes;
+                    rm_format_bytes(metrics->trash_bytes, 1, m->text_val, sizeof(m->text_val));
+                } else {
+                    m->num_val = (double)metrics->trash_count;
+                    snprintf(m->text_val, sizeof(m->text_val), "%lld", (long long)metrics->trash_count);
+                }
+                m->min_val = 0.0;
+                if (!m->max_value_set) m->max_val = 100.0;
+                apply_substitutes(m, m->text_val, sizeof(m->text_val));
+                break;
+            }
+            case RM_M_SYSINFO: {
+                const char *st = m->sysinfo_type;
+                if (strcasecmp(st, "HOST_NAME") == 0 || strcasecmp(st, "COMPUTER_NAME") == 0)
+                    copy_str(m->text_val, sizeof(m->text_val), metrics->host_name);
+                else if (strcasecmp(st, "USER_NAME") == 0)
+                    copy_str(m->text_val, sizeof(m->text_val), metrics->user_name);
+                else if (strcasecmp(st, "OS_VERSION") == 0)
+                    copy_str(m->text_val, sizeof(m->text_val), metrics->os_version);
+                else if (strcasecmp(st, "IP_ADDRESS") == 0)
+                    copy_str(m->text_val, sizeof(m->text_val), metrics->ip_address[0] ? metrics->ip_address : "—");
+                else if (strcasecmp(st, "SCREEN_WIDTH") == 0 || strcasecmp(st, "WORK_AREA_WIDTH") == 0) {
+                    m->num_val = (double)screen_w;
+                    snprintf(m->text_val, sizeof(m->text_val), "%d", screen_w);
+                } else if (strcasecmp(st, "SCREEN_HEIGHT") == 0 || strcasecmp(st, "WORK_AREA_HEIGHT") == 0) {
+                    m->num_val = (double)screen_h;
+                    snprintf(m->text_val, sizeof(m->text_val), "%d", screen_h);
+                } else if (strcasecmp(st, "SCREEN_SIZE") == 0) {
+                    snprintf(m->text_val, sizeof(m->text_val), "%dx%d", screen_w, screen_h);
+                } else {
+                    copy_str(m->text_val, sizeof(m->text_val), metrics->os_version);
+                }
+                apply_substitutes(m, m->text_val, sizeof(m->text_val));
+                break;
+            }
+            case RM_M_LOOP: {
+                if (!m->loop_done) {
+                    double step = fabs(m->loop_step) > 1e-9 ? m->loop_step : 1.0;
+                    m->loop_cur += step;
+                    if ((step > 0 && m->loop_cur > m->loop_end) ||
+                        (step < 0 && m->loop_cur < m->loop_end)) {
+                        if (m->loop_count == 1) { m->loop_cur = m->loop_end; m->loop_done = 1; }
+                        else { m->loop_cur = m->loop_start; }
+                    }
+                }
+                m->num_val = m->loop_cur;
+                m->min_val = m->loop_start < m->loop_end ? m->loop_start : m->loop_end;
+                m->max_val = m->loop_start > m->loop_end ? m->loop_start : m->loop_end;
+                snprintf(m->text_val, sizeof(m->text_val), "%.0f", m->loop_cur);
+                break;
+            }
+            case RM_M_AUDIO: {
+                double v = metrics->audio_rms;
+                if (strcasecmp(m->audio_type, "Band") == 0 || strcasecmp(m->audio_type, "FFT") == 0) {
+                    int b = m->audio_band;
+                    if (b < 0) b = 0;
+                    if (b >= RM_MAX_AUDIO_BANDS) b = RM_MAX_AUDIO_BANDS - 1;
+                    v = metrics->audio_bands[b];
+                }
+                if (v < 0.0) v = 0.0;
+                if (v > 1.0) v = 1.0;
+                m->num_val = v;
+                m->min_val = 0.0;
+                m->max_val = 1.0;
+                snprintf(m->text_val, sizeof(m->text_val), "%.2f", v);
+                break;
+            }
+            case RM_M_WEBPARSER: {
+                if (m->wp_result[0]) {
+                    copy_str(m->text_val, sizeof(m->text_val), m->wp_result);
+                    m->num_val = strtod(m->wp_result, NULL);
+                    apply_substitutes(m, m->text_val, sizeof(m->text_val));
+                }
+                break;
+            }
+            case RM_M_HWMON: {
+                double v = metrics->cpu_temp_c;
+                const char *st = m->sensor_type;
+                if (strcasecmp(st, "gpu_temp") == 0) v = metrics->gpu_temp_c;
+                else if (strcasecmp(st, "gpu_load") == 0) v = metrics->gpu_load_pct;
+                else if (strcasecmp(st, "fan") == 0 && metrics->num_fans > 0) {
+                    int fi = m->sensor_index >= 0 && m->sensor_index < metrics->num_fans ? m->sensor_index : 0;
+                    v = metrics->fan_rpm[fi];
+                }
+                m->num_val = v;
+                m->min_val = 0.0;
+                if (!m->max_value_set) m->max_val = (strcasecmp(st, "fan") == 0) ? 5000.0 : 100.0;
+                snprintf(m->text_val, sizeof(m->text_val), "%.0f", v);
+                apply_substitutes(m, m->text_val, sizeof(m->text_val));
+                break;
+            }
+            case RM_M_FOLDERINFO: {
+                if (strcasecmp(m->folder_type, "FolderSize") == 0) {
+                    rm_format_bytes(m->num_val, 1, m->text_val, sizeof(m->text_val));
+                } else {
+                    snprintf(m->text_val, sizeof(m->text_val), "%.0f", m->num_val);
+                }
+                apply_substitutes(m, m->text_val, sizeof(m->text_val));
+                break;
+            }
+            case RM_M_PING: {
+                m->num_val = m->ping_ms;
+                m->min_val = 0.0;
+                if (!m->max_value_set) m->max_val = 500.0;
+                if (m->ping_ms >= 0.0)
+                    snprintf(m->text_val, sizeof(m->text_val), "%.0f ms", m->ping_ms);
+                else
+                    copy_str(m->text_val, sizeof(m->text_val), "—");
+                apply_substitutes(m, m->text_val, sizeof(m->text_val));
+                break;
+            }
+            case RM_M_QUOTE: {
+                if (m->quote_cur[0]) {
+                    copy_str(m->text_val, sizeof(m->text_val), m->quote_cur);
+                    apply_substitutes(m, m->text_val, sizeof(m->text_val));
+                }
+                break;
+            }
+            case RM_M_CHAMELEON: {
+                if (metrics->has_wall_color) {
+                    snprintf(m->text_val, sizeof(m->text_val), "%d,%d,%d",
+                             metrics->wall_r, metrics->wall_g, metrics->wall_b);
+                    m->num_val = (double)((metrics->wall_r << 16) | (metrics->wall_g << 8) | metrics->wall_b);
+                } else {
+                    copy_str(m->text_val, sizeof(m->text_val), "122,184,255");
+                }
+                break;
+            }
             default:
                 break;
         }
     }
 
-    // Push histogram samples
+    // Re-evaluate DynamicVariables colors + push histogram / line-graph samples
     for (int i = 0; i < skin->num_meters; i++) {
         RmMeter *mt = &skin->meters[i];
-        if (mt->kind == RM_T_HISTOGRAM && mt->num_measures > 0) {
-            const RmMeasure *m = find_measure_const(skin, mt->measure_names[0]);
-            if (m) {
-                double range = m->max_val - m->min_val;
-                double frac = (range > 1e-9) ? (m->num_val - m->min_val) / range : 0.0;
-                if (frac < 0.0) frac = 0.0;
-                if (frac > 1.0) frac = 1.0;
-                mt->hist[mt->hist_head] = frac;
-                mt->hist_head = (mt->hist_head + 1) % RM_HIST_LEN;
-                if (mt->hist_count < RM_HIST_LEN) mt->hist_count++;
+        if (mt->dynamic_vars) {
+            if (mt->font_color_expr[0]) {
+                char buf[RM_MAX_LONG];
+                expand_vars(skin, mt->font_color_expr, buf, sizeof(buf));
+                rm_parse_color(buf, &mt->font_color);
             }
+            if (mt->solid_color_expr[0]) {
+                char buf[RM_MAX_LONG];
+                expand_vars(skin, mt->solid_color_expr, buf, sizeof(buf));
+                if (rm_parse_color(buf, &mt->solid_color) == 0) mt->has_solid = 1;
+            }
+        }
+        if ((mt->kind == RM_T_HISTOGRAM || mt->kind == RM_T_LINE) && mt->num_measures > 0) {
+            for (int k = 0; k < mt->num_measures && k < 4; k++) {
+                const RmMeasure *m = find_measure_const(skin, mt->measure_names[k]);
+                double frac = 0.0;
+                if (m) {
+                    double range = m->max_val - m->min_val;
+                    frac = (range > 1e-9) ? (m->num_val - m->min_val) / range : 0.0;
+                    if (frac < 0.0) frac = 0.0;
+                    if (frac > 1.0) frac = 1.0;
+                }
+                mt->hist_multi[k][mt->hist_head] = frac;
+                if (k == 0) mt->hist[mt->hist_head] = frac;
+            }
+            mt->hist_head = (mt->hist_head + 1) % RM_HIST_LEN;
+            if (mt->hist_count < RM_HIST_LEN) mt->hist_count++;
         }
     }
 }

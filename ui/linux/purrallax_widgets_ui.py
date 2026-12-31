@@ -279,15 +279,23 @@ def parse_skin_meta(path: Path) -> dict:
             meta["measures"] += 1
             if vl not in {
                 "time", "cpu", "physicalmemory", "swapmemory", "freediskspace",
-                "uptime", "netin", "netout", "battery", "power", "calc", "string", "plugin",
+                "uptime", "netin", "netout", "battery", "power", "calc", "string",
+                "loop", "script", "recyclemanager", "sysinfo", "webparser", "plugin",
             }:
                 unsup.add(f"Measure={v}")
         elif kl == "plugin":
-            if vl not in {"webnowplaying", "nowplaying"}:
+            if vl not in {
+                "webnowplaying", "nowplaying", "audiolevel", "webparser",
+                "recyclemanager", "sysinfo", "coretemp", "hwinfo", "speedfan",
+                "msiafterburner", "folderinfo", "fileview", "actiontimer",
+                "ping", "pingplugin", "quote", "quoteplugin", "chameleon", "wallpapercolor",
+            }:
                 unsup.add(f"Plugin={v}")
         elif kl == "meter":
             meta["meters"] += 1
     meta["unsupported"] = sorted(unsup)
+    total_m = max(1, meta["measures"])
+    meta["compat_pct"] = max(0, min(100, int(round((total_m - len(unsup)) * 100 / total_m)))) if meta["measures"] else 100
     return meta
 
 
@@ -556,7 +564,7 @@ class WidgetsManager:
 
         # Compatibility note
         note = Gtk.Label(
-            label="Direct .ini support: Time, CPU, RAM, Disk, Swap, Uptime, Network, Battery, Calc, MPRIS media, Bar, Roundline, Histogram, Shape & PNG Image. Windows DLL plugins and Lua scripts are skipped safely.",
+            label="Full native .ini engine: Time, CPU, RAM, Disk, Swap, Uptime, Network, Battery, Calc, Loop, Trash, SysInfo, WebParser, AudioLevel FFT, HWMon/GPU, FolderInfo, Ping, Quote, Chameleon, MPRIS & sandboxed Lua 5.4.",
             xalign=0,
             wrap=True,
         )
@@ -1195,7 +1203,17 @@ class WidgetsManager:
         w = self.rows.get(self.selected_id or "")
         if not w:
             return False
-        w.anchor = ANCHORS[self.anchor_dd.get_selected()][0]
+        new_anchor = ANCHORS[self.anchor_dd.get_selected()][0]
+        if new_anchor != w.anchor:
+            w.anchor = new_anchor
+            # Switching to Center snaps straight to dead-center (0, 0) instead of keeping corner offsets
+            if new_anchor == "center":
+                w.x = 0
+                w.y = 0
+                self._suppress_sync = True
+                self.spin_x.set_value(0)
+                self.spin_y.set_value(0)
+                self._suppress_sync = False
         w.x = int(self.spin_x.get_value())
         w.y = int(self.spin_y.get_value())
         w.opacity_pct = int(self.scale_opacity.get_value())
