@@ -32,6 +32,7 @@ import android.provider.OpenableColumns
 import android.text.Editable
 import android.text.TextUtils
 import android.text.TextWatcher
+import android.util.LruCache
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.VelocityTracker
@@ -69,7 +70,10 @@ class MainActivity : Activity() {
     private val community by lazy {
         CommunityClient { "https://raw.githubusercontent.com/rezhox/purrallax-wallpapers/main/index.json" }
     }
-    private val thumbCache = mutableMapOf<String, Bitmap>()
+    // Bounded LRU thumbnail cache (max 4 MB) instead of unbounded Map
+    private val thumbCache = object : LruCache<String, Bitmap>(4 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = (value.allocationByteCount / 1024).coerceAtLeast(1)
+    }
     private val aspectCache = mutableMapOf<String, Pair<Int, Int>>()
 
     private lateinit var content: LinearLayout
@@ -893,21 +897,52 @@ class MainActivity : Activity() {
         return h > w * 1.15f
     }
 
+    private fun thumbMaxDim(): Int = if (prefs.getBoolean("low_memory_mode", true)) 384 else 640
+
+    private fun decodeSampledBytes(bytes: ByteArray, maxDim: Int): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        var sample = 1
+        while (bounds.outWidth / sample > maxDim * 2 || bounds.outHeight / sample > maxDim * 2) {
+            sample *= 2
+        }
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = if (prefs.getBoolean("low_memory_mode", true)) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888
+        }
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+    }
+
+    private fun decodeSampledFile(path: String, maxDim: Int): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(path, bounds)
+        var sample = 1
+        while (bounds.outWidth / sample > maxDim * 2 || bounds.outHeight / sample > maxDim * 2) {
+            sample *= 2
+        }
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = if (prefs.getBoolean("low_memory_mode", true)) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888
+        }
+        return BitmapFactory.decodeFile(path, opts)
+    }
+
     private fun loadLocalThumb(file: File, img: ImageView) {
-        val key = "local:${file.absolutePath}:${file.lastModified()}"
-        thumbCache[key]?.let { img.setImageBitmap(it); return }
+        val maxDim = thumbMaxDim()
+        val key = "local:${file.absolutePath}:${file.lastModified()}:$maxDim"
+        thumbCache.get(key)?.let { img.setImageBitmap(it); return }
         io.execute {
             val bmp = try {
                 val r = MediaMetadataRetriever()
                 r.setDataSource(file.absolutePath)
-                val b = r.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                val b = r.getScaledFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, maxDim, maxDim)
                 r.release()
                 b
             } catch (_: Exception) {
                 null
             }
             if (bmp != null) {
-                thumbCache[key] = bmp
+                thumbCache.put(key, bmp)
                 ui.post {
                     img.setImageBitmap(bmp)
                     refreshBlurs()
@@ -1392,11 +1427,13 @@ class MainActivity : Activity() {
     }
 
     private fun fetchBitmap(url: String, img: ImageView) {
-        thumbCache[url]?.let { img.setImageBitmap(it); return }
+        val maxDim = thumbMaxDim()
+        val ck = "$url:$maxDim"
+        thumbCache.get(ck)?.let { img.setImageBitmap(it); return }
         io.execute {
             val bmp = downloadBitmap(url)
             if (bmp != null) {
-                thumbCache[url] = bmp
+                thumbCache.put(ck, bmp)
                 ui.post {
                     img.setImageBitmap(bmp)
                     refreshBlurs()
@@ -1409,8 +1446,9 @@ class MainActivity : Activity() {
         val key = MessageDigest.getInstance("SHA-256").digest(url.toByteArray())
             .joinToString("") { "%02x".format(it) }.take(16)
         val f = File(cacheDir, "img_$key.jpg")
+        val maxDim = thumbMaxDim()
         if (f.isFile) {
-            BitmapFactory.decodeFile(f.absolutePath)?.let { return it }
+            decodeSampledFile(f.absolutePath, maxDim)?.let { return it }
         }
         return try {
             val c = URL(url).openConnection() as HttpURLConnection
@@ -1419,7 +1457,7 @@ class MainActivity : Activity() {
             val bytes = c.inputStream.readBytes()
             c.disconnect()
             FileOutputStream(f).use { it.write(bytes) }
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            decodeSampledBytes(bytes, maxDim)
         } catch (_: Exception) {
             null
         }
@@ -1477,6 +1515,8 @@ class MainActivity : Activity() {
         }
         card.addView(toggleRow("Pause on battery saver", "pause_battery", true))
         card.addView(divider())
+        card.addView(toggleRow("Eco frame skip (15 fps cap)", "eco_mode", false))
+        card.addView(divider())
         val fpsRow = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(14), dp(16), dp(16))
@@ -1487,13 +1527,21 @@ class MainActivity : Activity() {
                 typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
                 setPadding(0, 0, 0, dp(10))
             })
-            val cur = prefs.getString("fps_cap", "30") ?: "30"
+            val cur = prefs.getString("fps_cap", "24") ?: "24"
             addView(segmented(listOf("24" to "24", "30" to "30", "60" to "60", "Auto" to "Auto"), cur) {
                 prefs.edit().putString("fps_cap", it).apply()
             })
         }
         card.addView(fpsRow)
         content.addView(card)
+
+        content.addView(sectionLabel("PERFORMANCE"))
+        val perfCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(SURFACE, 16)
+        }
+        perfCard.addView(toggleRow("Low-memory mode", "low_memory_mode", true))
+        content.addView(perfCard)
 
         content.addView(sectionLabel("STORAGE"))
         val sizeText = TextView(this).apply {
@@ -1517,7 +1565,7 @@ class MainActivity : Activity() {
             addView(sizeText)
             setOnClickListener {
                 cacheDir.listFiles()?.forEach { it.delete() }
-                thumbCache.clear()
+                thumbCache.evictAll()
                 sizeText.text = cacheSizeLabel()
                 Toast.makeText(this@MainActivity, "Cache cleared", Toast.LENGTH_SHORT).show()
             }
@@ -1601,8 +1649,22 @@ class MainActivity : Activity() {
         }
     }
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (prefs.getBoolean("low_memory_mode", true) &&
+            (level >= TRIM_MEMORY_UI_HIDDEN || level >= TRIM_MEMORY_RUNNING_LOW)
+        ) {
+            thumbCache.evictAll()
+            if (::headerBlur.isInitialized) headerBlur.release()
+            if (::pillBlur.isInitialized) pillBlur.release()
+        }
+    }
+
     override fun onDestroy() {
         stopHeroVideo()
+        thumbCache.evictAll()
+        if (::headerBlur.isInitialized) headerBlur.release()
+        if (::pillBlur.isInitialized) pillBlur.release()
         io.shutdownNow()
         super.onDestroy()
     }
@@ -2181,12 +2243,16 @@ class MainActivity : Activity() {
             canvas.drawColor(tintColor)
         }
 
-        override fun onDetachedFromWindow() {
+        fun release() {
             cacheBmp?.recycle()
             cacheBmp = null
             cacheCanvas = null
             pixels = null
             scratch = null
+        }
+
+        override fun onDetachedFromWindow() {
+            release()
             super.onDetachedFromWindow()
         }
     }

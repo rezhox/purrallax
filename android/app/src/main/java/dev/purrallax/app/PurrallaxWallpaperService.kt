@@ -236,12 +236,15 @@ class PurrallaxWallpaperService : WallpaperService() {
                 var renderedFirst = false
                 while (singleFrameOnly || running.get()) {
                     if (!singleFrameOnly && renderedFirst && shouldPauseForBattery()) break
-                    val fpsCapStr = prefs.getString("fps_cap", "30") ?: "30"
-                    val fpsCap = if (fpsCapStr == "Auto") 120 else (fpsCapStr.toIntOrNull() ?: 30)
-                    val minFrameNs = 1_000_000_000L / fpsCap.coerceIn(15, 240)
+                    val fpsCapStr = prefs.getString("fps_cap", "24") ?: "24"
+                    val baseCap = if (fpsCapStr == "Auto") 120 else (fpsCapStr.toIntOrNull() ?: 24)
+                    val ecoMode = prefs.getBoolean("eco_mode", false)
+                    val fpsCap = if (ecoMode) minOf(baseCap, 15) else baseCap
+                    val minFrameNs = 1_000_000_000L / fpsCap.coerceIn(12, 240)
+                    val outWaitUs = if (fpsCap <= 30) 25_000L else 6_000L
 
                     if (!inputEos) {
-                        val inIdx = codec.dequeueInputBuffer(10_000)
+                        val inIdx = codec.dequeueInputBuffer(0L)
                         if (inIdx >= 0) {
                             val buf = codec.getInputBuffer(inIdx) ?: continue
                             val sampleSize = extractor.readSampleData(buf, 0)
@@ -255,7 +258,7 @@ class PurrallaxWallpaperService : WallpaperService() {
                         }
                     }
 
-                    val outIdx = codec.dequeueOutputBuffer(info, 10_000)
+                    val outIdx = codec.dequeueOutputBuffer(info, outWaitUs)
                     if (outIdx >= 0) {
                         val isOutEos = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
                         if (singleFrameOnly) {
