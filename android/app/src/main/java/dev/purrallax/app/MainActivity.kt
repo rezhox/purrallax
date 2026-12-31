@@ -2005,12 +2005,12 @@ class MainActivity : Activity() {
         private val dstRect = RectF()
         private val bmpPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
         private var drawing = false
-        private val scale = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) 0.25f else 0.14f
+        private val scale = 0.25f
 
         init {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                // 0.25x downscale * 6px blur = ~24px silky liquid-glass blur (keeps real vivid shapes/colors!)
-                setRenderEffect(RenderEffect.createBlurEffect(6f, 6f, Shader.TileMode.CLAMP))
+                // 0.25x downscale * 10px blur = ~40px silky frosted glass bokeh (no readable ghost text!)
+                setRenderEffect(RenderEffect.createBlurEffect(10f, 10f, Shader.TileMode.CLAMP))
             }
         }
 
@@ -2090,18 +2090,21 @@ class MainActivity : Activity() {
 
             drawing = true
             try {
+                // Draw ScrollView's child directly with explicit -scrollX/-scrollY so software Canvas
+                // always tracks live scroll offset (never freezing at scrollY=0!).
+                val child = (source as? ViewGroup)?.getChildAt(0) ?: source
                 source.getLocationInWindow(srcLoc)
                 getLocationInWindow(myLoc)
-                val dx = (srcLoc[0] - myLoc[0]).toFloat()
-                val dy = (srcLoc[1] - myLoc[1]).toFloat()
+                val dx = (srcLoc[0] - myLoc[0]).toFloat() - source.scrollX + if (child !== source) child.left else 0
+                val dy = (srcLoc[1] - myLoc[1]).toFloat() - source.scrollY + if (child !== source) child.top else 0
                 c.save()
                 c.drawColor(BG)
                 c.scale(scale, scale)
                 c.translate(dx, dy)
-                source.draw(c)
+                child.draw(c)
                 c.restore()
                 if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-                    boxBlurPass(bmp, 4)
+                    boxBlurPass(bmp, 6)
                 }
             } catch (_: Throwable) {
                 c.drawColor(BG)
