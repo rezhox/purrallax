@@ -1,10 +1,15 @@
 package dev.purrallax.app
 
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
+import android.os.BatteryManager
 import android.os.PowerManager
 import android.service.wallpaper.WallpaperService
 import android.view.Surface
@@ -14,7 +19,10 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * Lightweight Android live wallpaper engine.
  * - Decodes video via MediaCodec directly to the WallpaperService Surface (0 JVM copies).
- * - Releases decoder immediately when hidden or (optionally) in Battery Saver mode.
+ * - In Battery Saver (while unplugged), renders a static frame once so the screen is never black,
+ *   then releases the decoder immediately.
+ * - Listens to power-save and charging broadcasts so playback resumes immediately on charge
+ *   or when Battery Saver turns off — no user interaction required.
  * - Hot-swaps media and fps_cap on SharedPreferences change.
  * - Queries shared Blood `purrallax_core` via PurrCoreBridge (JNI).
  */
@@ -23,11 +31,27 @@ class PurrallaxWallpaperService : WallpaperService() {
 
     private inner class VideoEngine : Engine(), SharedPreferences.OnSharedPreferenceChangeListener {
         private val running = AtomicBoolean(false)
+        private val staticRenderRunning = AtomicBoolean(false)
         private var decodeThread: Thread? = null
         private var coreState = PurrCoreBridge.initEngine()
         private var currentUri: String? = null
+        private var renderedUri: String? = null
+        private var receiverRegistered = false
         private val prefs by lazy { getSharedPreferences("purrallax", MODE_PRIVATE) }
         private val powerManager by lazy { getSystemService(POWER_SERVICE) as PowerManager }
+
+        private val powerReceiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                val action = intent?.action ?: return
+                if (
+                    action == PowerManager.ACTION_POWER_SAVE_MODE_CHANGED ||
+                    action == Intent.ACTION_POWER_CONNECTED ||
+                    action == Intent.ACTION_POWER_DISCONNECTED
+                ) {
+                    applyPlaybackState()
+                }
+            }
+        }
 
         private fun selectedVideoUri(): Uri? {
             val raw = prefs.getString("applied_uri", null)?.takeIf { it.isNotBlank() }
@@ -36,37 +60,69 @@ class PurrallaxWallpaperService : WallpaperService() {
             return Uri.parse(raw)
         }
 
+        private fun isCharging(): Boolean {
+            val sticky = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) ?: return false
+            val plugged = sticky.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0)
+            val status = sticky.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+            return plugged != 0 ||
+                status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                status == BatteryManager.BATTERY_STATUS_FULL
+        }
+
         private fun shouldPauseForBattery(): Boolean {
-            return prefs.getBoolean("pause_battery", true) && powerManager.isPowerSaveMode
+            return prefs.getBoolean("pause_battery", true) &&
+                powerManager.isPowerSaveMode &&
+                !isCharging()
+        }
+
+        private fun applyPlaybackState() {
+            val uri = selectedVideoUri() ?: run {
+                stopPlayback()
+                return
+            }
+            if (!isVisible) {
+                stopPlayback()
+                return
+            }
+            if (shouldPauseForBattery()) {
+                stopPlayback()
+                if (renderedUri != uri.toString()) {
+                    renderSingleStaticFrame(uri)
+                }
+            } else {
+                startPlaybackIfReady()
+            }
         }
 
         override fun onCreate(surfaceHolder: SurfaceHolder) {
             super.onCreate(surfaceHolder)
             prefs.registerOnSharedPreferenceChangeListener(this)
+            val filter = IntentFilter().apply {
+                addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
+                addAction(Intent.ACTION_POWER_CONNECTED)
+                addAction(Intent.ACTION_POWER_DISCONNECTED)
+            }
+            registerReceiver(powerReceiver, filter)
+            receiverRegistered = true
         }
 
         override fun onSharedPreferenceChanged(sp: SharedPreferences?, key: String?) {
             if (key == "applied_uri" || key == "video_uri") {
                 val next = selectedVideoUri()?.toString()
-                if (next != currentUri) {
+                if (next != currentUri || next != renderedUri) {
+                    renderedUri = null
                     stopPlayback()
-                    if (isVisible && !shouldPauseForBattery()) {
-                        startPlaybackIfReady()
-                    }
+                    applyPlaybackState()
                 }
             } else if (key == "pause_battery") {
-                if (shouldPauseForBattery()) {
-                    stopPlayback()
-                } else if (isVisible) {
-                    startPlaybackIfReady()
-                }
+                applyPlaybackState()
             }
         }
 
         override fun onVisibilityChanged(visible: Boolean) {
             coreState = PurrCoreBridge.stepEngine(coreState, SIGNAL_OCCLUDED, if (visible) 0L else 1L)
-            if (visible && !shouldPauseForBattery()) {
-                startPlaybackIfReady()
+            if (visible) {
+                applyPlaybackState()
             } else {
                 stopPlayback()
             }
@@ -74,15 +130,26 @@ class PurrallaxWallpaperService : WallpaperService() {
 
         override fun onSurfaceCreated(holder: SurfaceHolder) {
             super.onSurfaceCreated(holder)
-            if (isVisible && !shouldPauseForBattery()) startPlaybackIfReady()
+            renderedUri = null
+            if (isVisible) {
+                applyPlaybackState()
+            } else {
+                // Pre-warm static frame on brand-new surface so launcher/picker never flashes black
+                selectedVideoUri()?.let { renderSingleStaticFrame(it) }
+            }
         }
 
         override fun onSurfaceDestroyed(holder: SurfaceHolder) {
             stopPlayback()
+            renderedUri = null
             super.onSurfaceDestroyed(holder)
         }
 
         override fun onDestroy() {
+            if (receiverRegistered) {
+                try { unregisterReceiver(powerReceiver) } catch (_: IllegalArgumentException) {}
+                receiverRegistered = false
+            }
             prefs.unregisterOnSharedPreferenceChangeListener(this)
             stopPlayback()
             if (coreState != 0L) {
@@ -99,8 +166,20 @@ class PurrallaxWallpaperService : WallpaperService() {
             currentUri = uri.toString()
 
             decodeThread = Thread({
-                decodeLoop(uri, surface)
+                decodeLoop(uri, surface, singleFrameOnly = false)
             }, "purrallax-codec").apply { start() }
+        }
+
+        private fun renderSingleStaticFrame(uri: Uri) {
+            val surface = surfaceHolder?.surface ?: return
+            if (!surface.isValid || running.get() || staticRenderRunning.getAndSet(true)) return
+            Thread({
+                try {
+                    decodeLoop(uri, surface, singleFrameOnly = true)
+                } finally {
+                    staticRenderRunning.set(false)
+                }
+            }, "purrallax-poster").start()
         }
 
         private fun stopPlayback() {
@@ -110,7 +189,7 @@ class PurrallaxWallpaperService : WallpaperService() {
             currentUri = null
         }
 
-        private fun decodeLoop(uri: Uri, surface: Surface) {
+        private fun decodeLoop(uri: Uri, surface: Surface, singleFrameOnly: Boolean) {
             val extractor = MediaExtractor()
             var codec: MediaCodec? = null
             try {
@@ -137,42 +216,66 @@ class PurrallaxWallpaperService : WallpaperService() {
                 val info = MediaCodec.BufferInfo()
                 var lastRenderNs = 0L
                 var startNs = System.nanoTime()
-                while (running.get()) {
-                    if (shouldPauseForBattery()) break
+                var sawEos = false
+                var renderedFirst = false
+                while (singleFrameOnly || running.get()) {
+                    if (!singleFrameOnly && renderedFirst && shouldPauseForBattery()) break
                     val fpsCapStr = prefs.getString("fps_cap", "30") ?: "30"
                     val fpsCap = if (fpsCapStr == "Auto") 120 else (fpsCapStr.toIntOrNull() ?: 30)
                     val minFrameNs = 1_000_000_000L / fpsCap.coerceIn(15, 240)
 
-                    val inIdx = codec.dequeueInputBuffer(10_000)
-                    if (inIdx >= 0) {
-                        val buf = codec.getInputBuffer(inIdx) ?: continue
-                        val sampleSize = extractor.readSampleData(buf, 0)
-                        if (sampleSize < 0) {
-                            extractor.seekTo(0, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
-                            startNs = System.nanoTime()
-                            codec.queueInputBuffer(inIdx, 0, 0, 0, 0)
-                        } else {
-                            codec.queueInputBuffer(inIdx, 0, sampleSize, extractor.sampleTime, 0)
-                            extractor.advance()
+                    if (!sawEos) {
+                        val inIdx = codec.dequeueInputBuffer(10_000)
+                        if (inIdx >= 0) {
+                            val buf = codec.getInputBuffer(inIdx) ?: continue
+                            val sampleSize = extractor.readSampleData(buf, 0)
+                            if (sampleSize < 0) {
+                                if (singleFrameOnly) {
+                                    codec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                    sawEos = true
+                                } else {
+                                    extractor.seekTo(0, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                                    startNs = System.nanoTime()
+                                    codec.queueInputBuffer(inIdx, 0, 0, 0, 0)
+                                }
+                            } else {
+                                codec.queueInputBuffer(inIdx, 0, sampleSize, extractor.sampleTime, 0)
+                                extractor.advance()
+                            }
                         }
                     }
 
                     val outIdx = codec.dequeueOutputBuffer(info, 10_000)
                     if (outIdx >= 0) {
+                        if (singleFrameOnly) {
+                            if (surface.isValid) {
+                                codec.releaseOutputBuffer(outIdx, true)
+                                renderedUri = uri.toString()
+                                renderedFirst = true
+                            } else {
+                                codec.releaseOutputBuffer(outIdx, false)
+                            }
+                            break
+                        }
                         val targetNs = startNs + info.presentationTimeUs * 1_000L
                         val sleepMs = (targetNs - System.nanoTime()) / 1_000_000L
                         if (sleepMs > 1) Thread.sleep(sleepMs)
                         val nowNs = System.nanoTime()
                         val render = (lastRenderNs == 0L) || (nowNs - lastRenderNs >= minFrameNs - 1_500_000L)
                         codec.releaseOutputBuffer(outIdx, render)
-                        if (render) lastRenderNs = nowNs
+                        if (render) {
+                            lastRenderNs = nowNs
+                            renderedUri = uri.toString()
+                            renderedFirst = true
+                        }
                     }
                 }
+            } catch (_: Throwable) {
             } finally {
                 try { codec?.stop() } catch (_: Throwable) {}
                 try { codec?.release() } catch (_: Throwable) {}
                 extractor.release()
-                running.set(false)
+                if (!singleFrameOnly) running.set(false)
             }
         }
     }

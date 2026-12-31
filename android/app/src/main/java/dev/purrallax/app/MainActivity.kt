@@ -39,7 +39,7 @@ import android.view.Window
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.animation.DecelerateInterpolator
-import android.view.animation.OvershootInterpolator
+import android.view.animation.PathInterpolator
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -126,7 +126,7 @@ class MainActivity : Activity() {
 
         // Top editorial header with scroll-triggered real frosted blur
         headerContainer = FrameLayout(this)
-        headerBlur = FrostedBlurView(this, scroll, Color.parseColor("#BA111113")).apply {
+        headerBlur = FrostedBlurView(this, scroll, Color.parseColor("#9C111114")).apply {
             alpha = 0f
         }
         headerContainer.addView(headerBlur, FrameLayout.LayoutParams(MATCH, MATCH))
@@ -174,7 +174,7 @@ class MainActivity : Activity() {
         headerContainer.addView(headerDivider, FrameLayout.LayoutParams(MATCH, 1, Gravity.BOTTOM))
         root.addView(headerContainer, FrameLayout.LayoutParams(MATCH, WRAP, Gravity.TOP))
 
-        // Floating frosted liquid-glass pill navbar (centered, compact, refined hairline)
+        // Floating flat frosted pill navbar (zero 3D gradient, clipped bubble strictly inside)
         pillWrapper = FrameLayout(this).apply {
             clipToOutline = true
             outlineProvider = object : ViewOutlineProvider() {
@@ -182,33 +182,34 @@ class MainActivity : Activity() {
                     outline.setRoundRect(0, 0, view.width, view.height, view.height / 2f)
                 }
             }
-            elevation = dp(14).toFloat()
+            elevation = dp(10).toFloat()
         }
-        pillBlur = FrostedBlurView(this, scroll, Color.parseColor("#C218181B"))
+        pillBlur = FrostedBlurView(this, scroll, Color.parseColor("#9C1A1A1E"))
         pillWrapper.addView(pillBlur, FrameLayout.LayoutParams(MATCH, MATCH))
 
-        // Ultra-subtle specular glass rim (no thick boxy outline)
+        // Flat uniform hairline border (no vertical gradient / 3D sheen)
         pillWrapper.addView(View(this).apply {
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(Color.parseColor("#16FFFFFF"), Color.parseColor("#04FFFFFF"), Color.parseColor("#14000000")),
-            ).apply {
+            background = GradientDrawable().apply {
+                setColor(Color.TRANSPARENT)
                 cornerRadius = dp(999).toFloat()
-                setStroke(1.coerceAtLeast((resources.displayMetrics.density * 0.75f).toInt()), Color.parseColor("#24FFFFFF"))
+                setStroke(1, Color.parseColor("#1FFFFFFF"))
             }
         }, FrameLayout.LayoutParams(MATCH, MATCH))
 
         val pillContent = FrameLayout(this).apply {
-            setPadding(dp(5), dp(5), dp(5), dp(5))
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            clipToOutline = true
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, view.height / 2f)
+                }
+            }
         }
-        // Sliding liquid-glass bubble indicator
+        // Flat translucent bubble indicator (strictly inside pill bounds, zero bevel)
         pillBubble = View(this).apply {
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(Color.parseColor("#2BFFFFFF"), Color.parseColor("#18FFFFFF")),
-            ).apply {
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#24FFFFFF"))
                 cornerRadius = dp(999).toFloat()
-                setStroke(1.coerceAtLeast((resources.displayMetrics.density * 0.6f).toInt()), Color.parseColor("#2EFFFFFF"))
             }
             visibility = View.INVISIBLE
         }
@@ -364,23 +365,12 @@ class MainActivity : Activity() {
             } else {
                 pillBubble.animate().cancel()
                 val startX = pillBubble.translationX
-                pillBubble.animate()
-                    .scaleX(1.07f)
-                    .scaleY(0.93f)
-                    .setDuration(130L)
-                    .setInterpolator(DecelerateInterpolator())
-                    .withEndAction {
-                        pillBubble.animate()
-                            .scaleX(1f)
-                            .scaleY(1f)
-                            .setDuration(185L)
-                            .setInterpolator(OvershootInterpolator(1.25f))
-                            .start()
-                    }
-                    .start()
+                pillBubble.scaleX = 1f
+                pillBubble.scaleY = 1f
+                // Subtle, damped slide that never overshoots outside the pill navbar
                 ValueAnimator.ofFloat(startX, targetX).apply {
-                    duration = 290L
-                    interpolator = OvershootInterpolator(0.92f)
+                    duration = 210L
+                    interpolator = PathInterpolator(0.22f, 1f, 0.36f, 1f)
                     addUpdateListener { pillBubble.translationX = it.animatedValue as Float }
                     start()
                 }
@@ -974,12 +964,7 @@ class MainActivity : Activity() {
 
         if (mobileItems.isNotEmpty()) {
             if (showHeaders) holder.addView(sectionLabel("MOBILE"))
-            if (mobileItems.size == 1) {
-                // Featured split hero card eliminates dead empty right half when only 1 portrait item exists
-                holder.addView(buildFeaturedPortraitCard(mobileItems.first(), upvoted))
-            } else {
-                addCommGrid(holder, mobileItems, upvoted, portrait = true)
-            }
+            addCommGrid(holder, mobileItems, upvoted, portrait = true)
         }
         if (desktopItems.isNotEmpty()) {
             if (showHeaders) holder.addView(sectionLabel("DESKTOP"))
@@ -1000,87 +985,6 @@ class MainActivity : Activity() {
             }
             holder.addView(r)
         }
-    }
-
-    private fun buildFeaturedPortraitCard(item: CommunityWallpaper, upvoted: Set<String>): View {
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = rounded(SURFACE, 18)
-            setPadding(dp(10), dp(10), dp(14), dp(10))
-            layoutParams = LinearLayout.LayoutParams(MATCH, WRAP).apply { bottomMargin = dp(16) }
-            attachPressScale(this)
-            setOnClickListener { showCommunityPreviewDialog(item) }
-        }
-
-        val frame = FrameLayout(this).apply {
-            background = rounded(CARD, 12)
-            clipToOutline = true
-            outlineProvider = roundRectProvider(12f)
-        }
-        val img = ImageView(this).apply {
-            scaleType = ImageView.ScaleType.CENTER_CROP
-            layoutParams = FrameLayout.LayoutParams(MATCH, MATCH)
-        }
-        frame.addView(img)
-        item.thumbUrl?.let { fetchBitmap(it, img) }
-        card.addView(frame, LinearLayout.LayoutParams(dp(122), dp(216)).apply { rightMargin = dp(14) })
-
-        val info = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, WRAP, 1f)
-
-            addView(TextView(this@MainActivity).apply {
-                text = "FEATURED MOBILE"
-                textSize = 10f
-                letterSpacing = 0.08f
-                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                setTextColor(MUTED_DIM)
-                setPadding(0, 0, 0, dp(6))
-            })
-            addView(TextView(this@MainActivity).apply {
-                text = item.title
-                textSize = 17f
-                letterSpacing = -0.02f
-                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                setTextColor(WHITE)
-                maxLines = 2
-                ellipsize = TextUtils.TruncateAt.END
-            })
-            val res = item.resLabel()
-            addView(TextView(this@MainActivity).apply {
-                text = "@${item.author}" + if (res.isNotEmpty()) "\n$res" else ""
-                textSize = 12f
-                lineSpacingExtra(dp(3).toFloat())
-                setTextColor(MUTED)
-                setPadding(0, dp(4), 0, dp(16))
-            })
-
-            val dlDone = isDownloaded(item)
-            val dlBusy = downloadingIds.contains(item.id)
-            val dlLabel = when {
-                dlBusy -> "Saving…"
-                dlDone -> "Downloaded"
-                else -> "Download"
-            }
-            addView(primaryButton(dlLabel, 0f, heightDp = 38, enabled = !dlDone && !dlBusy) {
-                downloadItem(item)
-            })
-
-            val votes = item.upvotes + if (upvoted.contains(item.id)) 1 else 0
-            val isUp = upvoted.contains(item.id)
-            addView(LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                setPadding(0, dp(10), 0, 0)
-                addView(upvotePill(votes, isUp) { toggleUpvote(item.id) })
-                addView(View(this@MainActivity).apply { layoutParams = LinearLayout.LayoutParams(dp(8), 1) })
-                addView(softButton("Preview", 0f, heightDp = 30, textSizeSp = 11.5f, horizontalPadDp = 12) {
-                    showCommunityPreviewDialog(item)
-                })
-            })
-        }
-        card.addView(info)
-        return card
     }
 
     private fun buildCommCard(item: CommunityWallpaper, upvoted: Set<String>, portrait: Boolean): View {
@@ -1831,21 +1735,77 @@ class MainActivity : Activity() {
     ) : View(context) {
         private var cacheBmp: Bitmap? = null
         private var cacheCanvas: Canvas? = null
+        private var pixels: IntArray? = null
+        private var scratch: IntArray? = null
         private val srcLoc = IntArray(2)
         private val myLoc = IntArray(2)
         private val dstRect = RectF()
-        private val bmpPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+        private val bmpPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
         private var drawing = false
-        private val scale = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) 0.16f else 0.08f
+        private val scale = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) 0.14f else 0.10f
 
         init {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                setRenderEffect(RenderEffect.createBlurEffect(10f, 10f, Shader.TileMode.CLAMP))
+                setRenderEffect(RenderEffect.createBlurEffect(14f, 14f, Shader.TileMode.CLAMP))
             }
         }
 
         fun refresh() {
             if (alpha > 0.01f && width > 0 && height > 0) invalidate()
+        }
+
+        private fun boxBlurPass(bmp: Bitmap, radius: Int) {
+            val w = bmp.width
+            val h = bmp.height
+            val n = w * h
+            if (pixels == null || pixels!!.size != n) {
+                pixels = IntArray(n)
+                scratch = IntArray(n)
+            }
+            val src = pixels!!
+            val tmp = scratch!!
+            bmp.getPixels(src, 0, w, 0, 0, w, h)
+            val div = radius * 2 + 1
+            for (pass in 0..1) {
+                // Horizontal pass
+                for (y in 0 until h) {
+                    val row = y * w
+                    var sr = 0; var sg = 0; var sb = 0
+                    for (dx in -radius..radius) {
+                        val px = src[row + dx.coerceIn(0, w - 1)]
+                        sr += (px shr 16) and 0xFF
+                        sg += (px shr 8) and 0xFF
+                        sb += px and 0xFF
+                    }
+                    for (x in 0 until w) {
+                        tmp[row + x] = (0xFF shl 24) or ((sr / div) shl 16) or ((sg / div) shl 8) or (sb / div)
+                        val oldPx = src[row + (x - radius).coerceIn(0, w - 1)]
+                        val newPx = src[row + (x + radius + 1).coerceIn(0, w - 1)]
+                        sr += ((newPx shr 16) and 0xFF) - ((oldPx shr 16) and 0xFF)
+                        sg += ((newPx shr 8) and 0xFF) - ((oldPx shr 8) and 0xFF)
+                        sb += (newPx and 0xFF) - (oldPx and 0xFF)
+                    }
+                }
+                // Vertical pass
+                for (x in 0 until w) {
+                    var sr = 0; var sg = 0; var sb = 0
+                    for (dy in -radius..radius) {
+                        val px = tmp[dy.coerceIn(0, h - 1) * w + x]
+                        sr += (px shr 16) and 0xFF
+                        sg += (px shr 8) and 0xFF
+                        sb += px and 0xFF
+                    }
+                    for (y in 0 until h) {
+                        src[y * w + x] = (0xFF shl 24) or ((sr / div) shl 16) or ((sg / div) shl 8) or (sb / div)
+                        val oldPx = tmp[(y - radius).coerceIn(0, h - 1) * w + x]
+                        val newPx = tmp[(y + radius + 1).coerceIn(0, h - 1) * w + x]
+                        sr += ((newPx shr 16) and 0xFF) - ((oldPx shr 16) and 0xFF)
+                        sg += ((newPx shr 8) and 0xFF) - ((oldPx shr 8) and 0xFF)
+                        sb += (newPx and 0xFF) - (oldPx and 0xFF)
+                    }
+                }
+            }
+            bmp.setPixels(src, 0, w, 0, 0, w, h)
         }
 
         override fun onDraw(canvas: Canvas) {
@@ -1876,6 +1836,9 @@ class MainActivity : Activity() {
                 c.translate(dx, dy)
                 source.draw(c)
                 c.restore()
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+                    boxBlurPass(bmp, 4)
+                }
             } catch (_: Throwable) {
                 c.drawColor(BG)
             } finally {
@@ -1891,6 +1854,8 @@ class MainActivity : Activity() {
             cacheBmp?.recycle()
             cacheBmp = null
             cacheCanvas = null
+            pixels = null
+            scratch = null
             super.onDetachedFromWindow()
         }
     }
