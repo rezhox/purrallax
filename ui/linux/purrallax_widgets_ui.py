@@ -11,7 +11,11 @@ import re
 import shutil
 import socket
 import subprocess
+import tempfile
 import threading
+import urllib.error
+import urllib.parse
+import urllib.request
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -26,10 +30,17 @@ from gi.repository import Gio, GLib, Gtk, Pango
 CONFIG_PATH = Path.home() / ".config" / "purrallax" / "widgets.conf"
 META_OVERRIDES_PATH = Path.home() / ".config" / "purrallax" / "widgets_meta.json"
 PREVIEW_CACHE_DIR = Path.home() / ".cache" / "purrallax" / "widget_previews"
+COMMUNITY_WIDGET_CACHE_DIR = Path.home() / ".cache" / "purrallax" / "widget_community"
+COMMUNITY_INSTALLED_PATH = Path.home() / ".local" / "share" / "purrallax" / "widgets" / "community_installed.json"
 USER_SKINS_DIR = Path.home() / ".local" / "share" / "purrallax" / "widgets" / "skins"
 USER_FONTS_DIR = Path.home() / ".local" / "share" / "fonts"
 SYS_SKINS_DIR = Path("/usr/share/purrallax/widgets/skins")
 REPO_SKINS_DIR = Path(__file__).resolve().parent.parent.parent / "widgets" / "skins"
+
+DEFAULT_COMMUNITY_WIDGETS_URL = "https://raw.githubusercontent.com/rezhox/purrallax-wallpapers/main/widgets/index.json"
+COMMUNITY_WIDGET_UPLOAD_URL = "https://github.com/rezhox/purrallax-wallpapers/issues/new?template=submit-widget.yml"
+MAX_WIDGET_PACK_BYTES = 25 * 1024 * 1024
+MAX_WIDGET_PREV_BYTES = 5 * 1024 * 1024
 
 ANCHORS = [
     ("top_left", "Top Left"),
@@ -335,6 +346,16 @@ class WidgetsManager:
         self._preview_worker_started = False
         self._sel_aspect = 1.0  # scale_y_pct / scale_x_pct for drift-free uniform scaling
         self.selected_id: str | None = None
+        self._active_view = "installed"
+        self._comm_items: list[dict] = []
+        self._comm_query = ""
+        self._comm_loading = False
+        self._comm_loaded_once = False
+        self._comm_selected_id: str | None = None
+        self._comm_card_refs: dict[str, Gtk.Box] = {}
+        self._comm_thumb_refs: dict[str, Gtk.Picture] = {}
+        self._comm_installing: set[str] = set()
+        self._comm_preview_inflight: set[str] = set()
         self._suppress_sync = False
         self._page = self._build_page()
         self.refresh()
@@ -466,26 +487,70 @@ class WidgetsManager:
         self.edit_switch_btn.set_valign(Gtk.Align.CENTER)
         self.edit_switch_btn.set_tooltip_text("Drag widgets directly on your desktop (16px snap)")
         self.edit_switch_btn.connect("toggled", self._on_edit_toggled)
-        hdr.append(self.edit_switch_btn)
+
+        seg = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        seg.add_css_class("purr-seg")
+        seg.set_valign(Gtk.Align.CENTER)
+        self._tab_inst_btn = Gtk.Button(label="Installed")
+        self._tab_inst_btn.add_css_class("purr-seg-btn")
+        self._tab_inst_btn.add_css_class("active")
+        self._tab_inst_btn.connect("clicked", lambda _b: self._switch_view("installed"))
+        self._tab_comm_btn = Gtk.Button(label="Community")
+        self._tab_comm_btn.add_css_class("purr-seg-btn")
+        self._tab_comm_btn.connect("clicked", lambda _b: self._switch_view("community"))
+        seg.append(self._tab_inst_btn)
+        seg.append(self._tab_comm_btn)
+        hdr.append(seg)
+
+        # Installed actions
+        self._inst_actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self._inst_actions.set_valign(Gtk.Align.CENTER)
+        self._inst_actions.append(self.edit_switch_btn)
 
         imp_btn = Gtk.Button(label="Import Skin")
         imp_btn.add_css_class("purr-primary")
         imp_btn.set_valign(Gtk.Align.CENTER)
         imp_btn.set_tooltip_text("One-click import for Rainmeter .rmskin packs or single .ini files")
         imp_btn.connect("clicked", self._on_import_skin)
-        hdr.append(imp_btn)
+        self._inst_actions.append(imp_btn)
 
         folder_btn = Gtk.Button(label="Folder")
         folder_btn.add_css_class("purr-secondary")
         folder_btn.set_valign(Gtk.Align.CENTER)
         folder_btn.connect("clicked", self._on_open_folder)
-        hdr.append(folder_btn)
+        self._inst_actions.append(folder_btn)
 
         rel_btn = Gtk.Button(label="Reload")
         rel_btn.add_css_class("purr-secondary")
         rel_btn.set_valign(Gtk.Align.CENTER)
         rel_btn.connect("clicked", lambda _b: self._reload_all())
-        hdr.append(rel_btn)
+        self._inst_actions.append(rel_btn)
+        hdr.append(self._inst_actions)
+
+        # Community actions
+        self._comm_actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self._comm_actions.set_valign(Gtk.Align.CENTER)
+        self._comm_actions.set_visible(False)
+
+        self._comm_search_entry = Gtk.Entry(placeholder_text="Search widgets")
+        self._comm_search_entry.add_css_class("purr-input")
+        self._comm_search_entry.set_size_request(160, -1)
+        self._comm_search_entry.connect("changed", self._on_comm_search)
+        self._comm_actions.append(self._comm_search_entry)
+
+        sub_btn = Gtk.Button(label="Submit")
+        sub_btn.add_css_class("purr-primary")
+        sub_btn.set_valign(Gtk.Align.CENTER)
+        sub_btn.set_tooltip_text("Submit a Rainmeter widget (.rmskin or .ini) to the community catalog")
+        sub_btn.connect("clicked", self._on_submit_community_widget)
+        self._comm_actions.append(sub_btn)
+
+        comm_ref_btn = Gtk.Button(label="Refresh")
+        comm_ref_btn.add_css_class("purr-secondary")
+        comm_ref_btn.set_valign(Gtk.Align.CENTER)
+        comm_ref_btn.connect("clicked", lambda _b: self.refresh_community(force=True))
+        self._comm_actions.append(comm_ref_btn)
+        hdr.append(self._comm_actions)
 
         center.append(hdr)
 
@@ -498,21 +563,48 @@ class WidgetsManager:
         note.add_css_class("purr-brand-sub")
         center.append(note)
 
-        # Clean scrolled skin list
+        # View stack: Installed vs Community
+        self._view_stack = Gtk.Stack()
+        self._view_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self._view_stack.set_transition_duration(150)
+        self._view_stack.set_vexpand(True)
+        self._view_stack.set_hexpand(True)
+
         scroll = Gtk.ScrolledWindow()
         scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         scroll.set_vexpand(True)
         self.list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         scroll.set_child(self.list_box)
-        center.append(scroll)
+        self._view_stack.add_named(scroll, "installed")
+
+        comm_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self._comm_status = Gtk.Label(label="", xalign=0, wrap=True)
+        self._comm_status.add_css_class("purr-muted")
+        comm_col.append(self._comm_status)
+
+        comm_scroll = Gtk.ScrolledWindow()
+        comm_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        comm_scroll.set_vexpand(True)
+        self._comm_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        comm_scroll.set_child(self._comm_box)
+        comm_col.append(comm_scroll)
+        self._view_stack.add_named(comm_col, "community")
+
+        self._view_stack.set_visible_child_name("installed")
+        center.append(self._view_stack)
 
         root.append(center)
 
-        # Right inspector panel
-        insp = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        # Right inspector panel (switches cleanly between Installed and Community)
+        insp = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         insp.set_size_request(300, -1)
         insp.set_hexpand(False)
         insp.add_css_class("purr-inspector")
+
+        self._insp_stack = Gtk.Stack()
+        self._insp_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self._insp_stack.set_transition_duration(140)
+        self._insp_stack.set_vexpand(True)
 
         in_scroll = Gtk.ScrolledWindow()
         in_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
@@ -523,7 +615,10 @@ class WidgetsManager:
         in_pad.set_margin_start(18)
         in_pad.set_margin_end(18)
         in_scroll.set_child(in_pad)
-        insp.append(in_scroll)
+        self._insp_stack.add_named(in_scroll, "installed")
+        self._insp_stack.add_named(self._build_community_inspector(), "community")
+        self._insp_stack.set_visible_child_name("installed")
+        insp.append(self._insp_stack)
 
         self.insp_name = Gtk.Label(label="Select a widget", xalign=0, wrap=True)
         self.insp_name.add_css_class("purr-brand")
@@ -1230,3 +1325,484 @@ class WidgetsManager:
             self.toast(f"Imported {src.name}")
 
         dlg.open(self.win, None, on_done)
+
+    # ------------------------------------------------------------------
+    # Community Widgets (GitHub static catalog + safe .rmskin/.ini install)
+    # ------------------------------------------------------------------
+    def _community_widgets_url(self) -> str:
+        override = os.environ.get("PURR_COMMUNITY_WIDGETS_URL", "").strip()
+        if override:
+            return override
+        base = os.environ.get("PURR_COMMUNITY_URL", "").strip()
+        if base.endswith("/index.json"):
+            return base[:-len("/index.json")] + "/widgets/index.json"
+        return DEFAULT_COMMUNITY_WIDGETS_URL
+
+    def _safe_https(self, url: str | None) -> bool:
+        if not url:
+            return False
+        p = urllib.parse.urlparse(url)
+        return p.scheme == "https" and bool(p.hostname)
+
+    def _http_get_bytes(self, url: str, max_bytes: int, timeout: float = 12.0) -> bytes:
+        if not self._safe_https(url):
+            raise ValueError("Only HTTPS URLs are allowed")
+        req = urllib.request.Request(url, headers={"User-Agent": "Purrallax-Studio/0.3"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                buf = resp.read(65536)
+                if not buf:
+                    break
+                total += len(buf)
+                if total > max_bytes:
+                    raise ValueError("Download exceeds allowed size limit")
+                chunks.append(buf)
+            return b"".join(chunks)
+
+    def _load_comm_installed(self) -> dict[str, dict]:
+        if not COMMUNITY_INSTALLED_PATH.is_file():
+            return {}
+        try:
+            data = json.loads(COMMUNITY_INSTALLED_PATH.read_text("utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    def _save_comm_installed(self, data: dict[str, dict]) -> None:
+        COMMUNITY_INSTALLED_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp = COMMUNITY_INSTALLED_PATH.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data, indent=2) + "\n", "utf-8")
+        tmp.replace(COMMUNITY_INSTALLED_PATH)
+
+    def _matched_local_wid(self, item: dict) -> str | None:
+        cid = str(item.get("id") or "")
+        inst_map = self._load_comm_installed()
+        rec = inst_map.get(cid)
+        if isinstance(rec, dict):
+            wid = str(rec.get("wid") or "")
+            if wid in self.rows:
+                return wid
+        # Match built-in/existing skins by pack + name so Purrallax defaults show as Installed
+        name = str(item.get("name") or "").strip().lower()
+        pack = str(item.get("pack") or "").strip().lower()
+        for wid, row in self.rows.items():
+            r_name = str(row.meta.get("default_name") or row.meta.get("name") or "").strip().lower()
+            r_pack = str(row.meta.get("default_group") or row.group or "").strip().lower()
+            if name and r_name == name and (not pack or r_pack == pack):
+                return wid
+        return None
+
+    def _switch_view(self, view: str) -> None:
+        self._active_view = view
+        is_comm = view == "community"
+        if is_comm:
+            self._tab_inst_btn.remove_css_class("active")
+            self._tab_comm_btn.add_css_class("active")
+        else:
+            self._tab_comm_btn.remove_css_class("active")
+            self._tab_inst_btn.add_css_class("active")
+        self._inst_actions.set_visible(not is_comm)
+        self._comm_actions.set_visible(is_comm)
+        self._view_stack.set_visible_child_name(view)
+        self._insp_stack.set_visible_child_name(view)
+        if is_comm:
+            if not self._comm_loaded_once:
+                self.refresh_community(force=False)
+            else:
+                self._rebuild_community_grid()
+                self._sync_community_inspector()
+
+    def _build_community_inspector(self) -> Gtk.Widget:
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_vexpand(True)
+        pad = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        pad.set_margin_top(20)
+        pad.set_margin_bottom(20)
+        pad.set_margin_start(18)
+        pad.set_margin_end(18)
+        scroll.set_child(pad)
+
+        self._ci_name = Gtk.Label(label="Select a widget", xalign=0, wrap=True)
+        self._ci_name.add_css_class("purr-brand")
+        pad.append(self._ci_name)
+
+        prev_frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        prev_frame.add_css_class("purr-checker")
+        prev_frame.set_size_request(-1, 140)
+        prev_frame.set_overflow(Gtk.Overflow.HIDDEN)
+        self._ci_preview = Gtk.Picture()
+        self._ci_preview.set_content_fit(Gtk.ContentFit.CONTAIN)
+        self._ci_preview.set_can_shrink(True)
+        self._ci_preview.set_hexpand(True)
+        self._ci_preview.set_vexpand(True)
+        self._ci_preview.set_margin_top(10)
+        self._ci_preview.set_margin_bottom(10)
+        self._ci_preview.set_margin_start(10)
+        self._ci_preview.set_margin_end(10)
+        prev_frame.append(self._ci_preview)
+        pad.append(prev_frame)
+
+        self._ci_desc = Gtk.Label(label="", xalign=0, wrap=True)
+        self._ci_desc.add_css_class("purr-muted")
+        pad.append(self._ci_desc)
+
+        self._ci_meta = Gtk.Label(label="", xalign=0, wrap=True)
+        self._ci_meta.add_css_class("purr-brand-sub")
+        pad.append(self._ci_meta)
+
+        self._ci_action_btn = Gtk.Button(label="Install")
+        self._ci_action_btn.add_css_class("purr-primary")
+        self._ci_action_btn.connect("clicked", self._on_ci_action)
+        pad.append(self._ci_action_btn)
+
+        self._ci_open_btn = Gtk.Button(label="Configure in Installed")
+        self._ci_open_btn.add_css_class("purr-secondary")
+        self._ci_open_btn.set_visible(False)
+        self._ci_open_btn.connect("clicked", self._on_ci_configure)
+        pad.append(self._ci_open_btn)
+
+        return scroll
+
+    def _on_submit_community_widget(self, _btn) -> None:
+        try:
+            Gio.AppInfo.launch_default_for_uri(COMMUNITY_WIDGET_UPLOAD_URL, None)
+        except GLib.Error:
+            self.toast(COMMUNITY_WIDGET_UPLOAD_URL)
+
+    def _on_comm_search(self, entry: Gtk.Entry) -> None:
+        self._comm_query = entry.get_text().strip().lower()
+        self._rebuild_community_grid()
+
+    def refresh_community(self, force: bool = False) -> None:
+        if self._comm_loading:
+            return
+        self._comm_loading = True
+        self._comm_status.set_label("Loading community widgets…")
+        url = self._community_widgets_url()
+
+        def worker() -> None:
+            try:
+                raw = self._http_get_bytes(url, 2 * 1024 * 1024, timeout=10.0)
+                payload = json.loads(raw.decode("utf-8"))
+                items = payload.get("widgets") if isinstance(payload, dict) else []
+                if not isinstance(items, list):
+                    items = []
+                GLib.idle_add(self._on_community_loaded, items, None)
+            except Exception as exc:
+                GLib.idle_add(self._on_community_loaded, [], f"Community widgets unavailable ({exc})")
+
+        threading.Thread(target=worker, daemon=True, name="purr-widget-comm-fetch").start()
+
+    def _on_community_loaded(self, items: list[dict], err: str | None) -> bool:
+        self._comm_loading = False
+        self._comm_loaded_once = True
+        if err:
+            self._comm_items = []
+            self._comm_status.set_label(err)
+        else:
+            self._comm_items = items
+            self._comm_status.set_label(f"{len(items)} community widget{'s' if len(items) != 1 else ''} available")
+            if self._comm_selected_id not in {str(it.get("id") or "") for it in items}:
+                self._comm_selected_id = str(items[0].get("id") or "") if items else None
+        self._rebuild_community_grid()
+        self._sync_community_inspector()
+        return False
+
+    def _comm_preview_cache(self, item: dict) -> Path:
+        cid = re.sub(r"[^A-Za-z0-9._-]+", "_", str(item.get("id") or "widget"))
+        COMMUNITY_WIDGET_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        return COMMUNITY_WIDGET_CACHE_DIR / f"{cid}.png"
+
+    def _request_comm_preview(self, item: dict, target_pic: Gtk.Picture | None = None) -> None:
+        cid = str(item.get("id") or "")
+        url = str(item.get("preview_url") or "")
+        if not cid or not self._safe_https(url):
+            return
+        cache_p = self._comm_preview_cache(item)
+        if cache_p.is_file() and cache_p.stat().st_size > 0:
+            if target_pic is not None:
+                target_pic.set_filename(str(cache_p))
+            return
+        if cid in self._comm_preview_inflight:
+            return
+        self._comm_preview_inflight.add(cid)
+
+        def worker() -> None:
+            try:
+                data = self._http_get_bytes(url, MAX_WIDGET_PREV_BYTES, timeout=10.0)
+                if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+                    return
+                tmp = cache_p.with_suffix(".tmp.png")
+                tmp.write_bytes(data)
+                os.replace(tmp, cache_p)
+                GLib.idle_add(self._on_comm_preview_ready, cid, str(cache_p))
+            except Exception:
+                pass
+            finally:
+                self._comm_preview_inflight.discard(cid)
+
+        threading.Thread(target=worker, daemon=True, name="purr-widget-comm-prev").start()
+
+    def _on_comm_preview_ready(self, cid: str, path_str: str) -> bool:
+        pic = self._comm_thumb_refs.get(cid)
+        if pic is not None:
+            pic.set_filename(path_str)
+        if cid == self._comm_selected_id:
+            self._ci_preview.set_filename(path_str)
+        return False
+
+    def _rebuild_community_grid(self) -> None:
+        self._comm_card_refs.clear()
+        self._comm_thumb_refs.clear()
+        while (ch := self._comm_box.get_first_child()) is not None:
+            self._comm_box.remove(ch)
+
+        q = self._comm_query
+        items = [
+            it for it in self._comm_items
+            if not q or q in f"{it.get('name','')} {it.get('author','')} {it.get('description','')} {it.get('pack','')}".lower()
+        ]
+        if not items:
+            empty = Gtk.Label(
+                label="No community widgets match your search." if q else "No community widgets loaded yet.",
+                xalign=0,
+            )
+            empty.add_css_class("purr-brand-sub")
+            self._comm_box.append(empty)
+            return
+
+        grid = Gtk.FlowBox()
+        grid.set_selection_mode(Gtk.SelectionMode.NONE)
+        grid.set_homogeneous(True)
+        grid.set_row_spacing(12)
+        grid.set_column_spacing(12)
+        grid.set_min_children_per_line(2)
+        grid.set_max_children_per_line(4)
+        grid.set_valign(Gtk.Align.START)
+
+        for it in items:
+            cid = str(it.get("id") or "")
+            local_wid = self._matched_local_wid(it)
+            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+            card.add_css_class("purr-w-grid-card")
+            if cid == self._comm_selected_id:
+                card.add_css_class("selected")
+            card.set_size_request(210, -1)
+
+            hit = Gtk.Button()
+            hit.add_css_class("purr-row-hit")
+            hit.set_hexpand(True)
+            prev_wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            prev_wrap.add_css_class("purr-checker")
+            prev_wrap.set_size_request(-1, 112)
+            prev_wrap.set_margin_top(10)
+            prev_wrap.set_margin_start(10)
+            prev_wrap.set_margin_end(10)
+            prev_wrap.set_overflow(Gtk.Overflow.HIDDEN)
+
+            pic = Gtk.Picture()
+            pic.set_content_fit(Gtk.ContentFit.CONTAIN)
+            pic.set_can_shrink(True)
+            pic.set_hexpand(True)
+            pic.set_vexpand(True)
+            pic.set_margin_top(8)
+            pic.set_margin_bottom(8)
+            pic.set_margin_start(8)
+            pic.set_margin_end(8)
+            prev_wrap.append(pic)
+            hit.set_child(prev_wrap)
+            hit.connect("clicked", lambda _b, k=cid: self._select_comm(k))
+            card.append(hit)
+
+            foot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            foot.set_margin_top(10)
+            foot.set_margin_bottom(10)
+            foot.set_margin_start(12)
+            foot.set_margin_end(12)
+
+            info_hit = Gtk.Button()
+            info_hit.add_css_class("purr-row-hit")
+            info_hit.set_hexpand(True)
+            info_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            name_lbl = Gtk.Label(label=str(it.get("name") or cid), xalign=0)
+            name_lbl.add_css_class("purr-item-title")
+            name_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            sub_lbl = Gtk.Label(
+                label=f"{it.get('author') or 'Community'} · {it.get('license') or 'OSS'} · {it.get('meters') or 0} meters",
+                xalign=0,
+            )
+            sub_lbl.add_css_class("purr-brand-sub")
+            sub_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            info_col.append(name_lbl)
+            info_col.append(sub_lbl)
+            info_hit.set_child(info_col)
+            info_hit.connect("clicked", lambda _b, k=cid: self._select_comm(k))
+            foot.append(info_hit)
+
+            if cid in self._comm_installing:
+                act = Gtk.Button(label="…")
+                act.add_css_class("purr-secondary")
+                act.set_sensitive(False)
+            elif local_wid is not None:
+                act = Gtk.Button(label="Installed")
+                act.add_css_class("purr-secondary")
+                act.connect("clicked", lambda _b, wid=local_wid: self._jump_to_installed(wid))
+            else:
+                act = Gtk.Button(label="Install")
+                act.add_css_class("purr-primary")
+                act.connect("clicked", lambda _b, item=it: self._install_community_widget(item))
+            act.set_valign(Gtk.Align.CENTER)
+            foot.append(act)
+
+            card.append(foot)
+            grid.append(card)
+            self._comm_card_refs[cid] = card
+            self._comm_thumb_refs[cid] = pic
+            self._request_comm_preview(it, pic)
+
+        self._comm_box.append(grid)
+
+    def _select_comm(self, cid: str) -> None:
+        self._comm_selected_id = cid
+        for k, card in self._comm_card_refs.items():
+            if k == cid:
+                card.add_css_class("selected")
+            else:
+                card.remove_css_class("selected")
+        self._sync_community_inspector()
+
+    def _find_comm_item(self, cid: str | None) -> dict | None:
+        if not cid:
+            return None
+        return next((it for it in self._comm_items if str(it.get("id") or "") == cid), None)
+
+    def _sync_community_inspector(self) -> None:
+        it = self._find_comm_item(self._comm_selected_id)
+        if not it:
+            self._ci_name.set_label("Select a widget")
+            self._ci_desc.set_label("Pick a community widget to inspect and install in one click.")
+            self._ci_meta.set_label("")
+            self._ci_preview.set_filename(None)
+            self._ci_action_btn.set_sensitive(False)
+            self._ci_action_btn.set_label("Install")
+            self._ci_open_btn.set_visible(False)
+            return
+
+        cid = str(it.get("id") or "")
+        ver = f" v{it['version']}" if it.get("version") else ""
+        self._ci_name.set_label(f"{it.get('name') or cid}{ver}")
+        self._ci_desc.set_label(str(it.get("description") or ""))
+        size_b = int(it.get("size") or 0)
+        size_lbl = f"{size_b / 1024:.1f} KB" if size_b >= 1024 else f"{size_b} B"
+        sha = str(it.get("sha256") or "")
+        meta_lines = [
+            f"Author: {it.get('author') or 'Community'}",
+            f"License: {it.get('license') or 'Unknown'}",
+            f"Pack: {it.get('pack') or 'Community'} · {it.get('measures') or 0} measures · {it.get('meters') or 0} meters",
+            f"Size: {size_lbl} · Format: .{it.get('format') or 'rmskin'}",
+        ]
+        if sha:
+            meta_lines.append(f"SHA-256: {sha[:16]}…")
+        self._ci_meta.set_label("\n".join(meta_lines))
+
+        self._ci_preview.set_filename(None)
+        self._request_comm_preview(it, self._ci_preview)
+
+        local_wid = self._matched_local_wid(it)
+        if cid in self._comm_installing:
+            self._ci_action_btn.set_label("Installing…")
+            self._ci_action_btn.set_sensitive(False)
+            self._ci_open_btn.set_visible(False)
+        elif local_wid is not None:
+            is_builtin = not self.rows[local_wid].is_user
+            self._ci_action_btn.set_label("Reinstall" if not is_builtin else "Install Copy")
+            self._ci_action_btn.set_sensitive(True)
+            self._ci_open_btn.set_visible(True)
+        else:
+            self._ci_action_btn.set_label("Install Widget")
+            self._ci_action_btn.set_sensitive(True)
+            self._ci_open_btn.set_visible(False)
+
+    def _on_ci_action(self, _btn) -> None:
+        it = self._find_comm_item(self._comm_selected_id)
+        if it:
+            self._install_community_widget(it)
+
+    def _on_ci_configure(self, _btn) -> None:
+        it = self._find_comm_item(self._comm_selected_id)
+        if not it:
+            return
+        local_wid = self._matched_local_wid(it)
+        if local_wid is not None:
+            self._jump_to_installed(local_wid)
+
+    def _jump_to_installed(self, wid: str) -> None:
+        self.selected_id = wid
+        self._switch_view("installed")
+        self._select(wid)
+
+    def _install_community_widget(self, item: dict) -> None:
+        cid = str(item.get("id") or "")
+        url = str(item.get("download_url") or "")
+        expected_sha = str(item.get("sha256") or "").strip().lower()
+        fmt = str(item.get("format") or "rmskin").lower().lstrip(".")
+        if not cid or not self._safe_https(url) or cid in self._comm_installing:
+            self.toast("Invalid community widget download URL")
+            return
+        self._comm_installing.add(cid)
+        self._rebuild_community_grid()
+        self._sync_community_inspector()
+
+        def worker() -> None:
+            tmp_path: Path | None = None
+            try:
+                data = self._http_get_bytes(url, MAX_WIDGET_PACK_BYTES, timeout=20.0)
+                if expected_sha:
+                    actual_sha = hashlib.sha256(data).hexdigest().lower()
+                    if actual_sha != expected_sha:
+                        raise ValueError("SHA-256 verification failed")
+                suffix = ".rmskin" if fmt in ("rmskin", "zip") else ".ini"
+                fd, tmp_name = tempfile.mkstemp(prefix="purr-w-", suffix=suffix)
+                os.close(fd)
+                tmp_path = Path(tmp_name)
+                tmp_path.write_bytes(data)
+
+                if suffix == ".rmskin":
+                    ok, msg, first_ini = import_rmskin_archive(tmp_path)
+                    if not ok:
+                        raise ValueError(msg)
+                else:
+                    pack = re.sub(r"[^A-Za-z0-9._-]+", "_", str(item.get("pack") or "Community"))
+                    fname = re.sub(r"[^A-Za-z0-9._-]+", "_", str(item.get("filename") or f"{cid}.ini"))
+                    if not fname.lower().endswith(".ini"):
+                        fname += ".ini"
+                    dst_dir = USER_SKINS_DIR / pack
+                    dst_dir.mkdir(parents=True, exist_ok=True)
+                    first_ini = dst_dir / fname
+                    first_ini.write_bytes(data)
+                    msg = f"Installed {item.get('name') or cid}"
+
+                wid = _skin_id(first_ini) if first_ini is not None else ""
+                GLib.idle_add(self._on_comm_install_done, cid, wid, str(first_ini or ""), msg, True)
+            except Exception as exc:
+                GLib.idle_add(self._on_comm_install_done, cid, "", "", f"Install failed: {exc}", False)
+            finally:
+                if tmp_path is not None:
+                    tmp_path.unlink(missing_ok=True)
+
+        threading.Thread(target=worker, daemon=True, name="purr-widget-comm-install").start()
+
+    def _on_comm_install_done(self, cid: str, wid: str, skin_path: str, msg: str, ok: bool) -> bool:
+        self._comm_installing.discard(cid)
+        if ok:
+            inst_map = self._load_comm_installed()
+            inst_map[cid] = {"wid": wid, "skin_path": skin_path}
+            self._save_comm_installed(inst_map)
+            self.refresh()
+        self._rebuild_community_grid()
+        self._sync_community_inspector()
+        self.toast(msg)
+        return False
