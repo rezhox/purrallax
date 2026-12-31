@@ -403,10 +403,24 @@ class MainActivity : Activity() {
                 val startX = pillBubble.translationX
                 pillBubble.scaleX = 1f
                 pillBubble.scaleY = 1f
-                // Subtle, damped slide that never overshoots outside the pill navbar
+                // Subtle SwiftUI-like damped micro-spring (stays strictly inside pill clip bounds)
+                pillBubble.animate()
+                    .scaleX(1.035f)
+                    .scaleY(0.965f)
+                    .setDuration(110L)
+                    .setInterpolator(DecelerateInterpolator())
+                    .withEndAction {
+                        pillBubble.animate()
+                            .scaleX(1f)
+                            .scaleY(1f)
+                            .setDuration(220L)
+                            .setInterpolator(PathInterpolator(0.22f, 1.25f, 0.36f, 1f))
+                            .start()
+                    }
+                    .start()
                 ValueAnimator.ofFloat(startX, targetX).apply {
-                    duration = 210L
-                    interpolator = PathInterpolator(0.22f, 1f, 0.36f, 1f)
+                    duration = 280L
+                    interpolator = PathInterpolator(0.22f, 1.12f, 0.36f, 1f)
                     addUpdateListener { pillBubble.translationX = it.animatedValue as Float }
                     start()
                 }
@@ -728,7 +742,8 @@ class MainActivity : Activity() {
     }
 
     private fun prettyTitle(raw: String): String {
-        return raw.replace(Regex("-[0-9a-f]{8}$"), "")
+        return raw.replace(Regex("[._-][0-9]{3,4}x[0-9]{3,4}$", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("-[0-9a-f]{8}$"), "")
             .replace('-', ' ')
             .replace('_', ' ')
             .split(' ')
@@ -1629,8 +1644,8 @@ class MainActivity : Activity() {
                     } else {
                         v.animate()
                             .translationY(0f)
-                            .setDuration(220L)
-                            .setInterpolator(slideEase)
+                            .setDuration(280L)
+                            .setInterpolator(PathInterpolator(0.22f, 1.12f, 0.36f, 1f))
                             .start()
                         dlg.window?.setDimAmount(baseDim)
                     }
@@ -1656,8 +1671,8 @@ class MainActivity : Activity() {
                     .scaleX(1f)
                     .scaleY(1f)
                     .alpha(1f)
-                    .setDuration(140L)
-                    .setInterpolator(PathInterpolator(0.22f, 1f, 0.36f, 1f))
+                    .setDuration(190L)
+                    .setInterpolator(PathInterpolator(0.22f, 1.25f, 0.36f, 1f))
                     .start()
             }
             false
@@ -1699,8 +1714,8 @@ class MainActivity : Activity() {
                     activePill.translationX = tx
                 } else {
                     ValueAnimator.ofFloat(activePill.translationX, tx).apply {
-                        duration = 200L
-                        interpolator = PathInterpolator(0.22f, 1f, 0.36f, 1f)
+                        duration = 250L
+                        interpolator = PathInterpolator(0.22f, 1.12f, 0.36f, 1f)
                         addUpdateListener { activePill.translationX = it.animatedValue as Float }
                         start()
                     }
