@@ -38,6 +38,7 @@ jobs:
           blood lint || true
           python3 -m py_compile ui/linux/purrallax_ui.py
           node --input-type=module --check < gnome-ext/extension.js
+          node --input-type=module --check < gnome-ext/kawase_blur.js
           clang -O2 -Wall -Wextra -Werror -o /tmp/purrallax-x11 x11/purrallax_x11.c $(pkg-config --cflags --libs x11 xrandr libavformat libavcodec libavutil libswscale)
 
   android-check:

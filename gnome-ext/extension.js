@@ -23,6 +23,7 @@ import { Extension } from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Background from 'resource:///org/gnome/shell/ui/background.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as WorkspaceAnimation from 'resource:///org/gnome/shell/ui/workspaceAnimation.js';
+import { PurrallaxKawaseBlur } from './kawase_blur.js';
 
 const BLUR_EFFECT_NAME = 'purrallax-bar-blur';
 const PANEL_TRANSPARENT_STYLE =
@@ -762,10 +763,6 @@ export default class PurrallaxAnchorExtension extends Extension {
             const ly = (by - py) / scale;
             const lw = bw / scale;
             const lh = bh / scale;
-            rec.bd.set_position(Math.round(lx), Math.round(ly));
-            rec.bd.set_size(Math.round(lw), Math.round(lh));
-            if (rec.bd.get_parent?.() === rec.parent && rec.bd.get_next_sibling?.() !== rec.anchor)
-                rec.parent.set_child_below_sibling(rec.bd, rec.anchor);
             const node = rec.bg.get_theme_node?.();
             let rad = 16;
             if (node) {
@@ -780,9 +777,23 @@ export default class PurrallaxAnchorExtension extends Extension {
             }
             const blur = Boolean(this._dynamicBlur);
             const tint = blur ? 'rgba(18, 18, 26, 0.22)' : 'rgba(16, 16, 22, 0.30)';
-            const wantStyle = `background-color: ${tint}; border-radius: ${rad}px;`;
+            const wantStyle = blur ? 'background-color: transparent;' : `background-color: ${tint}; border-radius: ${rad}px;`;
+            const key = `${Math.round(lx)},${Math.round(ly)},${Math.round(lw)},${Math.round(lh)},${rad},${blur}`;
+            if (rec._lastKey === key) {
+                if (!rec.bd.visible)
+                    rec.bd.visible = true;
+                return;
+            }
+            rec._lastKey = key;
+            rec.bd.set_position(Math.round(lx), Math.round(ly));
+            rec.bd.set_size(Math.round(lw), Math.round(lh));
+            if (rec.bd.get_parent?.() === rec.parent && rec.bd.get_next_sibling?.() !== rec.anchor)
+                rec.parent.set_child_below_sibling(rec.bd, rec.anchor);
             if (rec.bd.get_style?.() !== wantStyle)
                 rec.bd.set_style(wantStyle);
+            const fx = rec.bd.get_effect?.(BLUR_EFFECT_NAME);
+            if (fx && typeof fx.setCornerRadius === 'function')
+                fx.setCornerRadius(rad);
             if (!rec.bd.visible)
                 rec.bd.visible = true;
         } catch (_e) {}
@@ -869,7 +880,7 @@ export default class PurrallaxAnchorExtension extends Extension {
             });
             this._dockBackdrops.set(bg, rec);
         }
-        this._setActorBlur(rec.bd, blur, 38, 0.78);
+        this._setActorBlur(rec.bd, blur, 38, 0.78, Shell.BlurMode.BACKGROUND, 16);
         const wantBg = blur ? DOCK_BG_TRANSPARENT_STYLE : DOCK_BG_TRANS_ONLY_STYLE;
         this._setActorStyle(bg, wantBg);
         this._updateDockBackdropGeometry(rec);
@@ -944,11 +955,7 @@ export default class PurrallaxAnchorExtension extends Extension {
             const ly = Math.round((ay - py) / scale);
             const lw = Math.round(aw / scale);
             const lh = Math.round(ah / scale);
-            rec.bd.set_position(lx, ly);
-            rec.bd.set_size(lw, lh);
-            rec.bd.opacity = Math.round(effOp * 255);
-            if (rec.bd.get_parent?.() === rec.parent && rec.bd.get_next_sibling?.() !== rec.anchor)
-                rec.parent.set_child_below_sibling(rec.bd, rec.anchor);
+            const opByte = Math.round(effOp * 255);
             const node = rec.actor.get_theme_node?.();
             let rad = 18;
             if (node) {
@@ -961,9 +968,23 @@ export default class PurrallaxAnchorExtension extends Extension {
                 if (rPx > 0)
                     rad = Math.round(rPx / scale);
             }
-            const wantStyle = `background-color: rgba(20, 20, 28, 0.42); border-radius: ${rad}px;`;
-            if (rec.bd.get_style?.() !== wantStyle)
-                rec.bd.set_style(wantStyle);
+            const key = `${lx},${ly},${lw},${lh},${rad},${opByte}`;
+            if (rec._lastKey === key && rec.bd.visible)
+                return;
+            rec._lastKey = key;
+            rec.bd.set_position(lx, ly);
+            rec.bd.set_size(lw, lh);
+            rec.bd.opacity = opByte;
+            if (rec.bd.get_parent?.() === rec.parent && rec.bd.get_next_sibling?.() !== rec.anchor)
+                rec.parent.set_child_below_sibling(rec.bd, rec.anchor);
+            const fx = rec.bd.get_effect?.(BLUR_EFFECT_NAME);
+            if (fx && typeof fx.setCornerRadius === 'function')
+                fx.setCornerRadius(rad);
+            else {
+                const wantStyle = `background-color: rgba(20, 20, 28, 0.42); border-radius: ${rad}px;`;
+                if (rec.bd.get_style?.() !== wantStyle)
+                    rec.bd.set_style(wantStyle);
+            }
             if (!rec.bd.visible)
                 rec.bd.visible = true;
         } catch (_e) {}
@@ -1082,7 +1103,7 @@ export default class PurrallaxAnchorExtension extends Extension {
                 rec.bd = bd;
                 rec.anchor = found.anchor;
                 rec.parent = found.parent;
-                this._setActorBlur(bd, true, 44, 0.72);
+                this._setActorBlur(bd, true, 44, 0.72, Shell.BlurMode.BACKGROUND, 18);
                 const bind = (obj, sig, fn) => {
                     try {
                         const id = obj.connect(sig, fn);
@@ -1104,7 +1125,7 @@ export default class PurrallaxAnchorExtension extends Extension {
                 bind(found.anchor, 'notify::translation-x', onGeom);
                 bind(found.anchor, 'notify::translation-y', onGeom);
             } else if (rec.bd) {
-                this._setActorBlur(rec.bd, true, 44, 0.72);
+                this._setActorBlur(rec.bd, true, 44, 0.72, Shell.BlurMode.BACKGROUND, 18);
             }
             this._updatePopupBackdropGeometry(rec);
         } else {
@@ -1301,10 +1322,10 @@ export default class PurrallaxAnchorExtension extends Extension {
                 parent.set_child_below_sibling(bd, panelBox);
         }
         bd.visible = Boolean(panelBox.visible && panel.visible);
-        const style = blur ? PANEL_BACKDROP_BLUR_STYLE : PANEL_BACKDROP_TRANS_STYLE;
+        const style = blur ? 'background-color: transparent; border-bottom: 1px solid rgba(255, 255, 255, 0.08);' : PANEL_BACKDROP_TRANS_STYLE;
         if (bd.get_style?.() !== style)
             bd.set_style(style);
-        this._setActorBlur(bd, blur, 42, 0.78);
+        this._setActorBlur(bd, blur, 42, 0.78, Shell.BlurMode.BACKGROUND, 0);
 
         // Lock panel transparent so overview/app-drawer exit never leaves it solid black.
         if (this._panelStyleSigs && !this._panelStyleSigs.has(panel)) {
@@ -1319,20 +1340,40 @@ export default class PurrallaxAnchorExtension extends Extension {
         this._setActorStyle(panel, PANEL_TRANSPARENT_STYLE);
     }
 
-    _setActorBlur(actor, enabled, radius = 38, brightness = 0.76, mode = Shell.BlurMode.BACKGROUND) {
+    _setActorBlur(actor, enabled, radius = 38, brightness = 0.76, mode = Shell.BlurMode.BACKGROUND, cornerRadius = 0) {
         if (!actor)
             return;
         try {
             const existing = actor.get_effect?.(BLUR_EFFECT_NAME);
             if (enabled) {
                 if (!existing) {
-                    const fx = new Shell.BlurEffect({
-                        mode,
-                        radius,
-                        brightness,
-                    });
+                    let fx = null;
+                    if (mode === Shell.BlurMode.BACKGROUND) {
+                        try {
+                            fx = new PurrallaxKawaseBlur({
+                                brightness,
+                                tintR: 0.075,
+                                tintG: 0.075,
+                                tintB: 0.11,
+                                tintA: cornerRadius >= 18 ? 0.36 : 0.24,
+                                cornerRadius,
+                            });
+                        } catch (ke) {
+                            this._debug(`kawase fallback to Shell.BlurEffect: ${ke}`);
+                        }
+                    }
+                    if (!fx) {
+                        fx = new Shell.BlurEffect({
+                            mode,
+                            radius,
+                            brightness,
+                        });
+                    }
                     actor.add_effect_with_name(BLUR_EFFECT_NAME, fx);
                     this._blurredActors?.add(actor);
+                } else if (typeof existing.setAppearance === 'function') {
+                    existing.setAppearance({ brightness });
+                    existing.setCornerRadius(cornerRadius);
                 } else {
                     existing.mode = mode;
                     existing.radius = radius;
@@ -1453,6 +1494,9 @@ export default class PurrallaxAnchorExtension extends Extension {
                             brightness: 0.68,
                         });
                         bgGroup.add_effect_with_name(BLUR_EFFECT_NAME, fx);
+                        // Cache the static blurred overview wallpaper in VRAM so hovering
+                        // apps, scrolling, and workspace switching cost ~0% GPU!
+                        bgGroup.offscreen_redirect = Clutter.OffscreenRedirect.ALWAYS;
                     } catch (e) {
                         this._debug(`overview actor blur error: ${e}`);
                     }
