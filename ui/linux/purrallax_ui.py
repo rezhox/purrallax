@@ -26,7 +26,8 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 gi.require_version("GdkPixbuf", "2.0")
 gi.require_version("Pango", "1.0")
-from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
+gi.require_version("Graphene", "1.0")
+from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, Graphene, Gtk, Pango
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 SYS_LIB_DIR = Path("/usr/lib/purrallax")
@@ -482,74 +483,95 @@ def brand_logo_image(size: int = 28) -> Gtk.Widget:
     return PurrallaxLogoLoader(size=size, animate=False)
 
 
-class PurrallaxLogoLoader(Gtk.DrawingArea):
-    """Animated 3-layer geometric Purrallax mark (zero CPU when stopped)."""
+class PurrallaxLogoLoader(Gtk.Widget):
+    """Animated 3-layer geometric Purrallax mark via pure GTK 4 GPU snapshot (zero Cairo)."""
+
+    _PATH_D = (
+        "M 0 30 C 0 11 10 3 24 12 L 58 34 C 76 31 112 31 130 34 "
+        "L 164 12 C 178 3 188 11 188 30 L 188 158 C 188 194 166 212 134 212 "
+        "L 54 212 C 22 212 0 194 0 158 Z"
+    )
+    _PLANE_SPECS = (
+        (186, 130, "#3d3d45", "0.92"),  # back
+        (162, 150, "#757582", "0.96"),  # middle
+        (138, 170, "#f5f5f7", "1.0"),   # front
+    )
 
     def __init__(self, size: int = 48, animate: bool = True) -> None:
         super().__init__()
-        self.set_content_width(size)
-        self.set_content_height(size)
+        self._size = int(size)
+        self.set_size_request(self._size, self._size)
         self.set_halign(Gtk.Align.CENTER)
         self.set_valign(Gtk.Align.CENTER)
         self._phase: float = 0.0
-        self._timer_id: int = 0
+        self._last_us: int = 0
+        self._tick_id: int = 0
         self._animate_enabled = animate
-        self.set_draw_func(self._draw)
+        px = max(self._size * 2, 128)
+        self._planes: list[Gdk.Texture] = [
+            self._render_plane(ox, oy, fill, opacity, px)
+            for ox, oy, fill, opacity in self._PLANE_SPECS
+        ]
         self.connect("destroy", lambda _w: self.stop())
 
-    def _draw_cat_plane(self, cr, ox: float, oy: float, r: float, g: float, b: float, a: float) -> None:
-        # Matches assets/icon.svg normalized silhouette (188 x 212)
-        cr.save()
-        cr.translate(ox, oy)
-        cr.move_to(0, 30)
-        cr.curve_to(0, 11, 10, 3, 24, 12)
-        cr.line_to(58, 34)
-        cr.curve_to(76, 31, 112, 31, 130, 34)
-        cr.line_to(164, 12)
-        cr.curve_to(178, 3, 188, 11, 188, 30)
-        cr.line_to(188, 158)
-        cr.curve_to(188, 194, 166, 212, 134, 212)
-        cr.line_to(54, 212)
-        cr.curve_to(22, 212, 0, 194, 0, 158)
-        cr.close_path()
-        cr.set_source_rgba(r, g, b, a)
-        cr.fill()
-        cr.restore()
+    def _render_plane(self, ox: int, oy: int, fill: str, opacity: str, px: int) -> Gdk.Texture:
+        svg = (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{px}" height="{px}" viewBox="0 0 512 512">'
+            f'<path transform="translate({ox},{oy})" d="{self._PATH_D}" fill="{fill}" fill-opacity="{opacity}"/>'
+            f"</svg>"
+        )
+        loader = GdkPixbuf.PixbufLoader.new_with_type("svg")
+        loader.set_size(px, px)
+        loader.write(svg.encode("utf-8"))
+        loader.close()
+        pb = loader.get_pixbuf()
+        fmt = Gdk.MemoryFormat.R8G8B8A8 if pb.get_has_alpha() else Gdk.MemoryFormat.R8G8B8
+        return Gdk.MemoryTexture.new(pb.get_width(), pb.get_height(), fmt, pb.read_pixel_bytes(), pb.get_rowstride())
 
-    def _draw(self, _area, cr, width: int, height: int) -> None:
-        s = min(width, height) / 512.0
-        cr.save()
-        cr.translate((width - 512.0 * s) / 2.0, (height - 512.0 * s) / 2.0)
-        cr.scale(s, s)
+    def do_measure(self, _orientation: Gtk.Orientation, _for_size: int) -> tuple[int, int, int, int]:
+        return (self._size, self._size, -1, -1)
 
-        # Gentle staggered parallax float across the three depth planes
-        w1 = math.sin(self._phase) * 14.0
-        w2 = math.sin(self._phase - 0.85) * 14.0
-        w3 = math.sin(self._phase - 1.70) * 14.0
+    def do_snapshot(self, snapshot: Gtk.Snapshot) -> None:
+        w = self.get_width()
+        h = self.get_height()
+        if w <= 0 or h <= 0:
+            return
+        side = float(min(w, h))
+        ox = (w - side) * 0.5
+        oy = (h - side) * 0.5
+        s = side / 512.0
+        # Back-to-front staggered parallax float matching windows/studio_d2d.cpp
+        offsets = (
+            math.sin(self._phase - 1.70) * 14.0,
+            math.sin(self._phase - 0.85) * 14.0,
+            math.sin(self._phase) * 14.0,
+        )
+        for tex, dy in zip(self._planes, offsets):
+            rect = Graphene.Rect().init(ox, oy + dy * s, side, side)
+            snapshot.append_texture(tex, rect)
 
-        self._draw_cat_plane(cr, 186, 130 + w3, 0.24, 0.24, 0.27, 0.92)
-        self._draw_cat_plane(cr, 162, 150 + w2, 0.46, 0.46, 0.51, 0.96)
-        self._draw_cat_plane(cr, 138, 170 + w1, 0.96, 0.96, 0.97, 1.0)
-        cr.restore()
+    def _on_tick(self, _widget: Gtk.Widget, clock: Gdk.FrameClock) -> bool:
+        now_us = clock.get_frame_time()
+        if self._last_us > 0:
+            dt = min(0.05, max(0.0, (now_us - self._last_us) / 1_000_000.0))
+            self._phase += dt * 8.4  # matches 0.14 rad / 16.6ms on Windows
+        self._last_us = now_us
+        self.queue_draw()
+        return GLib.SOURCE_CONTINUE
 
     def start(self) -> None:
         settings = Gtk.Settings.get_default()
         allow = bool(settings.get_property("gtk-enable-animations")) if settings else True
-        if self._timer_id or not self._animate_enabled or not allow:
+        if self._tick_id or not self._animate_enabled or not allow:
             self.queue_draw()
             return
-
-        def tick() -> bool:
-            self._phase += 0.14
-            self.queue_draw()
-            return True
-
-        self._timer_id = GLib.timeout_add(16, tick)
+        self._last_us = 0
+        self._tick_id = self.add_tick_callback(self._on_tick)
 
     def stop(self) -> None:
-        if self._timer_id:
-            GLib.source_remove(self._timer_id)
-            self._timer_id = 0
+        if self._tick_id:
+            self.remove_tick_callback(self._tick_id)
+            self._tick_id = 0
 
 
 def svg_icon(name: str, color: str = "#8e9193", size: int = 16) -> Gtk.Image:
@@ -648,51 +670,219 @@ def get_thumb_path(media: Path, portrait: bool | None = None) -> Path | None:
         return None
 
 
-def get_video_reel(media: Path, portrait: bool | None = None) -> list[Gdk.Texture]:
-    """Extract a lightweight looping preview reel (260x152 @ 8fps, 24 frames max) with ffmpeg.
-    Zero GStreamer threads, zero GtkGstMediaFileBuiltin crashes, works on 4K HEVC/AV1/MKV/WebM."""
-    if portrait is None:
-        portrait = is_media_portrait(media)
-    THUMB_DIR.mkdir(parents=True, exist_ok=True)
-    stat = media.stat()
-    key = hashlib.sha256(f"{media}:{stat.st_size}:{stat.st_mtime_ns}".encode()).hexdigest()[:16]
-    prefix = "reel_p_" if portrait else "reel_"
-    reel_dir = THUMB_DIR / f"{prefix}{key}"
-    done_marker = reel_dir / ".done"
-    if not done_marker.is_file():
-        tmp_dir = THUMB_DIR / f"{prefix}tmp_{key}"
-        if tmp_dir.exists():
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-        tmp_dir.mkdir(parents=True, exist_ok=True)
+class StreamingVideoPreview:
+    """Single-thread live 30 fps streaming video preview (mirrors windows/studio_preview.cpp).
+    Zero disk writes, zero GStreamer crashes, instant cancel on selection/page change."""
+
+    W = 260
+    H = 152
+    STRIDE = 260 * 4
+    FRAME_BYTES = 260 * 152 * 4
+
+    def __init__(self, on_frame) -> None:
+        self._on_frame = on_frame
+        self._lock = threading.Lock()
+        self._evt = threading.Event()
+        self._stop = False
+        self._gen = 0
+        self._target: tuple[Path, bool] | None = None
+        self._proc: subprocess.Popen | None = None
+        self._pending_frame: tuple[int, bytes] | None = None
+        self._ui_scheduled = False
+        self._drm_node = self._probe_drm_node()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    @staticmethod
+    def _probe_drm_node() -> str | None:
+        override = os.environ.get("PURR_DRM_DEVICE")
+        if override and os.path.exists(override):
+            return override
+        for i in range(128, 144):
+            cand = f"/dev/dri/renderD{i}"
+            if os.path.exists(cand):
+                return cand
+        return None
+
+    def set_target(self, media: Path | None, portrait: bool = False) -> int:
+        next_target = (media, portrait) if media is not None else None
+        with self._lock:
+            if next_target == self._target:
+                return self._gen
+            self._target = next_target
+            self._gen += 1
+            gen = self._gen
+            self._pending_frame = None
+            proc = self._proc
+        if proc is not None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        self._evt.set()
+        return gen
+
+    def gen(self) -> int:
+        with self._lock:
+            return self._gen
+
+    def shutdown(self) -> None:
+        with self._lock:
+            self._stop = True
+            self._target = None
+            self._gen += 1
+            self._pending_frame = None
+            proc = self._proc
+        if proc is not None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        self._evt.set()
+        self._thread.join(timeout=1.5)
+
+    def _build_cmd(self, media: Path, portrait: bool, use_vaapi: bool) -> list[str]:
+        base = ["ffmpeg", "-loglevel", "error", "-stream_loop", "-1", "-re"]
+        if use_vaapi and self._drm_node and not portrait:
+            return [
+                *base,
+                "-hwaccel", "vaapi",
+                "-hwaccel_device", self._drm_node,
+                "-hwaccel_output_format", "vaapi",
+                "-i", str(media),
+                "-vf", f"fps=30,scale_vaapi=w={self.W}:h={self.H}:force_original_aspect_ratio=increase,hwdownload,format=nv12,crop={self.W}:{self.H}",
+                "-pix_fmt", "rgba",
+                "-f", "rawvideo",
+                "pipe:1",
+            ]
         vf = (
-            "fps=8,scale=260:152:force_original_aspect_ratio=decrease"
+            f"fps=30,scale={self.W}:{self.H}:force_original_aspect_ratio=decrease,"
+            f"pad={self.W}:{self.H}:(ow-iw)/2:(oh-ih)/2:color=0x201f21"
             if portrait
-            else "fps=8,scale=260:152:force_original_aspect_ratio=increase,crop=260:152"
+            else f"fps=30,scale={self.W}:{self.H}:force_original_aspect_ratio=increase,crop={self.W}:{self.H}"
         )
-        cmd = [
-            "ffmpeg", "-y", "-loglevel", "error",
+        return [
+            *base,
+            "-threads", "1",
             "-i", str(media),
             "-vf", vf,
-            "-frames:v", "24",
-            "-q:v", "5",
-            str(tmp_dir / "f_%03d.jpg"),
+            "-pix_fmt", "rgba",
+            "-f", "rawvideo",
+            "pipe:1",
         ]
+
+    @staticmethod
+    def _read_exact(stream, size: int) -> bytes | None:
+        buf = bytearray()
+        while len(buf) < size:
+            chunk = stream.read(size - len(buf))
+            if not chunk:
+                return None
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _flush_to_ui(self) -> bool:
+        with self._lock:
+            item = self._pending_frame
+            self._pending_frame = None
+            self._ui_scheduled = False
+            cur_gen = self._gen
+        if item is not None:
+            gen, raw = item
+            if gen == cur_gen:
+                tex = Gdk.MemoryTexture.new(
+                    self.W, self.H, Gdk.MemoryFormat.R8G8B8A8,
+                    GLib.Bytes.new(raw), self.STRIDE,
+                )
+                self._on_frame(gen, tex)
+        return False
+
+    def _stream_once(self, media: Path, portrait: bool, gen: int, use_vaapi: bool) -> bool:
+        cmd = self._build_cmd(media, portrait, use_vaapi)
         try:
-            subprocess.run(cmd, timeout=20, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            (tmp_dir / ".done").write_text("ok", "utf-8")
-            if reel_dir.exists():
-                shutil.rmtree(reel_dir, ignore_errors=True)
-            tmp_dir.rename(reel_dir)
-        except (subprocess.SubprocessError, OSError):
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-            return []
-    frames: list[Gdk.Texture] = []
-    for p in sorted(reel_dir.glob("f_*.jpg")):
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                bufsize=self.FRAME_BYTES,
+            )
+        except OSError:
+            return False
+        with self._lock:
+            if self._stop or self._gen != gen:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                proc.wait()
+                return False
+            self._proc = proc
+        got_any = False
         try:
-            frames.append(Gdk.Texture.new_from_filename(str(p)))
-        except Exception:
-            pass
-    return frames
+            assert proc.stdout is not None
+            while True:
+                raw = self._read_exact(proc.stdout, self.FRAME_BYTES)
+                if raw is None:
+                    break
+                got_any = True
+                schedule = False
+                with self._lock:
+                    if self._stop or self._gen != gen:
+                        break
+                    self._pending_frame = (gen, raw)
+                    if not self._ui_scheduled:
+                        self._ui_scheduled = True
+                        schedule = True
+                if schedule:
+                    GLib.idle_add(self._flush_to_ui)
+        finally:
+            with self._lock:
+                if self._proc is proc:
+                    self._proc = None
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.SubprocessError:
+                pass
+        return got_any
+
+    def _run(self) -> None:
+        while True:
+            with self._lock:
+                if self._stop:
+                    return
+                target = self._target
+                gen = self._gen
+            if target is None:
+                self._evt.wait()
+                self._evt.clear()
+                continue
+            media, portrait = target
+            if not media.is_file():
+                self._evt.wait()
+                self._evt.clear()
+                continue
+            # Prefer VA-API GPU scale on landscape videos; fall back cleanly to 1-thread CPU decode.
+            used_vaapi = bool(self._drm_node and not portrait)
+            ok = self._stream_once(media, portrait, gen, use_vaapi=used_vaapi)
+            if not ok and used_vaapi:
+                with self._lock:
+                    if self._stop or self._gen != gen:
+                        continue
+                ok = self._stream_once(media, portrait, gen, use_vaapi=False)
+            # If unchanged target ended/failed unexpectedly, park until target changes.
+            with self._lock:
+                if not self._stop and self._gen == gen:
+                    self._evt.wait(0.25 if ok else 3600.0)
+                    self._evt.clear()
 
 
 def load_cover_texture(path: Path, width: int, height: int) -> Gdk.Texture | None:
@@ -933,11 +1123,8 @@ class PurrallaxApp(Adw.Application):
         self.selected: dict | None = None
         self.tile_frames: dict[str, Gtk.Frame] = {}
         self._insp_tex_cache: dict[str, Gdk.Texture] = {}
-        self._reel_cache: dict[str, list[Gdk.Texture]] = {}
-        self._reel_timer_id: int = 0
-        self._reel_gen: int = 0
-        self._reel_idx: int = 0
-        self._reel_frames: list[Gdk.Texture] = []
+        self._preview = StreamingVideoPreview(self._on_preview_frame)
+        self._preview_gen: int = 0
         self.paused: bool = False
         self.community_filter = "all"
         self.community_query = ""
@@ -956,7 +1143,7 @@ class PurrallaxApp(Adw.Application):
     def do_activate(self) -> None:
         Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.FORCE_DARK)
         provider = Gtk.CssProvider()
-        provider.load_from_data(CSS)
+        provider.load_from_string(CSS.decode("utf-8"))
         Gtk.StyleContext.add_provider_for_display(
             Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
         )
@@ -964,6 +1151,8 @@ class PurrallaxApp(Adw.Application):
         self.win = Adw.ApplicationWindow(application=self, title="Purrallax")
         self.win.set_default_size(1200, 760)
         self.win.add_css_class("purr-canvas")
+        self.win.connect("close-request", self._on_window_close)
+        self.win.connect("notify::suspended", self._on_window_suspended)
 
         self.toasts = Adw.ToastOverlay()
         self.win.set_content(self.toasts)
@@ -1034,13 +1223,28 @@ class PurrallaxApp(Adw.Application):
                     self.launch_splash.set_visible(False)
                     return False
 
-                GLib.timeout_add(240, hide_splash)
+                GLib.timeout_add(260, hide_splash)
             else:
                 self.launch_loader.stop()
                 self.launch_splash.set_visible(False)
             return False
 
-        GLib.timeout_add(160, finish_launch)
+        GLib.timeout_add(280, finish_launch)
+
+    def _on_window_close(self, _win: Adw.ApplicationWindow) -> bool:
+        self._preview.shutdown()
+        if hasattr(self, "launch_loader"):
+            self.launch_loader.stop()
+        if hasattr(self, "comm_loader"):
+            self.comm_loader.stop()
+        return False
+
+    def _on_window_suspended(self, win: Adw.ApplicationWindow, _pspec) -> None:
+        if win.is_suspended():
+            self._stop_preview_media()
+        elif self.stack.get_visible_child_name() == "library" and self.selected and self.selected.get("kind") == "video":
+            portrait = is_media_portrait(self.selected["media"])
+            self._preview_gen = self._preview.set_target(self.selected["media"], portrait)
 
     def _animations_enabled(self) -> bool:
         settings = Gtk.Settings.get_default()
@@ -1467,7 +1671,9 @@ class PurrallaxApp(Adw.Application):
             grid.set_valign(Gtk.Align.START)
             grid.set_halign(Gtk.Align.FILL)
             for idx, it in enumerate(group):
-                grid.attach(self._build_lib_card(it, portrait), idx % cols, idx // cols, 1, 1)
+                card = self._build_lib_card(it, portrait)
+                self._reveal_card(card, idx)
+                grid.attach(card, idx % cols, idx // cols, 1, 1)
             self.lib_sections.append(grid)
 
         attach_section("Desktop", desktop_items, 3, False)
@@ -1476,32 +1682,17 @@ class PurrallaxApp(Adw.Application):
         if self.items and not self.selected:
             self.select_item(self.items[0])
 
+    def _on_preview_frame(self, gen: int, tex: Gdk.MemoryTexture) -> None:
+        if gen != self._preview_gen:
+            return
+        if hasattr(self, "insp_pic") and self.insp_pic is not None:
+            self.insp_pic.set_content_fit(Gtk.ContentFit.COVER)
+            self.insp_pic.set_paintable(tex)
+
     def _stop_preview_media(self, replace_paintable: Gdk.Paintable | None = None) -> None:
-        self._reel_gen += 1
-        if self._reel_timer_id:
-            GLib.source_remove(self._reel_timer_id)
-            self._reel_timer_id = 0
-        self._reel_frames = []
+        self._preview_gen = self._preview.set_target(None)
         if hasattr(self, "insp_pic") and self.insp_pic is not None and replace_paintable is not None:
             self.insp_pic.set_paintable(replace_paintable)
-
-    def _start_reel_loop(self, key: str, gen: int, frames: list[Gdk.Texture]) -> bool:
-        self._reel_cache[key] = frames
-        if gen != self._reel_gen or not frames:
-            return False
-        self._reel_frames = frames
-        self._reel_idx = 0
-
-        def tick() -> bool:
-            if gen != self._reel_gen or not self._reel_frames:
-                self._reel_timer_id = 0
-                return False
-            self.insp_pic.set_paintable(self._reel_frames[self._reel_idx])
-            self._reel_idx = (self._reel_idx + 1) % len(self._reel_frames)
-            return True
-
-        self._reel_timer_id = GLib.timeout_add(125, tick)
-        return False
 
     def select_item(self, item: dict) -> None:
         self.selected = item
@@ -1535,20 +1726,9 @@ class PurrallaxApp(Adw.Application):
         self.speed_scale.set_visible(is_parallax)
         self.parallax_note.set_visible(not is_parallax)
 
-        # Crash-free looping video preview reel (ffmpeg frames @ 8fps, zero GStreamer!)
+        # Live 30 fps streaming preview (matches Windows studio_preview.cpp).
         if item["kind"] == "video":
-            gen = self._reel_gen
-            cached = self._reel_cache.get(cache_key)
-            if cached:
-                self._start_reel_loop(cache_key, gen, cached)
-            else:
-                media_path = item["media"]
-
-                def extract() -> None:
-                    frames = get_video_reel(media_path, portrait=portrait)
-                    GLib.idle_add(self._start_reel_loop, cache_key, gen, frames)
-
-                threading.Thread(target=extract, daemon=True).start()
+            self._preview_gen = self._preview.set_target(item["media"], portrait)
 
     def _is_x11_session(self) -> bool:
         st = os.environ.get("XDG_SESSION_TYPE", "").strip().lower()
@@ -2998,7 +3178,7 @@ def main() -> int:
     try:
         return app.run(None)
     finally:
-        app._stop_preview_media()
+        app._preview.shutdown()
 
 
 if __name__ == "__main__":
