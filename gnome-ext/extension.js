@@ -13,11 +13,14 @@
 // instead of a floating/cube window), and fullscreen/lock state is sent to
 // purrallaxd so video playback pauses and the static frame is shown.
 
+import Clutter from 'gi://Clutter';
 import Meta from 'gi://Meta';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import Shell from 'gi://Shell';
+import St from 'gi://St';
 import { Extension } from 'resource:///org/gnome/shell/extensions/extension.js';
+import * as Layout from 'resource:///org/gnome/shell/ui/layout.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as WorkspaceAnimation from 'resource:///org/gnome/shell/ui/workspaceAnimation.js';
 
@@ -31,6 +34,12 @@ const DOCK_TRANS_STYLE =
     'background-color: rgba(16, 16, 20, 0.30); border: 1px solid rgba(255, 255, 255, 0.08); box-shadow: none; transition-duration: 180ms;';
 const DOCK_BLUR_STYLE =
     'background-color: rgba(16, 16, 20, 0.24); border: 1px solid rgba(255, 255, 255, 0.12); box-shadow: none; transition-duration: 180ms;';
+const OVERVIEW_BG_TRANS_STYLE = 'background-color: rgba(14, 14, 18, 0.34);';
+const OVERVIEW_BG_BLUR_STYLE = 'background-color: rgba(14, 14, 18, 0.26);';
+const FOLDER_TRANS_STYLE =
+    'background-color: rgba(20, 20, 26, 0.44); border: 1px solid rgba(255, 255, 255, 0.10); box-shadow: none;';
+const FOLDER_BLUR_STYLE =
+    'background-color: rgba(20, 20, 26, 0.34); border: 1px solid rgba(255, 255, 255, 0.14); box-shadow: none;';
 
 const WORKER_APP_IDS = new Set(['purrallax-render', 'purrallax-video']);
 const WORKER_TITLES = new Set([
@@ -41,6 +50,14 @@ const WORKER_TITLES = new Set([
 
 export default class PurrallaxAnchorExtension extends Extension {
     enable() {
+        const safeShellConnect = (obj, sig, cb) => {
+            try {
+                return obj.connect(sig, cb);
+            } catch (_e) {
+                return 0;
+            }
+        };
+
         this._entries = new Map(); // Meta.Window -> { signals, timers, scheduled, hidden }
         // Exclude wallpaper workers from desktop-window clones (cube/slide
         // workspace switcher), so the static wallpaper shows there instead.
@@ -74,6 +91,8 @@ export default class PurrallaxAnchorExtension extends Extension {
 
         this._origStyles = new Map(); // Clutter.Actor -> string | null
         this._blurredActors = new Set();
+        this._overviewBackdrop = null;
+        this._overviewChildAddedId = 0;
         this._translucentBars = false;
         this._dynamicBlur = false;
         this._barsMonitor = null;
@@ -92,14 +111,10 @@ export default class PurrallaxAnchorExtension extends Extension {
         this._readBarsConf();
         this._applyBarAppearance();
 
-        const safeShellConnect = (obj, sig, cb) => {
-            try {
-                return obj.connect(sig, cb);
-            } catch (_e) {
-                return 0;
-            }
-        };
-        this._overviewShowingId = safeShellConnect(Main.overview, 'showing', () => this._tick());
+        this._overviewShowingId = safeShellConnect(Main.overview, 'showing', () => {
+            this._applyBarAppearance();
+            this._tick();
+        });
         this._overviewHiddenId = safeShellConnect(Main.overview, 'hidden', () => this._tick());
         this._overviewHidingId = safeShellConnect(Main.overview, 'hiding', () => this._tick());
         this._switchId = safeShellConnect(global.window_manager, 'switch-workspace', () => this._tick());
@@ -602,7 +617,98 @@ export default class PurrallaxAnchorExtension extends Extension {
         }
     }
 
+    _destroyOverviewBackdrop() {
+        if (this._overviewChildAddedId) {
+            try {
+                Main.layoutManager.overviewGroup?.disconnect(this._overviewChildAddedId);
+            } catch (_e) {}
+            this._overviewChildAddedId = 0;
+        }
+        if (this._overviewBackdrop) {
+            try {
+                const parent = this._overviewBackdrop.get_parent?.();
+                if (parent)
+                    parent.remove_child(this._overviewBackdrop);
+                this._overviewBackdrop.destroy();
+            } catch (_e) {}
+            this._overviewBackdrop = null;
+        }
+    }
+
+    _syncOverviewBackdrop(trans, blur) {
+        const overviewGroup = Main.layoutManager?.overviewGroup;
+        if (!overviewGroup)
+            return;
+        if (!trans && !blur) {
+            this._destroyOverviewBackdrop();
+            return;
+        }
+        try {
+            if (!this._overviewBackdrop) {
+                this._overviewBackdrop = new Clutter.Actor({
+                    name: 'purrallax-overview-backdrop',
+                    layout_manager: new Clutter.FixedLayout(),
+                });
+                overviewGroup.insert_child_at_index(this._overviewBackdrop, 0);
+                this._overviewChildAddedId = overviewGroup.connect('child-added', (_g, child) => {
+                    try {
+                        if (this._overviewBackdrop && child !== this._overviewBackdrop)
+                            overviewGroup.set_child_at_index(this._overviewBackdrop, 0);
+                    } catch (_e) {}
+                });
+            }
+            this._overviewBackdrop.destroy_all_children();
+            const monitors = Main.layoutManager.monitors || [];
+            const bgStyle = blur ? OVERVIEW_BG_BLUR_STYLE : OVERVIEW_BG_TRANS_STYLE;
+            for (let i = 0; i < monitors.length; i++) {
+                const w = new St.Widget({
+                    name: `purrallax-overview-bg-${i}`,
+                    style: bgStyle,
+                    reactive: false,
+                });
+                w.add_constraint(new Layout.MonitorConstraint({ index: i }));
+                if (blur) {
+                    try {
+                        const fx = new Shell.BlurEffect({
+                            mode: Shell.BlurMode.BACKGROUND,
+                            radius: 28,
+                            brightness: 0.72,
+                        });
+                        w.add_effect_with_name(BLUR_EFFECT_NAME, fx);
+                    } catch (e) {
+                        this._debug(`overview blur error: ${e}`);
+                    }
+                }
+                this._overviewBackdrop.add_child(w);
+            }
+        } catch (e) {
+            this._debug(`overview backdrop error: ${e}`);
+        }
+    }
+
+    _findOverviewTargets() {
+        const transparentTargets = [];
+        const folderBoxes = [];
+        try {
+            const ov = Main.overview?._overview;
+            if (ov)
+                transparentTargets.push(ov);
+            const controls = ov?.controls ?? Main.overview?._overview?.controls;
+            const appDisplay = controls?._appDisplay;
+            if (appDisplay)
+                transparentTargets.push(appDisplay);
+            const icons = appDisplay?._folderIcons || [];
+            for (const icon of icons) {
+                const vb = icon?._dialog?._viewBox;
+                if (vb)
+                    folderBoxes.push(vb);
+            }
+        } catch (_e) {}
+        return { transparentTargets, folderBoxes };
+    }
+
     _restoreAllBarChrome() {
+        this._destroyOverviewBackdrop();
         if (this._blurredActors) {
             for (const actor of Array.from(this._blurredActors)) {
                 try {
@@ -631,11 +737,14 @@ export default class PurrallaxAnchorExtension extends Extension {
         try {
             const bms = Main.extensionManager?.lookup?.('blur-my-shell@aunetx');
             if (bms && bms.state === 1)
-                this._debug('note: blur-my-shell is active; disable its panel/dash blur to avoid double blur');
+                this._debug('note: blur-my-shell is active; disable its panel/dash/overview blur to avoid double blur');
         } catch (_e) {}
 
+        this._syncOverviewBackdrop(trans, blur);
+
         const { panels, panelBoxes, dockBgs } = this._findBarTargets();
-        const activeSet = new Set([...panels, ...panelBoxes, ...dockBgs]);
+        const { transparentTargets, folderBoxes } = this._findOverviewTargets();
+        const activeSet = new Set([...panels, ...panelBoxes, ...dockBgs, ...transparentTargets, ...folderBoxes]);
 
         // Restore any stale actors that disappeared or changed
         if (this._origStyles) {
@@ -653,6 +762,7 @@ export default class PurrallaxAnchorExtension extends Extension {
 
         const pStyle = blur ? PANEL_BLUR_STYLE : PANEL_TRANS_STYLE;
         const dStyle = blur ? DOCK_BLUR_STYLE : DOCK_TRANS_STYLE;
+        const fStyle = blur ? FOLDER_BLUR_STYLE : FOLDER_TRANS_STYLE;
 
         for (const box of panelBoxes)
             this._setActorStyle(box, PANEL_BOX_TRANS_STYLE);
@@ -663,6 +773,12 @@ export default class PurrallaxAnchorExtension extends Extension {
         for (const bg of dockBgs) {
             this._setActorStyle(bg, dStyle);
             this._setActorBlur(bg, blur);
+        }
+        for (const tgt of transparentTargets)
+            this._setActorStyle(tgt, PANEL_BOX_TRANS_STYLE);
+        for (const vb of folderBoxes) {
+            this._setActorStyle(vb, fStyle);
+            this._setActorBlur(vb, blur);
         }
     }
 
