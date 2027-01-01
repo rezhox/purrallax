@@ -298,11 +298,25 @@ static void resolve_runtime_file(const char *name, char *out, size_t cap) {
     }
 }
 
+static void resolve_per_output_file(const char *stem, const char *ext, char *out, size_t cap) {
+    char name[160];
+    const char *conn = getenv("PURR_CONNECTOR");
+    const char *mon = getenv("PURR_MONITOR");
+    if (conn && conn[0] != '\0') {
+        snprintf(name, sizeof(name), "%s-%s%s", stem, conn, ext);
+    } else if (mon && mon[0] != '\0') {
+        snprintf(name, sizeof(name), "%s-m%s%s", stem, mon, ext);
+    } else {
+        snprintf(name, sizeof(name), "%s%s", stem, ext);
+    }
+    resolve_runtime_file(name, out, cap);
+}
+
 void purr_ipc_clear_resume(void) {
     char p[512];
-    resolve_runtime_file("purrallax-resume.state", p, sizeof(p));
+    resolve_per_output_file("purrallax-resume", ".state", p, sizeof(p));
     unlink(p);
-    resolve_runtime_file("purrallax-paused.ppm", p, sizeof(p));
+    resolve_per_output_file("purrallax-paused", ".ppm", p, sizeof(p));
     unlink(p);
 }
 
@@ -310,7 +324,7 @@ int32_t purr_shm_commit_ppm(const char *ppm_path);
 
 int32_t purr_ipc_shm_commit_best(const char *fallback_ppm) {
     char paused[512];
-    resolve_runtime_file("purrallax-paused.ppm", paused, sizeof(paused));
+    resolve_per_output_file("purrallax-paused", ".ppm", paused, sizeof(paused));
     struct stat st;
     if (stat(paused, &st) == 0 && st.st_size > 16) {
         if (purr_shm_commit_ppm(paused) == 0) return 0;

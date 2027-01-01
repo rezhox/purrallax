@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.1.4)'
+        description: 'Release tag (e.g. v0.4.0)'
         required: false
-        default: 'v0.2.0'
+        default: 'v0.4.0'
 
 permissions:
   contents: write
@@ -23,7 +23,7 @@ jobs:
       - id: v
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ github.event.inputs.tag || 'v0.1.4' }}"
+            TAG="${{ github.event.inputs.tag || 'v0.4.0' }}"
           else
             TAG="${GITHUB_REF_NAME}"
           fi
@@ -37,10 +37,10 @@ jobs:
       matrix:
         include:
           - runner: ubuntu-latest
-            blood_arch: x86_64
+            arch_label: x86_64
             deb_arch: amd64
           - runner: ubuntu-24.04-arm
-            blood_arch: arm64
+            arch_label: arm64
             deb_arch: arm64
     runs-on: ${{ matrix.runner }}
     steps:
@@ -53,23 +53,16 @@ jobs:
             clang pkg-config wayland-protocols dpkg-dev \
             libwayland-dev libegl-dev libgles-dev \
             libva-dev libdrm-dev libx11-dev libxrandr-dev \
-            libcairo2-dev libpango1.0-dev libglib2.0-dev \
+            libcairo2-dev libpango1.0-dev libglib2.0-dev libsystemd-dev \
+            libgtk-4-dev libadwaita-1-dev libcurl4-openssl-dev libjson-glib-dev \
             cmake ninja-build qt6-base-dev qt6-declarative-dev \
             libavformat-dev libavcodec-dev libavutil-dev libswscale-dev
 
-      - name: Install Blood 0.0.27
+      - name: Test C11 core under ASan + UBSan
         run: |
-          mkdir -p /tmp/blood
-          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.27/blood-0.0.27-linux-${{ matrix.blood_arch }}.tar.gz" \
-            | tar -xz -C /tmp/blood
-          BLOOD_BIN="$(find /tmp/blood -maxdepth 3 -name blood -type f | head -n 1)"
-          test -n "$BLOOD_BIN" && chmod +x "$BLOOD_BIN"
-          echo "$(dirname "$BLOOD_BIN")" >> "$GITHUB_PATH"
-
-      - name: Check and test
-        run: |
-          blood check
-          blood test
+          clang -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
+            core/c/purrallax_core.c core/c/test_core.c -lm -o /tmp/test_purr_core
+          /tmp/test_purr_core
 
       - name: Build binaries and packages
         env:
@@ -78,12 +71,12 @@ jobs:
           chmod +x scripts/build_linux.sh packaging/linux/build_deb.sh
           ./scripts/build_linux.sh
           ./packaging/linux/build_deb.sh "$VER" "${{ matrix.deb_arch }}"
-          tar -czf "dist/purrallax-${VER}-linux-${{ matrix.blood_arch }}.tar.gz" \
+          tar -czf "dist/purrallax-${VER}-linux-${{ matrix.arch_label }}.tar.gz" \
             -C . bin ui gnome-ext packaging/linux/dev.purrallax.studio.desktop packaging/linux/dev.purrallax.studio.svg include/purrallax_core.h LICENSE README.md
 
       - uses: actions/upload-artifact@v4
         with:
-          name: linux-${{ matrix.blood_arch }}
+          name: linux-${{ matrix.arch_label }}
           path: |
             dist/purrallax_*.deb
             dist/purrallax-*.tar.gz
@@ -93,15 +86,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install Blood 0.0.27
-        run: |
-          mkdir -p /tmp/blood
-          curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.27/blood-0.0.27-linux-x86_64.tar.gz \
-            | tar -xz -C /tmp/blood
-          BLOOD_BIN="$(find /tmp/blood -maxdepth 3 -name blood -type f | head -n 1)"
-          test -n "$BLOOD_BIN" && chmod +x "$BLOOD_BIN"
-          echo "$(dirname "$BLOOD_BIN")" >> "$GITHUB_PATH"
 
       - name: Setup Java 17
         uses: actions/setup-java@v4
@@ -127,14 +111,13 @@ jobs:
         run: |
           JNI="android/app/src/main/jniLibs/arm64-v8a"
           OUT="dist/android-arm64-v8a"
+          CC="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang"
           mkdir -p "$JNI" "$OUT/jniLibs/arm64-v8a" "$OUT/include" dist
-          blood build purrallax_core_abi --release --target android-arm64 --emit cdylib \
-            --emit-header "$OUT/include/purrallax_core.h" \
-            -o "$JNI/libpurrallax_core.so"
-          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang" \
-            -O2 -shared -fPIC android/app/src/main/cpp/purrallax_jni.c \
-            -L"$JNI" -lpurrallax_core -llog \
-            -Wl,-rpath,'$ORIGIN' -o "$JNI/libpurrallax_jni.so"
+          cp core/c/purrallax_core.h "$OUT/include/purrallax_core.h"
+          "$CC" -std=c11 -O2 -shared -fPIC -Wall -Wextra -Werror \
+            core/c/purrallax_core.c -lm -o "$JNI/libpurrallax_core.so"
+          "$CC" -O2 -shared -fPIC android/app/src/main/cpp/purrallax_jni.c \
+            -L"$JNI" -lpurrallax_core -llog -Wl,-rpath,'$ORIGIN' -o "$JNI/libpurrallax_jni.so"
           cp "$JNI"/*.so "$OUT/jniLibs/arm64-v8a/"
           tar -czf "dist/purrallax-${VER}-android-arm64-v8a-libs.tar.gz" -C "$OUT" .
           (cd android && gradle --no-daemon assembleRelease -PversionName="$VER" -PversionCode="${GITHUB_RUN_NUMBER:-1}")
@@ -152,24 +135,6 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install LLVM/Clang
-        shell: pwsh
-        run: |
-          # Blood 0.0.27 invokes clang.exe to lower IR; windows-latest does not
-          # put LLVM on PATH by default.
-          choco install llvm -y --no-progress
-          echo "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          & "C:\Program Files\LLVM\bin\clang.exe" --version
-
-      - name: Install Blood 0.0.27
-        shell: pwsh
-        run: |
-          Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v0.0.27/blood-0.0.27-windows-x86_64.zip" -OutFile "$env:TEMP\blood.zip"
-          Expand-Archive -Path "$env:TEMP\blood.zip" -DestinationPath "$env:TEMP\blood" -Force
-          $dir = Get-ChildItem "$env:TEMP\blood" -Directory | Select-Object -First 1
-          $bin = if ($dir -and (Test-Path "$($dir.FullName)\blood.exe")) { $dir.FullName } else { "$env:TEMP\blood" }
-          echo "$bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Setup MSVC
         uses: ilammy/msvc-dev-cmd@v1
@@ -198,24 +163,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Blood 0.0.27
-        run: |
-          mkdir -p /tmp/blood
-          curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.27/blood-0.0.27-macos-arm64.tar.gz \
-            | tar -xz -C /tmp/blood
-          BLOOD_BIN="$(find /tmp/blood -maxdepth 3 -name blood -type f | head -n 1)"
-          test -n "$BLOOD_BIN" && chmod +x "$BLOOD_BIN"
-          echo "$(dirname "$BLOOD_BIN")" >> "$GITHUB_PATH"
-
       - name: Build macOS arm64 core dylib
         env:
           VER: ${{ needs.version.outputs.ver }}
         run: |
           OUT="dist/macos-arm64"
           mkdir -p "$OUT"
-          blood build purrallax_core_abi --release --target macos-arm64 --emit cdylib \
-            --emit-header "$OUT/purrallax_core.h" \
-            -o "$OUT/libpurrallax_core.dylib"
+          cp core/c/purrallax_core.h "$OUT/purrallax_core.h"
+          clang -std=c11 -O2 -dynamiclib -fPIC -Wall -Wextra -Werror \
+            core/c/purrallax_core.c -lm -o "$OUT/libpurrallax_core.dylib"
           cp LICENSE README.md "$OUT/"
           tar -czf "dist/purrallax-${VER}-macos-arm64-core.tar.gz" -C "$OUT" .
 
@@ -225,10 +181,9 @@ jobs:
         run: |
           OUT="dist/ios-arm64"
           mkdir -p "$OUT"
-          BLOOD_IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)" \
-          blood build purrallax_core_abi --release --target ios-arm64 --emit staticlib \
-            --emit-header "$OUT/purrallax_core.h" \
-            -o "$OUT/libpurrallax_core.a"
+          cp core/c/purrallax_core.h "$OUT/purrallax_core.h"
+          xcrun --sdk iphoneos clang -std=c11 -O2 -arch arm64 -c core/c/purrallax_core.c -o /tmp/purrallax_core.o
+          xcrun --sdk iphoneos ar rcs "$OUT/libpurrallax_core.a" /tmp/purrallax_core.o
           cp -r ios/Purrallax LICENSE README.md "$OUT/"
           tar -czf "dist/purrallax-${VER}-ios-arm64-core.tar.gz" -C "$OUT" .
 
@@ -250,9 +205,10 @@ jobs:
           merge-multiple: true
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ needs.version.outputs.tag }}
-          name: Purrallax ${{ needs.version.outputs.tag }}
-          generate_release_notes: true
-          files: artifacts/*
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          gh release create "$TAG" artifacts/* \
+            --title "Purrallax $TAG" \
+            --generate-notes

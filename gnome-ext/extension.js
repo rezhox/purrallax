@@ -346,6 +346,12 @@ export default class PurrallaxAnchorExtension extends Extension {
 
     _monitorIndexForConnector(conn) {
         const monitors = Main.layoutManager.monitors || [];
+        // Prefer Main.layoutManager.monitors[].connector so the returned index
+        // strictly matches the exact monitors[idx] geometry array.
+        for (let i = 0; i < monitors.length; i++) {
+            if (monitors[i]?.connector === conn)
+                return i;
+        }
         try {
             const mm = global.backend?.get_monitor_manager?.();
             if (mm && typeof mm.get_monitor_for_connector === 'function') {
@@ -354,10 +360,6 @@ export default class PurrallaxAnchorExtension extends Extension {
                     return idx;
             }
         } catch (_e) {}
-        for (let i = 0; i < monitors.length; i++) {
-            if (monitors[i]?.connector === conn)
-                return i;
-        }
         return -1;
     }
 
@@ -593,6 +595,9 @@ export default class PurrallaxAnchorExtension extends Extension {
                 const win = actor?.meta_window ?? actor?.get_meta_window?.();
                 if (!win || this._isWorker(win) || this._isWidget(win))
                     continue;
+                const wmCls = (win.get_wm_class?.() || '').toLowerCase();
+                if (wmCls.includes('frame-tools') || wmCls.includes('frame-wallpaper'))
+                    continue;
                 const wtype = win.get_window_type();
                 if (wtype === Meta.WindowType.DESKTOP || wtype === Meta.WindowType.DOCK)
                     continue;
@@ -605,7 +610,16 @@ export default class PurrallaxAnchorExtension extends Extension {
                 if (activeWs && !win.is_on_all_workspaces?.() &&
                     !win.located_on_workspace?.(activeWs))
                     continue;
+                let isFs = false;
+                try { isFs = Boolean(win.is_fullscreen()); } catch (_e) {}
                 const monIdx = (() => {
+                    if (isFs) {
+                        try {
+                            const mi = win.get_monitor();
+                            if (mi >= 0 && mi < monitors.length)
+                                return mi;
+                        } catch (_e) {}
+                    }
                     try {
                         if (typeof global.display.get_monitor_index_for_rect === 'function') {
                             const f = win.get_frame_rect();
@@ -620,8 +634,6 @@ export default class PurrallaxAnchorExtension extends Extension {
                 })();
                 const mon = (monIdx >= 0 && monIdx < monitors.length) ? monitors[monIdx] : null;
                 let covers = false;
-                let isFs = false;
-                try { isFs = Boolean(win.is_fullscreen()); } catch (_e) {}
                 let isMax = false;
                 try {
                     isMax = Boolean(win.is_maximized?.() || win.get_maximized?.() === Meta.MaximizeFlags.BOTH);
@@ -755,15 +767,38 @@ export default class PurrallaxAnchorExtension extends Extension {
                 if (midx < 0 || midx >= monitors.length)
                     continue;
                 activeKeys.add(fn);
-                const prev = this._monSockState.get(fn) || { fs: null, occ: null, lock: null };
+                let ino = null;
+                try {
+                    const st = Gio.File.new_for_path(GLib.build_filenamev([rt, fn]))
+                        .query_info('id::file', Gio.FileQueryInfoFlags.NONE, null);
+                    ino = st?.get_attribute_string?.('id::file') ?? null;
+                } catch (_e) {}
+                let prev = this._monSockState.get(fn);
+                if (!prev || (ino && prev.ino && prev.ino !== ino)) {
+                    prev = { fs: null, occ: null, lock: null, ino };
+                } else if (ino) {
+                    prev.ino = ino;
+                }
                 const mfs = monFs.has(midx);
                 const mocc = monOcc.has(midx);
-                if (prev.fs !== mfs && this._sendIpcTo(fn, `fullscreen ${mfs ? 'on' : 'off'}`))
-                    prev.fs = mfs;
-                if (prev.occ !== mocc && this._sendIpcTo(fn, `occluded ${mocc ? 'on' : 'off'}`))
-                    prev.occ = mocc;
-                if (prev.lock !== locked && this._sendIpcTo(fn, `lock ${locked ? 'on' : 'off'}`))
-                    prev.lock = locked;
+                if (prev.fs !== mfs) {
+                    if (this._sendIpcTo(fn, `fullscreen ${mfs ? 'on' : 'off'}`))
+                        prev.fs = mfs;
+                    else
+                        prev.fs = null;
+                }
+                if (prev.occ !== mocc) {
+                    if (this._sendIpcTo(fn, `occluded ${mocc ? 'on' : 'off'}`))
+                        prev.occ = mocc;
+                    else
+                        prev.occ = null;
+                }
+                if (prev.lock !== locked) {
+                    if (this._sendIpcTo(fn, `lock ${locked ? 'on' : 'off'}`))
+                        prev.lock = locked;
+                    else
+                        prev.lock = null;
+                }
                 this._monSockState.set(fn, prev);
             }
             en.close(null);

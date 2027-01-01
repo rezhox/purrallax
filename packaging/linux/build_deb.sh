@@ -27,11 +27,15 @@ install -m 0755 "$ROOT/bin/purrallax-render" "$STAGE/usr/lib/purrallax/purrallax
 install -m 0755 "$ROOT/bin/purrallax-video" "$STAGE/usr/lib/purrallax/purrallax-video"
 install -m 0755 "$ROOT/bin/purrallax-x11" "$STAGE/usr/lib/purrallax/purrallax-x11"
 install -m 0755 "$ROOT/bin/purrctl" "$STAGE/usr/lib/purrallax/purrctl"
+if [ -f "$ROOT/bin/purrallax-tray" ]; then
+  install -m 0755 "$ROOT/bin/purrallax-tray" "$STAGE/usr/lib/purrallax/purrallax-tray"
+fi
+if [ -f "$ROOT/bin/purrallax-kde-watch" ]; then
+  install -m 0755 "$ROOT/bin/purrallax-kde-watch" "$STAGE/usr/lib/purrallax/purrallax-kde-watch"
+fi
 
-# Native libadwaita UI
-install -m 0755 "$ROOT/ui/linux/purrallax_ui.py" "$STAGE/usr/lib/purrallax/ui/purrallax_ui.py"
-install -m 0755 "$ROOT/ui/linux/purrallax_widgets_ui.py" "$STAGE/usr/lib/purrallax/ui/purrallax_widgets_ui.py"
-install -m 0755 "$ROOT/ui/linux/purrallax_kde_watch.py" "$STAGE/usr/lib/purrallax/ui/purrallax_kde_watch.py"
+# Pure C11 GTK4 / libadwaita Studio UI (zero Python)
+install -m 0755 "$ROOT/bin/purrallax-ui" "$STAGE/usr/lib/purrallax/purrallax-ui"
 
 # Native Rainmeter-compatible widget engine & starter skins
 if [ -f "$ROOT/bin/purrallax-widgets" ]; then
@@ -45,7 +49,7 @@ fi
 # /usr/bin launchers
 cat << 'EOF' > "$STAGE/usr/bin/purrallax"
 #!/usr/bin/env bash
-exec python3 /usr/lib/purrallax/ui/purrallax_ui.py "$@"
+exec /usr/lib/purrallax/purrallax-ui "$@"
 EOF
 chmod 0755 "$STAGE/usr/bin/purrallax"
 ln -s /usr/lib/purrallax/purrctl "$STAGE/usr/bin/purrctl"
@@ -82,11 +86,12 @@ Section: utils
 Priority: optional
 Architecture: ${ARCH}
 Maintainer: rezhox <rezhox@users.noreply.github.com>
-Depends: python3, python3-gi, gir1.2-gtk-4.0, gir1.2-adw-1, gir1.2-gdkpixbuf-2.0, ffmpeg, libglib2.0-bin, libwayland-client0, libwayland-egl1, libegl1, libgles2, libva2, libva-drm2, libx11-6, libxrandr2, libcairo2, libpango-1.0-0, libpangocairo-1.0-0, libavformat62 | libavformat61 | libavformat60, libavcodec62 | libavcodec61 | libavcodec60, libavutil60 | libavutil59 | libavutil58, libswscale9 | libswscale8 | libswscale7
-Recommends: intel-media-va-driver | mesa-va-drivers
-Description: Lightweight live wallpaper engine written in Blood
- Depth-map parallax and zero-EGL VA-API DMA-BUF video wallpapers on Wayland,
- plus an X11 desktop fallback backend (purrallax-x11).
+Depends: libgtk-4-1, libadwaita-1-0, libgdk-pixbuf-2.0-0, libcurl4t64 | libcurl4, libjson-glib-1.0-0, ffmpeg, libglib2.0-bin, libsystemd0, libwayland-client0, libwayland-egl1, libegl1, libgles2, libva2, libva-drm2, libx11-6, libxrandr2, libcairo2, libpango-1.0-0, libpangocairo-1.0-0, libavformat62 | libavformat61 | libavformat60, libavcodec62 | libavcodec61 | libavcodec60, libavutil60 | libavutil59 | libavutil58, libswscale9 | libswscale8 | libswscale7
+Recommends: intel-media-va-driver | mesa-va-drivers, unzip
+Description: Lightweight live wallpaper & widget engine written in pure C11
+ Depth-map parallax, zero-EGL VA-API DMA-BUF video wallpapers on Wayland,
+ Rainmeter-compatible widget engine with sandboxed Lua 5.4.7, native
+ sd-bus system tray, and GTK4/libadwaita Studio — zero Python at runtime.
 EOF
 
 # Post-install script (updates desktop/icon caches + pre-enables GNOME extension when available)

@@ -343,6 +343,7 @@ static void save_paused_ppm(void) {
     }
     sws_freeContext(ctx);
     if (sw) av_frame_free(&sw);
+    malloc_trim(0);
 }
 
 static void save_resume_state(void) {
@@ -381,6 +382,7 @@ static void read_display_conf(void) {
     if (env_c && *env_c) {
         strncpy(g_connector, env_c, sizeof(g_connector) - 1);
         g_connector[sizeof(g_connector) - 1] = '\0';
+        g_monitor_idx = -1;
     } else {
         g_connector[0] = '\0';
     }
@@ -397,7 +399,7 @@ static void read_display_conf(void) {
         if (strncmp(line, "arrange=", 8) == 0 && !(env_a && *env_a)) {
             strncpy(g_arrange, line + 8, sizeof(g_arrange) - 1);
             g_arrange[sizeof(g_arrange) - 1] = '\0';
-        } else if (strncmp(line, "monitor=", 8) == 0 && !(env_m && *env_m)) {
+        } else if (strncmp(line, "monitor=", 8) == 0 && !g_connector[0] && !(env_m && *env_m)) {
             g_monitor_idx = atoi(line + 8);
         }
     }
@@ -732,6 +734,7 @@ int32_t purr_dmabuf_init(const char *video_path) {
     }
 
     const char *env_feed = getenv("PURR_FRAME_SOCK");
+    struct wl_registry *reg = NULL;
     if (env_feed && env_feed[0] != '\0') {
         g_feed_mode = 1;
         strncpy(g_feed_sock, env_feed, sizeof(g_feed_sock) - 1);
@@ -741,13 +744,15 @@ int32_t purr_dmabuf_init(const char *video_path) {
         g_feed_mode = 0;
         g_wl = wl_display_connect(NULL);
         if (!g_wl) return -1;
-        struct wl_registry *reg = wl_display_get_registry(g_wl);
+        reg = wl_display_get_registry(g_wl);
         wl_registry_add_listener(reg, &g_reg_l, NULL);
         wl_display_roundtrip(g_wl);
         wl_display_roundtrip(g_wl);
-        wl_registry_destroy(reg);
 
-        if (!g_comp || (!g_dmabuf && !g_shm) || (!g_layer_shell && !g_xdg_base)) return -2;
+        if (!g_comp || (!g_dmabuf && !g_shm) || (!g_layer_shell && !g_xdg_base)) {
+            wl_registry_destroy(reg);
+            return -2;
+        }
     }
 
     if (avformat_open_input(&g_fmt, video_path, NULL, NULL) < 0) return -4;
@@ -806,16 +811,29 @@ int32_t purr_dmabuf_init(const char *video_path) {
 
     int target_out_idx = -1;
     if (g_connector[0]) {
-        for (int i = 0; i < g_num_outs; i++) {
-            if (strcmp(g_outs[i].name, g_connector) == 0) {
-                target_out_idx = i;
-                break;
+        for (int attempt = 0; attempt < 20; attempt++) {
+            for (int i = 0; i < g_num_outs; i++) {
+                if (strcmp(g_outs[i].name, g_connector) == 0) {
+                    target_out_idx = i;
+                    break;
+                }
+            }
+            if (target_out_idx >= 0 || g_stop) break;
+            if (attempt < 19) {
+                usleep(200000);
+                wl_display_roundtrip(g_wl);
+                wl_display_roundtrip(g_wl);
             }
         }
-    }
-    if (target_out_idx < 0 && g_monitor_idx >= 0 && g_monitor_idx < g_num_outs) {
+        // Never hijack monitor 0 (eDP-1) when a pinned connector is absent.
+        if (target_out_idx < 0) {
+            if (reg) wl_registry_destroy(reg);
+            return -13;
+        }
+    } else if (g_monitor_idx >= 0 && g_monitor_idx < g_num_outs) {
         target_out_idx = g_monitor_idx;
     }
+    if (reg) { wl_registry_destroy(reg); reg = NULL; }
 
     int use_span = (strcmp(g_arrange, "span") == 0 && target_out_idx < 0 && !g_connector[0] && g_num_outs > 1 && !g_layer_shell);
     if (use_span) {
@@ -1074,13 +1092,13 @@ int32_t purr_dmabuf_present_next(void) {
                           0, sh, dst_data, dst_lines);
                 if (feed_ensure_conn() == 0) {
                     if (!g_feed_sent_init) {
-                        FeedPacket init = { FEED_MAGIC, FEED_MSG_INIT, (uint32_t)dw, (uint32_t)dh, (uint32_t)g_feed_stride, 0 };
+                        FeedPacket init = { .magic = FEED_MAGIC, .kind = FEED_MSG_INIT, .w = (uint32_t)dw, .h = (uint32_t)dh, .stride = (uint32_t)g_feed_stride, .seq = 0 };
                         if (feed_send_pkt(&init, g_feed_shm_fd) == 0)
                             g_feed_sent_init = 1;
                     }
                     if (g_feed_sent_init) {
                         g_feed_seq++;
-                        FeedPacket fp = { FEED_MAGIC, FEED_MSG_FRAME, (uint32_t)dw, (uint32_t)dh, (uint32_t)sidx, g_feed_seq };
+                        FeedPacket fp = { .magic = FEED_MAGIC, .kind = FEED_MSG_FRAME, .w = (uint32_t)dw, .h = (uint32_t)dh, .stride = (uint32_t)sidx, .seq = g_feed_seq };
                         (void)feed_send_pkt(&fp, -1);
                         g_feed_slot = sidx ^ 1;
                     }

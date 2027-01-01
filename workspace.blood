@@ -1,4 +1,0 @@
-Workspace {
-    members: ["core", "core_abi", "runtime", "render", "video_dmabuf", "cli"]
-    toolchain: "0.0.27"
-}
