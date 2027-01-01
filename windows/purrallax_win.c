@@ -42,6 +42,7 @@ extern void purr_win_widgets_start(void);
 extern void purr_win_widgets_reload(void);
 extern void purr_win_widgets_set_edit(int edit_mode);
 extern void purr_win_widgets_stop(void);
+extern int purr_win_set_lockscreen_wp(const wchar_t *img_path);
 #include "vs_bc.h"
 #include "ps_rgb_bc.h"
 #include "ps_nv12_bc.h"
@@ -71,14 +72,58 @@ enum {
 };
 
 typedef struct { float x, y, u, v; } PurrVertex;
+
+typedef struct {
+    int active;
+    wchar_t path[MAX_PATH * 4];
+    wchar_t active_path[MAX_PATH * 4];
+    int is_image;
+    int has_frame;
+
+    ID3D11Texture2D *upload;
+    ID3D11ShaderResourceView *srv;
+    ID3D11ShaderResourceView *srv_y;
+    ID3D11ShaderResourceView *srv_uv;
+    ID3D11Texture2D *direct_tex;
+    ID3D11ShaderResourceView *direct_y;
+    ID3D11ShaderResourceView *direct_uv;
+    UINT direct_sub;
+    DXGI_FORMAT tex_fmt;
+    UINT tex_w, tex_h;
+    int is_nv12;
+
+    IMFSourceReader *reader;
+    UINT vid_w, vid_h;
+    LONG stride;
+    int flip_v;
+    double src_fps;
+    LONGLONG resume_ts;
+    LONGLONG skip_until_ts;
+    int skip_count;
+    ULONGLONG hold_start_ms;
+    int reader_suspended;
+
+    double qpc_start;
+    double base_ts;
+    double last_present;
+    int was_hold;
+    int ref_count;
+} PurrSource;
+
 typedef struct {
     HWND hwnd;
     IDXGISwapChain *swap;
     ID3D11RenderTargetView *rtv;
     RECT rc_screen;
+    RECT rc_work;
     int covered;
+    int fullscreen;
     int is_primary;
     int shown;
+    int mon_idx;
+    int source_idx;        /* index into g_sources[], or -1 if static-native/empty */
+    int is_static_native;  /* 1 if showing native Windows IDesktopWallpaper on this monitor */
+    wchar_t assigned_path[MAX_PATH * 4];
 } PurrSurface;
 
 static HINSTANCE g_inst = NULL;
@@ -87,23 +132,12 @@ static HWND g_desktop = NULL;
 static HWND g_defview = NULL;
 static int g_raised_desktop = 0;
 static PurrSurface g_mons[PURR_MAX_MONITORS];
+static PurrSource g_sources[PURR_MAX_MONITORS];
 static int g_mon_count = 0;
 static int g_enum_mon_idx = 0;
 
 static ID3D11Device *g_dev = NULL;
 static ID3D11DeviceContext *g_ctx = NULL;
-static ID3D11Texture2D *g_upload = NULL;
-static ID3D11ShaderResourceView *g_srv = NULL;
-static ID3D11ShaderResourceView *g_srv_y = NULL;
-static ID3D11ShaderResourceView *g_srv_uv = NULL;
-static ID3D11Texture2D *g_direct_tex = NULL;
-static ID3D11ShaderResourceView *g_direct_y = NULL;
-static ID3D11ShaderResourceView *g_direct_uv = NULL;
-static UINT g_direct_sub = 0;
-static DXGI_FORMAT g_tex_fmt = DXGI_FORMAT_UNKNOWN;
-static UINT g_tex_w = 0, g_tex_h = 0;
-static int g_is_nv12 = 0;
-static int g_has_frame = 0;
 static int g_d3d_sleeping = 0;
 
 /* Tiny preview target + named shared memory (active ONLY when Studio asks). */
@@ -124,17 +158,11 @@ static ID3D11Buffer *g_cb = NULL;
 static ID3D11SamplerState *g_samp_clamp = NULL;
 static ID3D11SamplerState *g_samp_border = NULL;
 
-static IMFSourceReader *g_reader = NULL;
 static IMFDXGIDeviceManager *g_mf_dxgi = NULL;
 static UINT g_mf_reset_token = 0;
-static UINT g_vid_w = 0, g_vid_h = 0;
-static LONG g_stride = 0;
-static int g_flip_v = 0;
-static double g_src_fps = 30.0;
-static LONGLONG g_resume_ts = 0;
-static int g_reader_suspended = 0;
 
 static wchar_t g_video[MAX_PATH * 4] = {0};
+static wchar_t g_mon_assignments[PURR_MAX_MONITORS][MAX_PATH * 4];
 static wchar_t g_cfg_path[MAX_PATH] = {0};
 static wchar_t g_exe_dir[MAX_PATH] = {0};
 static wchar_t g_icon_path[MAX_PATH] = {0};
@@ -162,14 +190,13 @@ static int g_static_fallback = 1;
 static int g_downscale_1080p = 0;
 static int g_translucent_bars = 0;
 static int g_dynamic_blur = 0;
+static int g_last_bar_mode = 0;
 static int g_depth_pct = 45;
-static wchar_t g_active_play_path[MAX_PATH * 4] = {0};
 static volatile LONG g_ds_busy = 0;
 static volatile LONG g_ds_ready = 0;
 static wchar_t g_ds_ready_src[MAX_PATH * 4] = {0};
 static wchar_t g_ds_ready_out[MAX_PATH * 4] = {0};
 static int g_speed_pct = 30;
-static int g_is_image = 0;
 static int g_locked = 0;
 static HANDLE g_mutex = NULL;
 static HANDLE g_ipc_thread = NULL;
@@ -178,12 +205,18 @@ static CRITICAL_SECTION g_cmd_lock;
 static unsigned long g_present_calls = 0;
 static purrallax_core_abi_PurrEngineC g_core = {0};
 
-static double g_qpc_freq = 0.0, g_qpc_start = 0.0;
-static double g_base_ts = -1.0, g_last_present = -1.0;
-static void reset_pacing(void) { g_base_ts = -1.0; g_last_present = -1.0; }
+static double g_qpc_freq = 0.0;
+static void reset_source_pacing(PurrSource *src) {
+    if (!src) return;
+    LARGE_INTEGER qpc; QueryPerformanceCounter(&qpc);
+    src->qpc_start = (double)qpc.QuadPart;
+    src->base_ts = -1.0;
+    src->last_present = -1.0;
+}
 
-/* Pending IPC apply path (marshalled safely onto main thread). */
+/* Pending IPC apply command (marshalled safely onto main thread). */
 static wchar_t g_pending_apply[MAX_PATH * 4] = {0};
+static int g_pending_apply_mon = -1; /* -1 = all displays, >=0 = specific display */
 static volatile LONG g_pending_apply_flag = 0;
 static volatile LONG g_pending_reload = 0;
 static volatile LONG g_pending_fit = 0;
@@ -252,11 +285,26 @@ static void load_config(void) {
     g_dynamic_blur = GetPrivateProfileIntW(PURR_CFG_SECTION, L"dynamic_blur", 0, g_cfg_path) ? 1 : 0;
     g_depth_pct = GetPrivateProfileIntW(PURR_CFG_SECTION, L"depth", 45, g_cfg_path);
     g_speed_pct = GetPrivateProfileIntW(PURR_CFG_SECTION, L"speed", 30, g_cfg_path);
+    for (int i = 0; i < PURR_MAX_MONITORS; i++) {
+        wchar_t key[32];
+        _snwprintf_s(key, ARRAYSIZE(key), _TRUNCATE, L"Display %d", i + 1);
+        g_mon_assignments[i][0] = L'\0';
+        GetPrivateProfileStringW(L"DisplayAssignments", key, L"", g_mon_assignments[i], ARRAYSIZE(g_mon_assignments[i]), g_cfg_path);
+    }
 }
 
 static void save_int(const wchar_t *key, int v) {
     wchar_t num[16]; _snwprintf_s(num, ARRAYSIZE(num), _TRUNCATE, L"%d", v);
     WritePrivateProfileStringW(PURR_CFG_SECTION, key, num, g_cfg_path);
+}
+
+static void save_mon_assignments(void) {
+    for (int i = 0; i < PURR_MAX_MONITORS; i++) {
+        wchar_t key[32];
+        _snwprintf_s(key, ARRAYSIZE(key), _TRUNCATE, L"Display %d", i + 1);
+        WritePrivateProfileStringW(L"DisplayAssignments", key,
+                                   g_mon_assignments[i][0] ? g_mon_assignments[i] : NULL, g_cfg_path);
+    }
 }
 
 static void save_config(void) {
@@ -278,6 +326,7 @@ static void save_config(void) {
     save_int(L"dynamic_blur", g_dynamic_blur);
     save_int(L"depth", g_depth_pct);
     save_int(L"speed", g_speed_pct);
+    save_mon_assignments();
 }
 
 static int get_auto_fps(void) {
@@ -418,25 +467,33 @@ static int ensure_preview_rt(void) {
     return 0;
 }
 
-static void release_direct_srv(void) {
-    if (g_direct_uv) { ID3D11ShaderResourceView_Release(g_direct_uv); g_direct_uv = NULL; }
-    if (g_direct_y) { ID3D11ShaderResourceView_Release(g_direct_y); g_direct_y = NULL; }
-    if (g_direct_tex) { ID3D11Texture2D_Release(g_direct_tex); g_direct_tex = NULL; }
-    g_direct_sub = 0;
+static void release_source_direct_srv(PurrSource *src) {
+    if (!src) return;
+    if (src->direct_uv) { ID3D11ShaderResourceView_Release(src->direct_uv); src->direct_uv = NULL; }
+    if (src->direct_y) { ID3D11ShaderResourceView_Release(src->direct_y); src->direct_y = NULL; }
+    if (src->direct_tex) { ID3D11Texture2D_Release(src->direct_tex); src->direct_tex = NULL; }
+    src->direct_sub = 0;
 }
 
-static void release_upload_tex(void) {
-    release_direct_srv();
-    if (g_srv_uv) { ID3D11ShaderResourceView_Release(g_srv_uv); g_srv_uv = NULL; }
-    if (g_srv_y) { ID3D11ShaderResourceView_Release(g_srv_y); g_srv_y = NULL; }
-    if (g_srv) { ID3D11ShaderResourceView_Release(g_srv); g_srv = NULL; }
-    if (g_upload) { ID3D11Texture2D_Release(g_upload); g_upload = NULL; }
-    g_tex_fmt = DXGI_FORMAT_UNKNOWN; g_tex_w = g_tex_h = 0; g_is_nv12 = 0; g_has_frame = 0;
+static void release_source_tex(PurrSource *src) {
+    if (!src) return;
+    release_source_direct_srv(src);
+    if (src->srv_uv) { ID3D11ShaderResourceView_Release(src->srv_uv); src->srv_uv = NULL; }
+    if (src->srv_y) { ID3D11ShaderResourceView_Release(src->srv_y); src->srv_y = NULL; }
+    if (src->srv) { ID3D11ShaderResourceView_Release(src->srv); src->srv = NULL; }
+    if (src->upload) { ID3D11Texture2D_Release(src->upload); src->upload = NULL; }
+    src->tex_fmt = DXGI_FORMAT_UNKNOWN; src->tex_w = src->tex_h = 0; src->is_nv12 = 0; src->has_frame = 0;
+}
+static void release_all_sources_d3d(void) {
+    for (int i = 0; i < PURR_MAX_MONITORS; i++) {
+        release_source_tex(&g_sources[i]);
+    }
 }
 static void release_surface(PurrSurface *s) {
     if (s->rtv) { ID3D11RenderTargetView_Release(s->rtv); s->rtv = NULL; }
     if (s->swap) { IDXGISwapChain_Release(s->swap); s->swap = NULL; }
     if (s->hwnd) { DestroyWindow(s->hwnd); s->hwnd = NULL; }
+    s->shown = 0;
 }
 static void destroy_monitors(void) {
     for (int i = 0; i < g_mon_count; i++) release_surface(&g_mons[i]);
@@ -446,9 +503,14 @@ static void release_mf_dxgi(void) {
     if (g_mf_dxgi) { IMFDXGIDeviceManager_Release(g_mf_dxgi); g_mf_dxgi = NULL; }
 }
 static void release_d3d(void) {
+    /* CRITICAL: guard destroy_monitors() with g_rebuilding so WM_DESTROY never
+     * schedules a spurious g_reattach storm! */
+    int prev_reb = g_rebuilding;
+    g_rebuilding = 1;
     destroy_monitors();
+    g_rebuilding = prev_reb;
     release_preview_rt();
-    release_upload_tex();
+    release_all_sources_d3d();
     release_mf_dxgi();
     if (g_samp_clamp) { ID3D11SamplerState_Release(g_samp_clamp); g_samp_clamp = NULL; }
     if (g_samp_border) { ID3D11SamplerState_Release(g_samp_border); g_samp_border = NULL; }
@@ -544,7 +606,10 @@ static int create_swapchain(PurrSurface *s) {
         hr = IDXGIFactory_CreateSwapChain(fac, (IUnknown *)g_dev, &sd, &s->swap);
     }
     IDXGIFactory_Release(fac);
-    if (FAILED(hr)) return -2;
+    if (FAILED(hr)) {
+        purr_log(L"purrallax-win: CreateSwapChain failed hr=0x%08lX\n", (unsigned long)hr);
+        return -2;
+    }
     ID3D11Texture2D *back = NULL;
     hr = IDXGISwapChain_GetBuffer(s->swap, 0, &IID_ID3D11Texture2D, (void **)&back);
     if (SUCCEEDED(hr)) {
@@ -571,16 +636,17 @@ static int resize_swapchain(PurrSurface *s) {
     return SUCCEEDED(hr) ? 0 : -1;
 }
 
-static int ensure_tex_fmt(UINT w, UINT h, DXGI_FORMAT fmt) {
+static int ensure_source_tex_fmt(PurrSource *src, UINT w, UINT h, DXGI_FORMAT fmt) {
+    if (!src) return -1;
     if (fmt == DXGI_FORMAT_NV12) { w &= ~1u; h &= ~1u; }
     if (!w || !h || !g_dev) return -1;
-    if (g_upload && g_tex_w == w && g_tex_h == h && g_tex_fmt == fmt) return 0;
-    release_upload_tex();
+    if (src->upload && src->tex_w == w && src->tex_h == h && src->tex_fmt == fmt) return 0;
+    release_source_tex(src);
     D3D11_TEXTURE2D_DESC td; ZeroMemory(&td, sizeof(td));
     td.Width = w; td.Height = h; td.MipLevels = 1; td.ArraySize = 1;
     td.Format = fmt; td.SampleDesc.Count = 1;
     td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    if (FAILED(ID3D11Device_CreateTexture2D(g_dev, &td, NULL, &g_upload))) return -1;
+    if (FAILED(ID3D11Device_CreateTexture2D(g_dev, &td, NULL, &src->upload))) return -1;
     if (fmt == DXGI_FORMAT_NV12) {
         D3D11_SHADER_RESOURCE_VIEW_DESC sd; ZeroMemory(&sd, sizeof(sd));
         sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
@@ -588,63 +654,63 @@ static int ensure_tex_fmt(UINT w, UINT h, DXGI_FORMAT fmt) {
         sd.Texture2DArray.FirstArraySlice = 0;
         sd.Texture2DArray.ArraySize = 1;
         sd.Format = DXGI_FORMAT_R8_UNORM;
-        HRESULT hr = ID3D11Device_CreateShaderResourceView(g_dev, (ID3D11Resource *)g_upload, &sd, &g_srv_y);
+        HRESULT hr = ID3D11Device_CreateShaderResourceView(g_dev, (ID3D11Resource *)src->upload, &sd, &src->srv_y);
         if (SUCCEEDED(hr)) {
             sd.Format = DXGI_FORMAT_R8G8_UNORM;
-            hr = ID3D11Device_CreateShaderResourceView(g_dev, (ID3D11Resource *)g_upload, &sd, &g_srv_uv);
+            hr = ID3D11Device_CreateShaderResourceView(g_dev, (ID3D11Resource *)src->upload, &sd, &src->srv_uv);
         }
-        if (FAILED(hr)) { release_upload_tex(); return -2; }
-        g_is_nv12 = 1;
+        if (FAILED(hr)) { release_source_tex(src); return -2; }
+        src->is_nv12 = 1;
     } else {
-        if (FAILED(ID3D11Device_CreateShaderResourceView(g_dev, (ID3D11Resource *)g_upload, NULL, &g_srv))) { release_upload_tex(); return -2; }
-        g_is_nv12 = 0;
+        if (FAILED(ID3D11Device_CreateShaderResourceView(g_dev, (ID3D11Resource *)src->upload, NULL, &src->srv))) { release_source_tex(src); return -2; }
+        src->is_nv12 = 0;
     }
-    g_tex_w = w; g_tex_h = h; g_tex_fmt = fmt;
+    src->tex_w = w; src->tex_h = h; src->tex_fmt = fmt;
     return 0;
 }
 
-static int bind_direct_nv12(ID3D11Texture2D *tex, UINT sub, UINT bw, UINT bh) {
-    if (!g_dev || !tex) return -1;
-    if (g_direct_tex == tex && g_direct_sub == sub && g_direct_y && g_direct_uv) {
-        g_tex_w = bw; g_tex_h = bh; g_tex_fmt = DXGI_FORMAT_NV12; g_is_nv12 = 1;
+static int bind_source_direct_nv12(PurrSource *src, ID3D11Texture2D *tex, UINT sub, UINT bw, UINT bh) {
+    if (!src || !g_dev || !tex) return -1;
+    if (src->direct_tex == tex && src->direct_sub == sub && src->direct_y && src->direct_uv) {
+        src->tex_w = bw; src->tex_h = bh; src->tex_fmt = DXGI_FORMAT_NV12; src->is_nv12 = 1;
         return 0;
     }
-    release_direct_srv();
+    release_source_direct_srv(src);
     D3D11_SHADER_RESOURCE_VIEW_DESC sd; ZeroMemory(&sd, sizeof(sd));
     sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
     sd.Texture2DArray.MipLevels = 1;
     sd.Texture2DArray.FirstArraySlice = sub;
     sd.Texture2DArray.ArraySize = 1;
     sd.Format = DXGI_FORMAT_R8_UNORM;
-    HRESULT hr = ID3D11Device_CreateShaderResourceView(g_dev, (ID3D11Resource *)tex, &sd, &g_direct_y);
+    HRESULT hr = ID3D11Device_CreateShaderResourceView(g_dev, (ID3D11Resource *)tex, &sd, &src->direct_y);
     if (SUCCEEDED(hr)) {
         sd.Format = DXGI_FORMAT_R8G8_UNORM;
-        hr = ID3D11Device_CreateShaderResourceView(g_dev, (ID3D11Resource *)tex, &sd, &g_direct_uv);
+        hr = ID3D11Device_CreateShaderResourceView(g_dev, (ID3D11Resource *)tex, &sd, &src->direct_uv);
     }
-    if (FAILED(hr)) { release_direct_srv(); return -2; }
+    if (FAILED(hr)) { release_source_direct_srv(src); return -2; }
     ID3D11Texture2D_AddRef(tex);
-    g_direct_tex = tex; g_direct_sub = sub;
-    g_tex_w = bw; g_tex_h = bh; g_tex_fmt = DXGI_FORMAT_NV12; g_is_nv12 = 1;
+    src->direct_tex = tex; src->direct_sub = sub;
+    src->tex_w = bw; src->tex_h = bh; src->tex_fmt = DXGI_FORMAT_NV12; src->is_nv12 = 1;
     return 0;
 }
 
-static void draw_quad_to_rtv(ID3D11RenderTargetView *rtv, float mw, float mh, int fit,
+static void draw_quad_to_rtv(PurrSource *src, ID3D11RenderTargetView *rtv, float mw, float mh, int fit,
                              int use_span, RECT span_virt, RECT mon_virt) {
-    if (!g_ctx || !rtv || mw <= 0 || mh <= 0) return;
-    ID3D11ShaderResourceView *ry = g_direct_y ? g_direct_y : g_srv_y;
-    ID3D11ShaderResourceView *ruv = g_direct_uv ? g_direct_uv : g_srv_uv;
-    if (g_is_nv12 ? (!ry || !ruv || !g_ps_nv12) : (!g_srv || !g_ps)) return;
+    if (!src || !g_ctx || !rtv || mw <= 0 || mh <= 0) return;
+    ID3D11ShaderResourceView *ry = src->direct_y ? src->direct_y : src->srv_y;
+    ID3D11ShaderResourceView *ruv = src->direct_uv ? src->direct_uv : src->srv_uv;
+    if (src->is_nv12 ? (!ry || !ruv || !g_ps_nv12) : (!src->srv || !g_ps)) return;
     UINT stride = sizeof(PurrVertex), offset = 0;
     ID3D11DeviceContext_IASetInputLayout(g_ctx, g_layout);
     ID3D11DeviceContext_IASetVertexBuffers(g_ctx, 0, 1, &g_vb, &stride, &offset);
     ID3D11DeviceContext_IASetPrimitiveTopology(g_ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
     ID3D11DeviceContext_VSSetShader(g_ctx, g_vs, NULL, 0);
-    if (g_is_nv12) {
+    if (src->is_nv12) {
         ID3D11ShaderResourceView *srvs[2] = { ry, ruv };
         ID3D11DeviceContext_PSSetShader(g_ctx, g_ps_nv12, NULL, 0);
         ID3D11DeviceContext_PSSetShaderResources(g_ctx, 0, 2, srvs);
     } else {
-        ID3D11ShaderResourceView *srvs[2] = { g_srv, NULL };
+        ID3D11ShaderResourceView *srvs[2] = { src->srv, NULL };
         ID3D11DeviceContext_PSSetShader(g_ctx, g_ps, NULL, 0);
         ID3D11DeviceContext_PSSetShaderResources(g_ctx, 0, 2, srvs);
     }
@@ -652,7 +718,7 @@ static void draw_quad_to_rtv(ID3D11RenderTargetView *rtv, float mw, float mh, in
     ID3D11DeviceContext_PSSetSamplers(g_ctx, 0, 1, &samp);
 
     float sx = 1.f, sy = 1.f, ox = 0.f, oy = 0.f;
-    float tw = (float)(g_vid_w ? g_vid_w : g_tex_w), th = (float)(g_vid_h ? g_vid_h : g_tex_h);
+    float tw = (float)(src->vid_w ? src->vid_w : src->tex_w), th = (float)(src->vid_h ? src->vid_h : src->tex_h);
     float vw = use_span ? (float)(span_virt.right - span_virt.left) : mw;
     float vh = use_span ? (float)(span_virt.bottom - span_virt.top) : mh;
     if (tw > 0 && th > 0 && vw > 0 && vh > 0) {
@@ -661,8 +727,8 @@ static void draw_quad_to_rtv(ID3D11RenderTargetView *rtv, float mw, float mh, in
         else if (fit == 1) { if (var > mar) { sy = var / mar; oy = (1.f - sy) * 0.5f; } else { sx = mar / var; ox = (1.f - sx) * 0.5f; } }
         else { sx = vw / tw; sy = vh / th; ox = (1.f - sx) * 0.5f; oy = (1.f - sy) * 0.5f; }
     }
-    if (g_tex_w > 0 && g_tex_h > 0 && g_vid_w > 0 && g_vid_h > 0 && (g_vid_w < g_tex_w || g_vid_h < g_tex_h)) {
-        float cx = (float)g_vid_w / (float)g_tex_w, cy = (float)g_vid_h / (float)g_tex_h;
+    if (src->tex_w > 0 && src->tex_h > 0 && src->vid_w > 0 && src->vid_h > 0 && (src->vid_w < src->tex_w || src->vid_h < src->tex_h)) {
+        float cx = (float)src->vid_w / (float)src->tex_w, cy = (float)src->vid_h / (float)src->tex_h;
         sx *= cx; ox *= cx; sy *= cy; oy *= cy;
     }
     if (use_span && vw > 0 && vh > 0) {
@@ -670,7 +736,7 @@ static void draw_quad_to_rtv(ID3D11RenderTargetView *rtv, float mw, float mh, in
         float mx1 = (float)(mon_virt.right - span_virt.left) / vw, my1 = (float)(mon_virt.bottom - span_virt.top) / vh;
         ox += sx * mx0; oy += sy * my0; sx *= (mx1 - mx0); sy *= (my1 - my0);
     }
-    if (g_flip_v) { sy = -sy; oy = 1.f - oy; }
+    if (src->flip_v) { sy = -sy; oy = 1.f - oy; }
     float params[4] = { sx, sy, ox, oy };
     D3D11_MAPPED_SUBRESOURCE cb;
     if (SUCCEEDED(ID3D11DeviceContext_Map(g_ctx, (ID3D11Resource *)g_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &cb))) {
@@ -684,18 +750,17 @@ static void draw_quad_to_rtv(ID3D11RenderTargetView *rtv, float mw, float mh, in
     ID3D11DeviceContext_Draw(g_ctx, 4, 0);
 }
 
-static void update_preview_shm(void) {
-    if (!g_preview_active || !g_has_frame || !g_ctx) return;
+static void update_preview_shm(PurrSource *src) {
+    if (!src || !g_preview_active || !src->has_frame || !g_ctx) return;
     ULONGLONG now = GetTickCount64();
     if (now - g_last_prev_ms < 32) return; /* smooth ~30 fps preview */
     g_last_prev_ms = now;
     if (ensure_preview_rt() != 0) return;
     RECT zero = {0};
-    draw_quad_to_rtv(g_prev_rtv, (float)PURR_PREV_W, (float)PURR_PREV_H, 0, 0, zero, zero);
+    draw_quad_to_rtv(src, g_prev_rtv, (float)PURR_PREV_W, (float)PURR_PREV_H, 0, 0, zero, zero);
     ID3D11DeviceContext_CopyResource(g_ctx, (ID3D11Resource *)g_prev_stage, (ID3D11Resource *)g_prev_tex);
     D3D11_MAPPED_SUBRESOURCE map;
     if (SUCCEEDED(ID3D11DeviceContext_Map(g_ctx, (ID3D11Resource *)g_prev_stage, 0, D3D11_MAP_READ, 0, &map))) {
-        /* Even/odd seqlock prevents tearing in Studio without blocking locks. */
         LONG s = g_shm->seq;
         if (s & 1) s++;
         InterlockedExchange(&g_shm->seq, s + 1);
@@ -712,103 +777,173 @@ static void update_preview_shm(void) {
     }
 }
 
-static void present_current(void) {
-    if (!g_ctx || !g_has_frame) return;
-    RECT virt = {
-        GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN),
-        GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN),
-        GetSystemMetrics(SM_YVIRTUALSCREEN) + GetSystemMetrics(SM_CYVIRTUALSCREEN)
-    };
-    int use_span = (g_arrangement_idx == 1 && g_display_idx < 0 && g_mon_count > 1);
+static int has_any_d3d_monitor(void) {
+    for (int i = 0; i < g_mon_count; i++)
+        if (!g_mons[i].is_static_native && g_mons[i].source_idx >= 0) return 1;
+    return 0;
+}
+
+static int all_d3d_sources_images(void) {
+    int saw = 0;
+    for (int i = 0; i < PURR_MAX_MONITORS; i++) {
+        if (!g_sources[i].active) continue;
+        saw = 1;
+        if (!g_sources[i].is_image) return 0;
+    }
+    return saw;
+}
+
+static int any_source_has_frame(void) {
+    for (int i = 0; i < PURR_MAX_MONITORS; i++)
+        if (g_sources[i].active && g_sources[i].has_frame) return 1;
+    return 0;
+}
+
+static void get_virt_rect(RECT *out) {
+    out->left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    out->top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    out->right = out->left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    out->bottom = out->top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+}
+
+static void present_source(int src_idx) {
+    if (!g_ctx || src_idx < 0 || src_idx >= PURR_MAX_MONITORS) return;
+    PurrSource *src = &g_sources[src_idx];
+    if (!src->active || !src->has_frame) return;
+    RECT virt; get_virt_rect(&virt);
+    int use_span = (g_arrangement_idx == 1 && g_mon_count > 1 && src->ref_count > 1);
     int did_vsync = 0;
     for (int i = 0; i < g_mon_count; i++) {
         PurrSurface *s = &g_mons[i];
-        /* Per-monitor occlusion culling: skip rendering covered monitors! */
-        if ((g_pause_covered || g_pause_fullscreen) && s->covered && !g_preview_active) continue;
+        if (s->is_static_native || s->source_idx != src_idx) continue;
+        if (s->shown && !g_preview_active &&
+            ((g_pause_covered && s->covered) || (g_pause_fullscreen && s->fullscreen)))
+            continue;
         if (!s->rtv || !s->swap || !IsWindow(s->hwnd)) continue;
         RECT cr; GetClientRect(s->hwnd, &cr);
-        draw_quad_to_rtv(s->rtv, (float)(cr.right - cr.left), (float)(cr.bottom - cr.top),
+        draw_quad_to_rtv(src, s->rtv, (float)(cr.right - cr.left), (float)(cr.bottom - cr.top),
                          g_mode, use_span, virt, s->rc_screen);
-        /* VSync only on the first visible monitor to avoid multi-monitor double-VBlank stalls. */
         IDXGISwapChain_Present(s->swap, did_vsync ? 0 : 1, 0);
         did_vsync = 1;
-        /* Reveal host window only after the first real frame is presented so an
-           uninitialized black swapchain is never flashed over the desktop! */
         if (!s->shown) { ShowWindow(s->hwnd, SW_SHOWNA); s->shown = 1; }
         g_present_calls++;
     }
-    if (g_preview_active) update_preview_shm();
-    else if (g_prev_tex) release_preview_rt();
+    if (g_preview_active) {
+        int pref = (g_display_idx >= 0 && g_display_idx < g_mon_count && g_mons[g_display_idx].source_idx >= 0)
+                   ? g_mons[g_display_idx].source_idx : src_idx;
+        if (pref == src_idx) update_preview_shm(src);
+    } else if (g_prev_tex) {
+        release_preview_rt();
+    }
 }
 
-/* Returns 1 if the frame should be rendered & presented, 0 to skip (when capping
-   e.g. a 60 fps video to 30/24 fps — saves 3D/DWM GPU usage while keeping 1.0x speed!). */
-static int pace_frame(LONGLONG ts) {
+static void present_current(void) {
+    for (int i = 0; i < PURR_MAX_MONITORS; i++)
+        if (g_sources[i].active && g_sources[i].has_frame) present_source(i);
+}
+
+/* Returns 1 if the frame should be rendered & presented, 0 to skip (keeps 1.0x speed). */
+static int pace_source_frame(PurrSource *src, LONGLONG ts, int allow_sleep) {
     LARGE_INTEGER qpc; QueryPerformanceCounter(&qpc);
-    double now = ((double)qpc.QuadPart - g_qpc_start) / g_qpc_freq;
+    double now = ((double)qpc.QuadPart - src->qpc_start) / g_qpc_freq;
     double rel = now;
     if (ts >= 0) {
         double t = (double)ts / 10000000.0;
-        if (g_base_ts < 0.0 || t < g_base_ts - 0.5) {
-            g_base_ts = t; g_qpc_start = (double)qpc.QuadPart; now = 0.0;
+        if (src->base_ts < 0.0 || t < src->base_ts - 0.5) {
+            src->base_ts = t; src->qpc_start = (double)qpc.QuadPart; now = 0.0;
         }
-        rel = t - g_base_ts;
+        rel = t - src->base_ts;
     }
     int eff_fps = (g_cap_fps <= 0) ? get_auto_fps() : g_cap_fps;
     double interval = 1.0 / (double)(eff_fps > 0 ? eff_fps : 60);
-    /* Check the FPS cap against the target presentation time FIRST so dropped
-       frames never sleep (keeps exact 1.0x speed with zero wasted timer jitter). */
-    if (g_has_frame && g_last_present >= 0.0 && (rel - g_last_present) < interval * 0.92)
+    if (src->has_frame && src->last_present >= 0.0 && (rel - src->last_present) < interval * 0.92)
         return 0;
-    if (rel > now) {
+    if (allow_sleep && rel > now) {
         double wait = (rel - now) * 1000.0;
         if (wait > 1.0 && wait < 1000.0) Sleep((DWORD)wait);
         QueryPerformanceCounter(&qpc);
-        now = ((double)qpc.QuadPart - g_qpc_start) / g_qpc_freq;
+        now = ((double)qpc.QuadPart - src->qpc_start) / g_qpc_freq;
     }
-    g_last_present = rel > now ? rel : now;
+    src->last_present = rel > now ? rel : now;
     return 1;
 }
 
 /* ------------------------------------------------------------------ MF */
-static void suspend_decoder_and_trim(void) {
-    int did = 0;
-    /* Release the direct DXVA array reference immediately on pause so the driver
-       can reclaim the entire multi-frame DPB pool! Preserve the single paused
-       frame in g_upload if we had been rendering zero-copy. */
-    if (g_direct_tex && g_ctx && g_tex_w > 0 && g_tex_h > 0 && g_tex_fmt == DXGI_FORMAT_NV12) {
-        if (ensure_tex_fmt(g_tex_w, g_tex_h, DXGI_FORMAT_NV12) == 0) {
-            D3D11_BOX box = { 0, 0, 0, g_tex_w, g_tex_h, 1 };
-            ID3D11DeviceContext_CopySubresourceRegion(g_ctx, (ID3D11Resource *)g_upload, 0, 0, 0, 0,
-                                                      (ID3D11Resource *)g_direct_tex, g_direct_sub, &box);
-        }
-        release_direct_srv();
-        did = 1;
-    } else if (g_direct_tex) {
-        release_direct_srv();
-        did = 1;
-    }
-    if (g_reader) { IMFSourceReader_Release(g_reader); g_reader = NULL; g_reader_suspended = 1; did = 1; }
-    if (g_mf_dxgi) { release_mf_dxgi(); did = 1; }
-    if (g_prev_tex) { release_preview_rt(); did = 1; }
-    if (did) {
-        if (g_ctx) { ID3D11DeviceContext_ClearState(g_ctx); ID3D11DeviceContext_Flush(g_ctx); }
-        if (g_dev) {
-            IDXGIDevice3 *d3 = NULL;
-            if (SUCCEEDED(ID3D11Device_QueryInterface(g_dev, &IID_IDXGIDevice3, (void **)&d3)) && d3) {
-                IDXGIDevice3_Trim(d3);
-                IDXGIDevice3_Release(d3);
-            }
-        }
-        purr_log(L"purrallax-win: suspended decoder+mgr & trimmed (ts=%.2fs)\n", (double)g_resume_ts / 10000000.0);
+static void trim_ws_proc(void) {
+    SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
+}
+
+static void cleanup_old_v2_cache(void) {
+    wchar_t base[MAX_PATH] = {0}, pat[MAX_PATH + 64];
+    if (!GetEnvironmentVariableW(L"LOCALAPPDATA", base, ARRAYSIZE(base))) return;
+    _snwprintf_s(pat, ARRAYSIZE(pat), _TRUNCATE, L"%s\\Purrallax\\cache\\1080p_v2_*.mp4", base);
+    WIN32_FIND_DATAW fd;
+    HANDLE hf = FindFirstFileW(pat, &fd);
+    if (hf != INVALID_HANDLE_VALUE) {
+        do {
+            wchar_t full[MAX_PATH + 64];
+            _snwprintf_s(full, ARRAYSIZE(full), _TRUNCATE, L"%s\\Purrallax\\cache\\%s", base, fd.cFileName);
+            DeleteFileW(full);
+        } while (FindNextFileW(hf, &fd));
+        FindClose(hf);
     }
 }
 
-static void close_video_reader(void) {
-    if (g_reader) { IMFSourceReader_Release(g_reader); g_reader = NULL; }
-    g_reader_suspended = 0; g_resume_ts = 0;
-    release_upload_tex();
-    g_vid_w = g_vid_h = 0;
+static void suspend_source_decoder(PurrSource *src) {
+    if (!src || !src->active || src->is_image) return;
+    int did = 0;
+    if (src->direct_tex && g_ctx && src->tex_w > 0 && src->tex_h > 0 && src->tex_fmt == DXGI_FORMAT_NV12) {
+        /* AddRef direct_tex BEFORE ensure_source_tex_fmt(): when src->upload does not exist yet
+         * (zero-copy direct-SRV mode), ensure_source_tex_fmt() calls release_source_tex() which
+         * destroys and NULLs src->direct_tex and clears src->has_frame! */
+        ID3D11Texture2D *dtex = src->direct_tex;
+        UINT dsub = src->direct_sub;
+        UINT tw = src->tex_w, th = src->tex_h;
+        int had_frame = src->has_frame;
+        ID3D11Texture2D_AddRef(dtex);
+        if (ensure_source_tex_fmt(src, tw, th, DXGI_FORMAT_NV12) == 0) {
+            D3D11_BOX box = { 0, 0, 0, tw, th, 1 };
+            ID3D11DeviceContext_CopySubresourceRegion(g_ctx, (ID3D11Resource *)src->upload, 0, 0, 0, 0,
+                                                      (ID3D11Resource *)dtex, dsub, &box);
+            src->has_frame = had_frame;
+        }
+        ID3D11Texture2D_Release(dtex);
+        release_source_direct_srv(src);
+        did = 1;
+    } else if (src->direct_tex) {
+        release_source_direct_srv(src);
+        did = 1;
+    }
+    if (src->reader) { IMFSourceReader_Release(src->reader); src->reader = NULL; src->reader_suspended = 1; did = 1; }
+    if (did) {
+        purr_log(L"purrallax-win: suspended source decoder %s (ts=%.2fs)\n", src->path, (double)src->resume_ts / 10000000.0);
+    }
+}
+
+static void suspend_all_decoders_and_trim(void) {
+    for (int i = 0; i < PURR_MAX_MONITORS; i++) suspend_source_decoder(&g_sources[i]);
+    if (g_mf_dxgi) release_mf_dxgi();
+    if (g_prev_tex) release_preview_rt();
+    if (g_ctx) { ID3D11DeviceContext_ClearState(g_ctx); ID3D11DeviceContext_Flush(g_ctx); }
+    if (g_dev) {
+        IDXGIDevice3 *d3 = NULL;
+        if (SUCCEEDED(ID3D11Device_QueryInterface(g_dev, &IID_IDXGIDevice3, (void **)&d3)) && d3) {
+            IDXGIDevice3_Trim(d3);
+            IDXGIDevice3_Release(d3);
+        }
+    }
+    trim_ws_proc();
+}
+
+static void close_source(PurrSource *src) {
+    if (!src) return;
+    if (src->reader) { IMFSourceReader_Release(src->reader); src->reader = NULL; }
+    release_source_tex(src);
+    ZeroMemory(src, sizeof(*src));
+}
+
+static void close_all_sources(void) {
+    for (int i = 0; i < PURR_MAX_MONITORS; i++) close_source(&g_sources[i]);
 }
 
 static void query_media_type(IMFSourceReader *reader, UINT *out_w, UINT *out_h, LONG *out_stride, double *out_fps) {
@@ -833,7 +968,7 @@ static void query_media_type(IMFSourceReader *reader, UINT *out_w, UINT *out_h, 
     }
 }
 
-static IMFSourceReader *open_video_reader(const wchar_t *path) {
+static IMFSourceReader *open_video_reader(const wchar_t *path, PurrSource *src) {
     static const GUID *rgb_subtypes[] = { &MFVideoFormat_RGB32, &MFVideoFormat_ARGB32 };
     init_mf_dxgi();
     for (int attempt = 0; attempt < 4; attempt++) {
@@ -868,8 +1003,8 @@ static IMFSourceReader *open_video_reader(const wchar_t *path) {
                     LONG stride = 0; UINT w = 0, h = 0; double fps = 30.0;
                     query_media_type(reader, &w, &h, &stride, &fps);
                     if (w > 0 && h > 0) {
-                        g_vid_w = w; g_vid_h = h; g_stride = stride; g_src_fps = fps; g_flip_v = 0;
-                        purr_log(L"purrallax-win: decode gpu-nv12 %ux%u fps=%.2f\n", w, h, fps);
+                        src->vid_w = w; src->vid_h = h; src->stride = stride; src->src_fps = fps; src->flip_v = 0;
+                        purr_log(L"purrallax-win: decode gpu-nv12 %ux%u fps=%.2f (%s)\n", w, h, fps, path);
                         return reader;
                     }
                 }
@@ -887,8 +1022,8 @@ static IMFSourceReader *open_video_reader(const wchar_t *path) {
                 LONG stride = 0; UINT w = 0, h = 0; double fps = 30.0;
                 query_media_type(reader, &w, &h, &stride, &fps);
                 DXGI_FORMAT fmt = (i == 0 && attempt == 1) ? DXGI_FORMAT_B8G8R8X8_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM;
-                if (w > 0 && h > 0 && ensure_tex_fmt(w, h, fmt) == 0) {
-                    g_vid_w = w; g_vid_h = h; g_stride = stride; g_src_fps = fps; g_flip_v = (stride < 0) ? 1 : 0;
+                if (w > 0 && h > 0 && ensure_source_tex_fmt(src, w, h, fmt) == 0) {
+                    src->vid_w = w; src->vid_h = h; src->stride = stride; src->src_fps = fps; src->flip_v = (stride < 0) ? 1 : 0;
                     return reader;
                 }
             }
@@ -984,20 +1119,18 @@ static void apply_taskbar_accent_hwnd(HWND tray, int mode) {
     PurrWinCompAttrData data = { 19 /* WCA_ACCENT_POLICY */, &pol, (ULONG)sizeof(pol) };
 
     if (mode == 2) {
-        /* Crisp frosted glass matching GNOME Blur-my-Shell: low tint alpha so wallpaper colors glow cleanly */
-        pol.AccentState = PURR_ACCENT_ENABLE_ACRYLICBLURBEHIND;
+        /* Silky-smooth Blur-my-Shell frosted glass via DWM BLURBEHIND paired with
+         * purrallax_tap.dll clearing Explorer's XAML BackgroundFill/Stroke!
+         * Zero black boxes, zero Win11 Acrylic unfocus drops, works on ALL monitors! */
+        pol.AccentState = PURR_ACCENT_ENABLE_BLURBEHIND;
         pol.AccentFlags = 0;
-        pol.GradientColor = 0x1E16161Bu;
-        if (!g_set_wca(tray, &data)) {
-            pol.AccentState = PURR_ACCENT_ENABLE_BLURBEHIND;
-            pol.GradientColor = 0x1416161Bu;
-            g_set_wca(tray, &data);
-        }
+        pol.GradientColor = 0x1416161Bu;
+        g_set_wca(tray, &data);
     } else if (mode == 1) {
-        /* Crystal-clear translucent glass */
+        /* Crystal-clear translucent glass (prevents Win11 solid-black ACCENT_DISABLED flash!) */
         pol.AccentState = PURR_ACCENT_ENABLE_TRANSPARENTGRADIENT;
         pol.AccentFlags = 0;
-        pol.GradientColor = 0x08101014u;
+        pol.GradientColor = 0x01000000u;
         g_set_wca(tray, &data);
     } else {
         pol.AccentState = PURR_ACCENT_DISABLED;
@@ -1045,23 +1178,16 @@ typedef int (*PFN_purr_tap_attach)(int);
 typedef void (*PFN_purr_tap_set_mode)(int);
 typedef void (*PFN_purr_tap_detach)(void);
 typedef int (*PFN_purr_tap_is_attached)(void);
-typedef int (*PFN_purr_tap_has_xaml_blur)(void);
 static HMODULE g_tap_mod = NULL;
 static PFN_purr_tap_attach g_tap_attach = NULL;
 static PFN_purr_tap_set_mode g_tap_set_mode = NULL;
 static PFN_purr_tap_detach g_tap_detach = NULL;
 static PFN_purr_tap_is_attached g_tap_is_attached = NULL;
-static PFN_purr_tap_has_xaml_blur g_tap_has_xaml_blur = NULL;
 static int g_tap_active = 0;
 
 static void reapply_bars_soon(int mode) {
     if (mode <= 0) return;
-    if (mode == 2 && g_tap_active && g_tap_has_xaml_blur && g_tap_has_xaml_blur()) {
-        /* XamlBlurBrush is active natively inside Explorer — never touch WCA! */
-        return;
-    }
     reapply_taskbars_only(mode);
-    /* Re-apply once Explorer's focus/maximize/flyout transition finishes (zero idle polling!) */
     if (g_ctrl) {
         SetTimer(g_ctrl, PURR_TIMER_BAR, 160, NULL);
         SetTimer(g_ctrl, PURR_TIMER_BAR2, 420, NULL);
@@ -1139,7 +1265,6 @@ static void sync_win11_tap(int mode, int is_shutdown) {
             g_tap_set_mode = (PFN_purr_tap_set_mode)GetProcAddress(g_tap_mod, "purr_tap_set_mode");
             g_tap_detach = (PFN_purr_tap_detach)GetProcAddress(g_tap_mod, "purr_tap_detach");
             g_tap_is_attached = (PFN_purr_tap_is_attached)GetProcAddress(g_tap_mod, "purr_tap_is_attached");
-            g_tap_has_xaml_blur = (PFN_purr_tap_has_xaml_blur)GetProcAddress(g_tap_mod, "purr_tap_has_xaml_blur");
         }
     }
     if (!g_tap_mod) return;
@@ -1159,32 +1284,59 @@ static void sync_win11_tap(int mode, int is_shutdown) {
 static void apply_taskbar_appearance(int force_disable) {
     int mode = force_disable ? 0 : purr_core_bar_accent_mode(g_translucent_bars, g_dynamic_blur);
     sync_win11_tap(mode, force_disable);
-    int native_blur = (mode == 2 && g_tap_active && g_tap_has_xaml_blur && g_tap_has_xaml_blur());
-    sync_shell_event_hook(mode > 0 && !native_blur);
-    /* When native XamlBlurBrush is active inside Explorer's visual tree, keep WCA disabled
-     * so DWM renders zero-flicker HostBackdrop+GaussianBlur directly (no Control Center / fullscreen drop!). */
-    EnumWindows(enum_tray_cb, (LPARAM)(native_blur ? 0 : mode));
+    /* Verified live on Win11 25H2 (both monitors!):
+     * - Mode 1 (Clear): purrallax_tap.dll clears XAML + WCA=2 (TRANSPARENTGRADIENT 0x01000000)
+     *   -> crystal-clear on BOTH monitors with zero black bar when toggling Blur <-> Clear!
+     * - Mode 2 (Blur): purrallax_tap.dll clears XAML + WCA=3 (ACCENT_ENABLE_BLURBEHIND 0x1416161B)
+     *   -> silky-smooth Gaussian blur on BOTH monitors, survives Control Center & Alt+Tab! */
+    int use_wca = (mode > 0);
+    sync_shell_event_hook(use_wca);
+    if (use_wca) {
+        EnumWindows(enum_tray_cb, (LPARAM)mode);
+    } else if (g_last_bar_mode > 0 || force_disable) {
+        EnumWindows(enum_tray_cb, 0);
+    }
+    g_last_bar_mode = mode;
 }
 
 static volatile LONG g_pending_bars = 0;
 
 /* ------------------------------------------------------------------ occlusion */
-typedef struct { RECT mon; int covered; int fullscreen; } CoverCtx;
+typedef struct { RECT mon; RECT work; int covered; int fullscreen; } CoverCtx;
 static int is_ignorable_window(HWND h) {
     if (!h || !IsWindowVisible(h) || IsIconic(h)) return 1;
+    /* Ignore tool windows and click-through transparent overlays (tray flyouts, tooltips,
+     * Screen-capture / gaming / PowerToys helpers) so right-clicking ANY tray icon never pauses! */
+    LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+    if ((ex & WS_EX_TOOLWINDOW) || (ex & WS_EX_TRANSPARENT)) return 1;
     wchar_t cls[96]; if (!GetClassNameW(h, cls, ARRAYSIZE(cls))) return 1;
     if (!wcscmp(cls, L"Progman") || !wcscmp(cls, L"WorkerW") || !wcscmp(cls, L"Shell_TrayWnd") ||
         !wcscmp(cls, L"Shell_SecondaryTrayWnd") || !wcscmp(cls, L"PurrallaxWinHost") ||
         !wcscmp(cls, L"PurrallaxStudioD2D") || !wcscmp(cls, L"PurrallaxClayStudio") ||
-        !wcscmp(cls, L"PurrallaxWidgetWnd") || !wcscmp(cls, L"PurrallaxWinControl")) return 1;
+        !wcscmp(cls, L"PurrallaxWidgetWnd") || !wcscmp(cls, L"PurrallaxWinControl") ||
+        !wcscmp(cls, L"#32768") || !wcscmp(cls, L"NotifyIconOverflowWindow") ||
+        !wcscmp(cls, L"TopLevelWindowForOverflowXamlIsland") ||
+        !wcscmp(cls, L"XamlExplorerHostIslandWindow") ||
+        !wcscmp(cls, L"ControlCenterWindow") ||
+        !wcscmp(cls, L"Windows.UI.Core.CoreWindow") ||
+        !wcscmp(cls, L"MultitaskingViewFrame") ||
+        !wcscmp(cls, L"TaskListThumbnailWnd") ||
+        !wcscmp(cls, L"Tooltips_class32") ||
+        !wcscmp(cls, L"ThumbnailDeviceHelperWnd")) return 1;
+    /* Skip zero-alpha layered windows (invisible message/helper overlays spanning the screen) */
+    if (ex & WS_EX_LAYERED) {
+        BYTE alpha = 255; DWORD lflags = 0;
+        if (GetLayeredWindowAttributes(h, NULL, &alpha, &lflags) && (lflags & LWA_ALPHA) && alpha < 20)
+            return 1;
+    }
     DWORD cloaked = 0;
     if (SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return 1;
     return 0;
 }
 
 static int rect_covers_mon(const RECT *r, const RECT *mon) {
-    return (r->left <= mon->left + 4 && r->top <= mon->top + 4 &&
-            r->right >= mon->right - 4 && r->bottom >= mon->bottom - 4);
+    return (r->left <= mon->left + 6 && r->top <= mon->top + 6 &&
+            r->right >= mon->right - 6 && r->bottom >= mon->bottom - 6);
 }
 
 static int window_covers_mon(HWND h, const RECT *mon) {
@@ -1200,47 +1352,65 @@ static BOOL CALLBACK cover_window_cb(HWND h, LPARAM lp) {
     CoverCtx *ctx = (CoverCtx *)lp;
     if (ctx->covered && ctx->fullscreen) return FALSE;
     if (is_ignorable_window(h)) return TRUE;
-    /* Ignore small owned tool windows/dialogs, but never skip fullscreen owned video players */
     if (window_covers_mon(h, &ctx->mon)) {
         ctx->covered = 1;
         ctx->fullscreen = 1;
         return FALSE;
     }
+    if (IsZoomed(h) && window_covers_mon(h, &ctx->work)) {
+        ctx->covered = 1;
+    }
     return TRUE;
 }
 
-/* Single-pass check: updates per-monitor `covered` flags AND detects fullscreen
-   windows on ANY monitor (browsers, YouTube, games, D3D exclusive, UWP apps) */
+/* Single-pass check: updates per-monitor `covered` (maximized) AND `fullscreen` flags
+   independently on EACH monitor (browsers, YouTube, games, D3D exclusive, UWP apps)! */
 static int update_occlusion_and_fs(int *out_fs) {
     if (out_fs) *out_fs = 0;
     if (g_mon_count == 0) return 0;
-    int all = 1, any_fs = 0;
 
-    /* Fast path: check foreground window directly first */
+    for (int i = 0; i < g_mon_count; i++) {
+        CoverCtx ctx = { g_mons[i].rc_screen, g_mons[i].rc_work, 0, 0 };
+        EnumWindows(cover_window_cb, (LPARAM)&ctx);
+        g_mons[i].covered = ctx.covered;
+        g_mons[i].fullscreen = ctx.fullscreen;
+    }
     HWND fg = GetForegroundWindow();
     if (fg) fg = GetAncestor(fg, GA_ROOT);
     if (fg && !is_ignorable_window(fg)) {
         for (int i = 0; i < g_mon_count; i++) {
             if (window_covers_mon(fg, &g_mons[i].rc_screen)) {
                 g_mons[i].covered = 1;
-                any_fs = 1;
+                g_mons[i].fullscreen = 1;
+            } else if (IsZoomed(fg) && window_covers_mon(fg, &g_mons[i].rc_work)) {
+                g_mons[i].covered = 1;
             }
         }
     }
-
-    for (int i = 0; i < g_mon_count; i++) {
-        CoverCtx ctx = { g_mons[i].rc_screen, 0, 0 };
-        EnumWindows(cover_window_cb, (LPARAM)&ctx);
-        g_mons[i].covered = ctx.covered;
-        if (!ctx.covered) all = 0;
-        if (ctx.fullscreen) any_fs = 1;
+    if (fg && !is_ignorable_window(fg)) {
+        QUERY_USER_NOTIFICATION_STATE st = QUNS_ACCEPTS_NOTIFICATIONS;
+        if (SUCCEEDED(SHQueryUserNotificationState(&st)) &&
+            (st == QUNS_RUNNING_D3D_FULL_SCREEN || st == QUNS_PRESENTATION_MODE)) {
+            HMONITOR fm = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO fmi; fmi.cbSize = sizeof(fmi);
+            if (fm && GetMonitorInfoW(fm, &fmi)) {
+                for (int i = 0; i < g_mon_count; i++) {
+                    if (g_mons[i].rc_screen.left == fmi.rcMonitor.left &&
+                        g_mons[i].rc_screen.top == fmi.rcMonitor.top) {
+                        g_mons[i].fullscreen = 1;
+                        g_mons[i].covered = 1;
+                    }
+                }
+            }
+        }
     }
-    QUERY_USER_NOTIFICATION_STATE st = QUNS_ACCEPTS_NOTIFICATIONS;
-    if (SUCCEEDED(SHQueryUserNotificationState(&st)) &&
-        (st == QUNS_RUNNING_D3D_FULL_SCREEN || st == QUNS_PRESENTATION_MODE))
-        any_fs = 1;
-    if (out_fs) *out_fs = any_fs;
-    return g_pause_covered ? all : 0;
+    int all_cov = 1, all_fs = 1;
+    for (int i = 0; i < g_mon_count; i++) {
+        if (!g_mons[i].covered) all_cov = 0;
+        if (!g_mons[i].fullscreen) all_fs = 0;
+    }
+    if (out_fs) *out_fs = all_fs;
+    return g_pause_covered ? all_cov : 0;
 }
 
 static int on_battery_power(void) {
@@ -1291,7 +1461,7 @@ static LRESULT CALLBACK host_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
     case WM_SIZE:
         for (int i = 0; i < g_mon_count; i++)
             if (g_mons[i].hwnd == hwnd && g_mons[i].swap) resize_swapchain(&g_mons[i]);
-        if (g_has_frame) present_current();
+        if (any_source_has_frame()) present_current();
         return 0;
     case WM_DISPLAYCHANGE: InterlockedExchange(&g_reattach, 1); return 0;
     case WM_DROPFILES: {
@@ -1309,7 +1479,7 @@ static BOOL CALLBACK enum_monitors_cb(HMONITOR mon, HDC hdc, LPRECT rc, LPARAM l
     (void)hdc; (void)rc; (void)lp;
     int this_idx = g_enum_mon_idx++;
     if (g_mon_count >= PURR_MAX_MONITORS) return TRUE;
-    if (g_display_idx >= 0 && this_idx != g_display_idx) return TRUE;
+    /* Keep ALL monitors alive simultaneously so Per-display mode matches Linux 1:1! */
     MONITORINFO mi; mi.cbSize = sizeof(mi);
     if (!GetMonitorInfoW(mon, &mi)) return TRUE;
     RECT r = mi.rcMonitor;
@@ -1317,20 +1487,25 @@ static BOOL CALLBACK enum_monitors_cb(HMONITOR mon, HDC hdc, LPRECT rc, LPARAM l
     MapWindowPoints(NULL, g_desktop, (POINT *)&r, 2);
     int w = r.right - r.left, h = r.bottom - r.top;
     if (w <= 0 || h <= 0) return TRUE;
-    /* Create hidden (no WS_VISIBLE / SWP_SHOWWINDOW) so an uninitialized black
-       FLIP_DISCARD swapchain is never flashed over the desktop before frame 1. */
-    HWND hwnd = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, L"PurrallaxWinHost", L"Purrallax",
+    DWORD ex_style = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT;
+    HWND hwnd = CreateWindowExW(ex_style, L"PurrallaxWinHost", L"Purrallax",
                                 WS_CHILD | WS_CLIPSIBLINGS, r.left, r.top, w, h, g_desktop, NULL, g_inst, NULL);
     if (!hwnd) return TRUE;
     if (g_raised_desktop && g_defview)
         SetWindowPos(hwnd, g_defview, r.left, r.top, w, h, SWP_NOACTIVATE);
     else if (g_desktop == FindWindowW(L"Progman", NULL))
         SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    DragAcceptFiles(hwnd, TRUE);
     PurrSurface *m = &g_mons[g_mon_count]; ZeroMemory(m, sizeof(*m));
-    m->hwnd = hwnd; m->rc_screen = screen_rc;
+    m->hwnd = hwnd; m->rc_screen = screen_rc; m->rc_work = mi.rcWork;
     m->is_primary = (mi.dwFlags & MONITORINFOF_PRIMARY) ? 1 : 0;
-    if (create_swapchain(m) != 0) { release_surface(m); return TRUE; }
+    m->mon_idx = this_idx;
+    m->source_idx = -1;
+    if (g_mon_assignments[this_idx][0])
+        wcscpy_s(m->assigned_path, ARRAYSIZE(m->assigned_path), g_mon_assignments[this_idx]);
+    if (create_swapchain(m) != 0) {
+        g_rebuilding = 1; release_surface(m); g_rebuilding = 0;
+        return TRUE;
+    }
     g_mon_count++;
     return TRUE;
 }
@@ -1577,74 +1752,428 @@ static const wchar_t *resolve_play_path(const wchar_t *src, wchar_t *buf, size_t
     return src;
 }
 
-static int set_image(const wchar_t *path, int persist) {
-    close_video_reader(); release_mf_dxgi();
-    wcscpy_s(g_video, ARRAYSIZE(g_video), path);
-    wcscpy_s(g_active_play_path, ARRAYSIZE(g_active_play_path), path);
-    g_is_image = 1;
-    InterlockedExchange(&g_paused, 0);
-
-    const wchar_t *ext = PathFindExtensionW(path);
-    int native_wp = ext && (!_wcsicmp(ext, L".jpg") || !_wcsicmp(ext, L".jpeg") ||
-                            !_wcsicmp(ext, L".png") || !_wcsicmp(ext, L".bmp"));
-    if (g_static_fallback && native_wp) {
-        /* Pure static-image mode: let Windows Explorer render the wallpaper
-           and release D3D11 + swapchains completely (~12-20 MB RAM, 0% GPU)! */
-        save_orig_wallpaper_once();
-        SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, (PVOID)path,
-                              SPIF_UPDATEINIFILE | SPIF_SENDWININICHANGE);
-        release_d3d();
-        g_d3d_sleeping = 1;
-        if (persist) save_config();
-        update_tray_tip();
-        purr_core_engine_step(&g_core, 0, 0);
-        purr_log(L"purrallax-win: pure static mode (D3D11 released) %s\n", path);
-        return 0;
-    }
-
-    if (wake_d3d_if_sleeping() != 0) return -1;
-    BYTE *pixels = NULL; UINT w = 0, h = 0;
-    if (decode_image_bgra(path, &pixels, &w, &h) != 0) return -1;
-    if (ensure_tex_fmt(w, h, DXGI_FORMAT_B8G8R8A8_UNORM) != 0) { free(pixels); return -1; }
-    g_vid_w = w; g_vid_h = h; g_flip_v = 0;
-    ID3D11DeviceContext_UpdateSubresource(g_ctx, (ID3D11Resource *)g_upload, 0, NULL, pixels, w * 4, 0);
-    g_has_frame = 1;
-    free(pixels);
-    if (persist) save_config();
-    update_tray_tip(); present_current();
-    purr_core_engine_step(&g_core, 0, 0);
-    return 0;
+static int rects_match(const RECT *a, const RECT *b) {
+    return a->left == b->left && a->top == b->top && a->right == b->right && a->bottom == b->bottom;
 }
 
-static int set_video(const wchar_t *path, int persist) {
-    if (is_image_ext(path)) return set_image(path, persist);
-    if (wake_d3d_if_sleeping() != 0) return -1;
-    close_video_reader();
-    g_is_image = 0;
+static int apply_static_desktop_wp(const wchar_t *path, const RECT *mon_rect, int fit_mode, int arrange_mode) {
+    /* Try Windows 10/11 IDesktopWallpaper (exact per-monitor RECT match + Fit/Fill/Center/Span!) */
+    IDesktopWallpaper *dw = NULL;
+    int ok = 0;
+    if (SUCCEEDED(CoCreateInstance(&CLSID_DesktopWallpaper, NULL, CLSCTX_LOCAL_SERVER,
+                                   &IID_IDesktopWallpaper, (void **)&dw)) && dw) {
+        DESKTOP_WALLPAPER_POSITION pos = DWPOS_FILL;
+        if (arrange_mode == 1) pos = DWPOS_SPAN;
+        else if (fit_mode == 1) pos = DWPOS_FIT;
+        else if (fit_mode == 2) pos = DWPOS_CENTER;
+        IDesktopWallpaper_SetPosition(dw, pos);
+
+        if (mon_rect) {
+            UINT cnt = 0;
+            if (SUCCEEDED(IDesktopWallpaper_GetMonitorDevicePathCount(dw, &cnt))) {
+                for (UINT i = 0; i < cnt && !ok; i++) {
+                    LPWSTR id = NULL;
+                    if (SUCCEEDED(IDesktopWallpaper_GetMonitorDevicePathAt(dw, i, &id)) && id) {
+                        RECT rc = {0};
+                        if (SUCCEEDED(IDesktopWallpaper_GetMonitorRECT(dw, id, &rc)) && rects_match(&rc, mon_rect)) {
+                            if (SUCCEEDED(IDesktopWallpaper_SetWallpaper(dw, id, path))) ok = 1;
+                        }
+                        CoTaskMemFree(id);
+                    }
+                }
+            }
+        } else {
+            if (SUCCEEDED(IDesktopWallpaper_SetWallpaper(dw, NULL, path))) ok = 1;
+        }
+        IDesktopWallpaper_Release(dw);
+    }
+    if (!ok && !mon_rect) {
+        HKEY k = NULL;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Control Panel\\Desktop", 0, KEY_SET_VALUE, &k) == ERROR_SUCCESS) {
+            const wchar_t *style = (arrange_mode == 1) ? L"22" : (fit_mode == 1 ? L"6" : (fit_mode == 2 ? L"0" : L"10"));
+            RegSetValueExW(k, L"WallpaperStyle", 0, REG_SZ, (const BYTE *)style, (DWORD)((wcslen(style) + 1) * sizeof(wchar_t)));
+            RegSetValueExW(k, L"TileWallpaper", 0, REG_SZ, (const BYTE *)L"0", 4);
+            RegCloseKey(k);
+        }
+        if (SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, (PVOID)path, SPIF_UPDATEINIFILE | SPIF_SENDWININICHANGE))
+            ok = 1;
+    }
+    return ok;
+}
+
+static void recompute_source_refs(void) {
+    for (int s = 0; s < PURR_MAX_MONITORS; s++) g_sources[s].ref_count = 0;
+    for (int m = 0; m < g_mon_count; m++) {
+        int si = g_mons[m].source_idx;
+        if (!g_mons[m].is_static_native && si >= 0 && si < PURR_MAX_MONITORS)
+            g_sources[si].ref_count++;
+    }
+    for (int s = 0; s < PURR_MAX_MONITORS; s++) {
+        if (g_sources[s].active && g_sources[s].ref_count == 0)
+            close_source(&g_sources[s]);
+    }
+}
+
+static int find_or_create_source(const wchar_t *path) {
+    /* Deduplicate identical wallpapers across monitors (1 decoder, 1 texture, minimal RAM!) */
+    for (int i = 0; i < PURR_MAX_MONITORS; i++) {
+        if (g_sources[i].active && _wcsicmp(g_sources[i].path, path) == 0)
+            return i;
+    }
+    int slot = -1;
+    for (int i = 0; i < PURR_MAX_MONITORS; i++) {
+        if (!g_sources[i].active) { slot = i; break; }
+    }
+    if (slot < 0) return -1;
+    PurrSource *src = &g_sources[slot];
+    ZeroMemory(src, sizeof(*src));
+    wcscpy_s(src->path, ARRAYSIZE(src->path), path);
+
+    if (is_image_ext(path)) {
+        BYTE *pixels = NULL; UINT w = 0, h = 0;
+        if (decode_image_bgra(path, &pixels, &w, &h) != 0) return -1;
+        if (ensure_source_tex_fmt(src, w, h, DXGI_FORMAT_B8G8R8A8_UNORM) != 0) { free(pixels); return -1; }
+        src->vid_w = w; src->vid_h = h; src->flip_v = 0; src->is_image = 1;
+        ID3D11DeviceContext_UpdateSubresource(g_ctx, (ID3D11Resource *)src->upload, 0, NULL, pixels, w * 4, 0);
+        src->has_frame = 1;
+        wcscpy_s(src->active_path, ARRAYSIZE(src->active_path), path);
+        src->active = 1;
+        free(pixels);
+        return slot;
+    }
+
     wchar_t cached[MAX_PATH * 4];
     const wchar_t *play_path = resolve_play_path(path, cached, ARRAYSIZE(cached));
-    IMFSourceReader *r = open_video_reader(play_path);
-    if (!r || !g_vid_w || !g_vid_h) {
+    IMFSourceReader *r = open_video_reader(play_path, src);
+    if (!r || !src->vid_w || !src->vid_h) {
         if (r) IMFSourceReader_Release(r);
         if (play_path != path) {
-            r = open_video_reader(path);
+            r = open_video_reader(path, src);
             play_path = path;
         }
-        if (!r || !g_vid_w || !g_vid_h) {
+        if (!r || !src->vid_w || !src->vid_h) {
             if (r) IMFSourceReader_Release(r);
+            release_source_tex(src);
             purr_log(L"purrallax-win: failed to open %s\n", path);
             return -1;
         }
     }
-    g_reader = r; g_reader_suspended = 0; g_resume_ts = 0; g_has_frame = 0;
-    reset_pacing();
-    wcscpy_s(g_video, ARRAYSIZE(g_video), path);
-    wcscpy_s(g_active_play_path, ARRAYSIZE(g_active_play_path), play_path);
+    src->reader = r; src->reader_suspended = 0; src->resume_ts = 0; src->has_frame = 0;
+    src->is_image = 0;
+    wcscpy_s(src->active_path, ARRAYSIZE(src->active_path), play_path);
+    reset_source_pacing(src);
+    src->active = 1;
+    return slot;
+}
+
+static int is_native_static_wp(const wchar_t *path) {
+    if (!g_static_fallback || !is_image_ext(path)) return 0;
+    const wchar_t *ext = PathFindExtensionW(path);
+    return ext && (!_wcsicmp(ext, L".jpg") || !_wcsicmp(ext, L".jpeg") ||
+                   !_wcsicmp(ext, L".png") || !_wcsicmp(ext, L".bmp"));
+}
+
+static void poster_cache_path(const wchar_t *src, wchar_t *out, size_t cap) {
+    WIN32_FILE_ATTRIBUTE_DATA fad; ULONGLONG sz = 0, mt = 0;
+    if (GetFileAttributesExW(src, GetFileExInfoStandard, &fad)) {
+        sz = ((ULONGLONG)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
+        mt = ((ULONGLONG)fad.ftLastWriteTime.dwHighDateTime << 32) | fad.ftLastWriteTime.dwLowDateTime;
+    }
+    unsigned h = 2166136261u;
+    for (const wchar_t *p = src; *p; p++) { h ^= (unsigned)*p; h *= 16777619u; }
+    h ^= (unsigned)(sz ^ (sz >> 32)); h *= 16777619u;
+    h ^= (unsigned)(mt ^ (mt >> 32)); h *= 16777619u;
+    wchar_t base[MAX_PATH] = {0}, dir[MAX_PATH];
+    if (!GetEnvironmentVariableW(L"LOCALAPPDATA", base, ARRAYSIZE(base))) wcscpy_s(base, ARRAYSIZE(base), g_exe_dir);
+    _snwprintf_s(dir, ARRAYSIZE(dir), _TRUNCATE, L"%s\\Purrallax", base); CreateDirectoryW(dir, NULL);
+    _snwprintf_s(dir, ARRAYSIZE(dir), _TRUNCATE, L"%s\\Purrallax\\posters", base); CreateDirectoryW(dir, NULL);
+    _snwprintf_s(out, cap, _TRUNCATE, L"%s\\poster_%08x.jpg", dir, h);
+}
+
+static int extract_video_frame0_jpeg(const wchar_t *video_path, const wchar_t *jpeg_out) {
+    IMFAttributes *attrs = NULL; IMFSourceReader *reader = NULL;
+    if (FAILED(MFCreateAttributes(&attrs, 2))) return 0;
+    IMFAttributes_SetUINT32(attrs, &MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
+    IMFAttributes_SetUINT32(attrs, &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
+    HRESULT hr = MFCreateSourceReaderFromURL(video_path, attrs, &reader);
+    IMFAttributes_Release(attrs);
+    if (FAILED(hr) || !reader) return 0;
+
+    int ok = 0;
+    IMFMediaType *req = NULL;
+    if (SUCCEEDED(MFCreateMediaType(&req)) && req) {
+        IMFMediaType_SetGUID(req, &MF_MT_MAJOR_TYPE, &MFMediaType_Video);
+        IMFMediaType_SetGUID(req, &MF_MT_SUBTYPE, &MFVideoFormat_RGB32);
+        hr = IMFSourceReader_SetCurrentMediaType(reader, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, NULL, req);
+        IMFMediaType_Release(req);
+    }
+    if (SUCCEEDED(hr)) {
+        UINT w = 0, h = 0; LONG stride = 0;
+        IMFMediaType *cur = NULL;
+        if (SUCCEEDED(IMFSourceReader_GetCurrentMediaType(reader, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, &cur)) && cur) {
+            UINT64 sz = 0; INT32 st = 0;
+            if (SUCCEEDED(IMFMediaType_GetUINT64(cur, &MF_MT_FRAME_SIZE, &sz))) {
+                w = (UINT)(sz >> 32); h = (UINT)(sz & 0xffffffffu);
+            }
+            MFVideoArea area; ZeroMemory(&area, sizeof(area)); UINT32 bsz = 0;
+            if (SUCCEEDED(IMFMediaType_GetBlob(cur, &MF_MT_MINIMUM_DISPLAY_APERTURE, (UINT8 *)&area, sizeof(area), &bsz)) &&
+                bsz == sizeof(area) && area.Area.cx > 0 && area.Area.cy > 0) {
+                w = (UINT)area.Area.cx; h = (UINT)area.Area.cy;
+            }
+            if (FAILED(IMFMediaType_GetUINT32(cur, &MF_MT_DEFAULT_STRIDE, (UINT32 *)&st))) st = (INT32)(w * 4);
+            stride = st;
+            IMFMediaType_Release(cur);
+        }
+        /* Seek slightly past 0 (0.5s) if possible so fade-in-from-black intros still produce a crisp poster! */
+        PROPVARIANT pos; PropVariantInit(&pos); pos.vt = VT_I8; pos.hVal.QuadPart = 5000000LL;
+        IMFSourceReader_SetCurrentPosition(reader, &GUID_NULL, &pos);
+        PropVariantClear(&pos);
+
+        DWORD si = 0, fl = 0; LONGLONG ts = 0; IMFSample *sample = NULL;
+        hr = IMFSourceReader_ReadSample(reader, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &si, &fl, &ts, &sample);
+        if ((FAILED(hr) || !sample) && !(fl & MF_SOURCE_READERF_ENDOFSTREAM)) {
+            if (sample) { IMFSample_Release(sample); sample = NULL; }
+            PropVariantInit(&pos); pos.vt = VT_I8; pos.hVal.QuadPart = 0;
+            IMFSourceReader_SetCurrentPosition(reader, &GUID_NULL, &pos);
+            PropVariantClear(&pos);
+            hr = IMFSourceReader_ReadSample(reader, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &si, &fl, &ts, &sample);
+        }
+        if (SUCCEEDED(hr) && sample && w > 0 && h > 0) {
+            IMFMediaBuffer *buf = NULL;
+            if (SUCCEEDED(IMFSample_ConvertToContiguousBuffer(sample, &buf)) && buf) {
+                BYTE *data = NULL; DWORD max_l = 0, cur_l = 0;
+                if (SUCCEEDED(IMFMediaBuffer_Lock(buf, &data, &max_l, &cur_l)) && data) {
+                    UINT abs_st = (UINT)(stride < 0 ? -stride : (stride ? stride : (LONG)(w * 4)));
+                    if (abs_st >= w * 4 && cur_l >= abs_st * h) {
+                        BYTE *rgb_top = (BYTE *)malloc((size_t)w * h * 4);
+                        if (rgb_top) {
+                            for (UINT y = 0; y < h; y++) {
+                                UINT sy = (stride < 0) ? (h - 1 - y) : y;
+                                const BYTE *sr = data + (size_t)sy * abs_st;
+                                BYTE *dr = rgb_top + (size_t)y * w * 4;
+                                memcpy(dr, sr, (size_t)w * 4);
+                                for (UINT x = 0; x < w; x++) dr[x * 4 + 3] = 255;
+                            }
+                            IWICImagingFactory *fac = NULL;
+                            if (SUCCEEDED(CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER,
+                                                           &IID_IWICImagingFactory, (void **)&fac)) && fac) {
+                                IWICStream *stream = NULL; IWICBitmapEncoder *enc = NULL; IWICBitmapFrameEncode *frame = NULL;
+                                hr = IWICImagingFactory_CreateStream(fac, &stream);
+                                if (SUCCEEDED(hr)) hr = IWICStream_InitializeFromFilename(stream, jpeg_out, GENERIC_WRITE);
+                                if (SUCCEEDED(hr)) hr = IWICImagingFactory_CreateEncoder(fac, &GUID_ContainerFormatJpeg, NULL, &enc);
+                                if (SUCCEEDED(hr)) hr = IWICBitmapEncoder_Initialize(enc, (IStream *)stream, WICBitmapEncoderNoCache);
+                                if (SUCCEEDED(hr)) hr = IWICBitmapEncoder_CreateNewFrame(enc, &frame, NULL);
+                                if (SUCCEEDED(hr)) hr = IWICBitmapFrameEncode_Initialize(frame, NULL);
+                                if (SUCCEEDED(hr)) hr = IWICBitmapFrameEncode_SetSize(frame, w, h);
+                                WICPixelFormatGUID pf = GUID_WICPixelFormat24bppBGR;
+                                if (SUCCEEDED(hr)) hr = IWICBitmapFrameEncode_SetPixelFormat(frame, &pf);
+                                if (SUCCEEDED(hr)) {
+                                    BYTE *bgr24 = (BYTE *)malloc((size_t)w * h * 3);
+                                    if (bgr24) {
+                                        for (UINT y = 0; y < h; y++) {
+                                            const BYTE *sr = rgb_top + (size_t)y * w * 4;
+                                            BYTE *dr = bgr24 + (size_t)y * w * 3;
+                                            for (UINT x = 0; x < w; x++) {
+                                                dr[x * 3 + 0] = sr[x * 4 + 0];
+                                                dr[x * 3 + 1] = sr[x * 4 + 1];
+                                                dr[x * 3 + 2] = sr[x * 4 + 2];
+                                            }
+                                        }
+                                        hr = IWICBitmapFrameEncode_WritePixels(frame, h, w * 3, w * h * 3, bgr24);
+                                        free(bgr24);
+                                    } else hr = E_OUTOFMEMORY;
+                                }
+                                if (SUCCEEDED(hr)) hr = IWICBitmapFrameEncode_Commit(frame);
+                                if (SUCCEEDED(hr)) hr = IWICBitmapEncoder_Commit(enc);
+                                if (SUCCEEDED(hr)) ok = 1;
+                                if (frame) IWICBitmapFrameEncode_Release(frame);
+                                if (enc) IWICBitmapEncoder_Release(enc);
+                                if (stream) IWICStream_Release(stream);
+                                IWICImagingFactory_Release(fac);
+                            }
+                            free(rgb_top);
+                        }
+                    }
+                    IMFMediaBuffer_Unlock(buf);
+                }
+                IMFMediaBuffer_Release(buf);
+            }
+        }
+        if (sample) IMFSample_Release(sample);
+    }
+    IMFSourceReader_Release(reader);
+    return ok;
+}
+
+typedef struct {
+    wchar_t video[MAX_PATH * 4];
+    wchar_t poster[MAX_PATH * 4];
+    int has_mon;
+    RECT mon_rect;
+    int fit_mode;
+    int arrange_mode;
+} PosterJob;
+
+static DWORD WINAPI poster_worker_thread(LPVOID arg) {
+    PosterJob *job = (PosterJob *)arg;
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    if (!PathFileExistsW(job->poster)) {
+        wchar_t tmp[MAX_PATH * 4];
+        _snwprintf_s(tmp, ARRAYSIZE(tmp), _TRUNCATE, L"%s.tmp.jpg", job->poster);
+        DeleteFileW(tmp);
+        if (extract_video_frame0_jpeg(job->video, tmp))
+            MoveFileExW(tmp, job->poster, MOVEFILE_REPLACE_EXISTING);
+        else
+            DeleteFileW(tmp);
+    }
+    if (g_static_fallback && PathFileExistsW(job->poster)) {
+        apply_static_desktop_wp(job->poster, job->has_mon ? &job->mon_rect : NULL, job->fit_mode, job->arrange_mode);
+        purr_win_set_lockscreen_wp(job->poster);
+        purr_log(L"purrallax-win: synced static + lockscreen poster %s\n", job->poster);
+    }
+    CoUninitialize();
+    free(job);
+    return 0;
+}
+
+static void schedule_video_poster_static_wp(const wchar_t *video_path, const RECT *mon_rect) {
+    if (!g_static_fallback || !video_path || !video_path[0] || is_image_ext(video_path)) return;
+    /* Remember user's original static wallpaper BEFORE overwriting it with a poster! */
+    save_orig_wallpaper_once();
+    PosterJob *job = (PosterJob *)calloc(1, sizeof(PosterJob));
+    if (!job) return;
+    wcscpy_s(job->video, ARRAYSIZE(job->video), video_path);
+    poster_cache_path(video_path, job->poster, ARRAYSIZE(job->poster));
+    job->has_mon = mon_rect ? 1 : 0;
+    if (mon_rect) job->mon_rect = *mon_rect;
+    job->fit_mode = g_mode;
+    job->arrange_mode = mon_rect ? 0 : g_arrangement_idx;
+    /* Always execute IDesktopWallpaper (Explorer COM RPC) + WinRT LockScreen off-thread
+     * so the wallpaper main loop never blocks or freezes! */
+    HANDLE t = CreateThread(NULL, 0, poster_worker_thread, job, 0, NULL);
+    if (t) CloseHandle(t);
+    else free(job);
+}
+
+static int apply_monitor_path(int mon_idx, const wchar_t *path, int persist) {
+    if (mon_idx < 0 || mon_idx >= g_mon_count || !path || !path[0]) return -1;
+    PurrSurface *m = &g_mons[mon_idx];
+
+    if (is_native_static_wp(path)) {
+        save_orig_wallpaper_once();
+        if (apply_static_desktop_wp(path, &m->rc_screen, g_mode, 0)) {
+            if (m->hwnd) { ShowWindow(m->hwnd, SW_HIDE); m->shown = 0; }
+            m->source_idx = -1;
+            m->is_static_native = 1;
+            wcscpy_s(m->assigned_path, ARRAYSIZE(m->assigned_path), path);
+            wcscpy_s(g_mon_assignments[mon_idx], ARRAYSIZE(g_mon_assignments[mon_idx]), path);
+            if (!g_video[0]) wcscpy_s(g_video, ARRAYSIZE(g_video), path);
+            recompute_source_refs();
+            if (!has_any_d3d_monitor()) {
+                release_d3d();
+                g_d3d_sleeping = 1;
+            }
+            if (persist) save_config();
+            update_tray_tip();
+            purr_log(L"purrallax-win: mon %d native static %s\n", mon_idx, path);
+            return 0;
+        }
+    }
+
+    if (wake_d3d_if_sleeping() != 0) return -1;
+    if (mon_idx >= g_mon_count) return -1;
+    /* If D3D11 just woke up, keep other monitors' native static wallpapers intact! */
+    for (int i = 0; i < g_mon_count; i++) {
+        if (i != mon_idx && g_mon_assignments[i][0] && is_native_static_wp(g_mon_assignments[i]))
+            g_mons[i].is_static_native = 1;
+    }
+    m = &g_mons[mon_idx];
+    int si = find_or_create_source(path);
+    if (si < 0) return -1;
+    m->is_static_native = 0;
+    m->source_idx = si;
+    m->shown = 0; /* force SW_SHOWNA after first presented frame of the new source */
+    wcscpy_s(m->assigned_path, ARRAYSIZE(m->assigned_path), path);
+    wcscpy_s(g_mon_assignments[mon_idx], ARRAYSIZE(g_mon_assignments[mon_idx]), path);
+    if (!g_video[0]) wcscpy_s(g_video, ARRAYSIZE(g_video), path);
+    recompute_source_refs();
     InterlockedExchange(&g_paused, 0);
     if (persist) save_config();
     update_tray_tip();
-    purr_core_engine_step(&g_core, 0, 1);
+    if (g_sources[si].has_frame) present_source(si);
+    schedule_video_poster_static_wp(path, &m->rc_screen);
+    purr_core_engine_step(&g_core, 0, g_sources[si].is_image ? 0 : 1);
+    purr_log(L"purrallax-win: mon %d -> source %d (%s)\n", mon_idx, si, path);
     return 0;
+}
+
+static int apply_all_monitors_path(const wchar_t *path, int persist) {
+    if (!path || !path[0]) return -1;
+    wcscpy_s(g_video, ARRAYSIZE(g_video), path);
+    /* Clear per-display overrides when applying globally (matches Linux 1:1!) */
+    for (int i = 0; i < PURR_MAX_MONITORS; i++) {
+        g_mon_assignments[i][0] = L'\0';
+        if (i < g_mon_count) g_mons[i].assigned_path[0] = L'\0';
+    }
+    InterlockedExchange(&g_paused, 0);
+
+    if (is_native_static_wp(path)) {
+        save_orig_wallpaper_once();
+        if (apply_static_desktop_wp(path, NULL, g_mode, g_arrangement_idx)) {
+            purr_win_set_lockscreen_wp(path);
+            close_all_sources();
+            release_d3d();
+            g_d3d_sleeping = 1;
+            for (int i = 0; i < g_mon_count; i++) {
+                g_mons[i].source_idx = -1;
+                g_mons[i].is_static_native = 1;
+                g_mons[i].shown = 0;
+            }
+            if (persist) save_config();
+            update_tray_tip();
+            purr_core_engine_step(&g_core, 0, 0);
+            purr_log(L"purrallax-win: all monitors native static (D3D11 released) %s\n", path);
+            return 0;
+        }
+    }
+
+    if (wake_d3d_if_sleeping() != 0) return -1;
+    int si = find_or_create_source(path);
+    if (si < 0) return -1;
+    for (int i = 0; i < g_mon_count; i++) {
+        g_mons[i].is_static_native = 0;
+        g_mons[i].source_idx = si;
+        g_mons[i].shown = 0;
+    }
+    recompute_source_refs();
+    if (persist) save_config();
+    update_tray_tip();
+    if (g_sources[si].has_frame) present_source(si);
+    schedule_video_poster_static_wp(path, NULL);
+    purr_core_engine_step(&g_core, 0, g_sources[si].is_image ? 0 : 1);
+    purr_log(L"purrallax-win: all monitors -> shared source %d (%s)\n", si, path);
+    return 0;
+}
+
+static void restore_all_assignments(void) {
+    int any_assign = 0;
+    if (g_arrangement_idx == 0) {
+        for (int i = 0; i < g_mon_count; i++)
+            if (g_mon_assignments[i][0] && PathFileExistsW(g_mon_assignments[i])) any_assign = 1;
+    }
+    if (any_assign) {
+        for (int i = 0; i < g_mon_count; i++) {
+            const wchar_t *p = (g_mon_assignments[i][0] && PathFileExistsW(g_mon_assignments[i]))
+                               ? g_mon_assignments[i] : g_video;
+            if (p && p[0] && PathFileExistsW(p)) apply_monitor_path(i, p, 0);
+        }
+    } else if (g_video[0] && PathFileExistsW(g_video)) {
+        apply_all_monitors_path(g_video, 0);
+    }
+}
+
+static int set_video(const wchar_t *path, int persist) {
+    return apply_all_monitors_path(path, persist);
 }
 
 static void cmd_select_video(void) {
@@ -1696,13 +2225,20 @@ static void handle_pipe_cmd(HANDLE pipe, char *line) {
             "video=%s\nlibrary=%s\npaused=%ld\nfit=%d\ndisplay=%d\narrange=%d\nfps=%d\n"
             "autostart=%d\npause_fs=%d\npause_cov=%d\npause_bat=%d\npause_lock=%d\n"
             "static_fb=%d\ndownscale_1080p=%d\ntranslucent_bars=%d\ndynamic_blur=%d\n"
-            "depth=%d\nspeed=%d\nEND\n",
+            "depth=%d\nspeed=%d\n",
             vid_u8, lib_u8, g_paused, g_mode, g_display_idx, g_arrangement_idx, g_cap_fps,
             is_autostart_enabled(), g_pause_fullscreen, g_pause_covered, g_pause_battery,
             g_pause_locked, g_static_fallback, g_downscale_1080p, g_translucent_bars,
             g_dynamic_blur, g_depth_pct, g_speed_pct);
         LeaveCriticalSection(&g_cmd_lock);
         pipe_write_str(pipe, buf);
+        for (int i = 0; i < g_mon_count; i++) {
+            char mpath[MAX_PATH * 4] = {0}, mline[MAX_PATH * 4 + 32];
+            WideCharToMultiByte(CP_UTF8, 0, g_mon_assignments[i], -1, mpath, sizeof(mpath), NULL, NULL);
+            _snprintf_s(mline, sizeof(mline), _TRUNCATE, "mon_%d=%s\n", i, mpath);
+            pipe_write_str(pipe, mline);
+        }
+        pipe_write_str(pipe, "END\n");
     } else if (!strcmp(line, "monitors")) {
         MonList ml = {0}; EnumDisplayMonitors(NULL, NULL, mon_list_cb, (LPARAM)&ml);
         char buf[1024];
@@ -1712,8 +2248,32 @@ static void handle_pipe_cmd(HANDLE pipe, char *line) {
             pipe_write_str(pipe, buf);
         }
         pipe_write_str(pipe, "END\n");
+    } else if (!strncmp(line, "apply_mon ", 10)) {
+        int midx = -1;
+        char *sp = strchr(line + 10, ' ');
+        if (sp) {
+            midx = atoi(line + 10);
+            EnterCriticalSection(&g_cmd_lock);
+            g_pending_apply_mon = (midx >= 0 && midx < PURR_MAX_MONITORS) ? midx : -1;
+            MultiByteToWideChar(CP_UTF8, 0, sp + 1, -1, g_pending_apply, ARRAYSIZE(g_pending_apply));
+            InterlockedExchange(&g_pending_apply_flag, 1);
+            LeaveCriticalSection(&g_cmd_lock);
+            if (g_ctrl) PostMessageW(g_ctrl, WM_PURR_IPC_ACTION, 0, 0);
+            pipe_write_str(pipe, "OK\n");
+        } else {
+            pipe_write_str(pipe, "ERR\n");
+        }
+    } else if (!strncmp(line, "apply_all ", 10)) {
+        EnterCriticalSection(&g_cmd_lock);
+        g_pending_apply_mon = -1;
+        MultiByteToWideChar(CP_UTF8, 0, line + 10, -1, g_pending_apply, ARRAYSIZE(g_pending_apply));
+        InterlockedExchange(&g_pending_apply_flag, 1);
+        LeaveCriticalSection(&g_cmd_lock);
+        if (g_ctrl) PostMessageW(g_ctrl, WM_PURR_IPC_ACTION, 0, 0);
+        pipe_write_str(pipe, "OK\n");
     } else if (!strncmp(line, "apply ", 6)) {
         EnterCriticalSection(&g_cmd_lock);
+        g_pending_apply_mon = -1;
         MultiByteToWideChar(CP_UTF8, 0, line + 6, -1, g_pending_apply, ARRAYSIZE(g_pending_apply));
         InterlockedExchange(&g_pending_apply_flag, 1);
         LeaveCriticalSection(&g_cmd_lock);
@@ -1743,12 +2303,15 @@ static void handle_pipe_cmd(HANDLE pipe, char *line) {
         pipe_write_str(pipe, "OK\n");
     } else if (!strncmp(line, "display ", 8)) {
         int d = atoi(line + 8);
-        if (d != g_display_idx) { g_display_idx = d; save_config(); InterlockedExchange(&g_reattach, 1); }
+        if (d != g_display_idx) { g_display_idx = d; save_config(); }
         if (g_ctrl) PostMessageW(g_ctrl, WM_PURR_IPC_ACTION, 0, 0);
         pipe_write_str(pipe, "OK\n");
     } else if (!strncmp(line, "arrange ", 8)) {
         int a = atoi(line + 8); if (a < 0 || a > 2) a = 0;
-        if (a != g_arrangement_idx) { g_arrangement_idx = a; save_config(); InterlockedExchange(&g_reattach, 1); }
+        if (a != g_arrangement_idx) {
+            g_arrangement_idx = a; save_config();
+            InterlockedExchange(&g_pending_reload, 1);
+        }
         if (g_ctrl) PostMessageW(g_ctrl, WM_PURR_IPC_ACTION, 0, 0);
         pipe_write_str(pipe, "OK\n");
     } else if (!strncmp(line, "fps ", 4)) {
@@ -1768,13 +2331,13 @@ static void handle_pipe_cmd(HANDLE pipe, char *line) {
                 if (nv != g_static_fallback) {
                     g_static_fallback = nv;
                     if (!nv) restore_static_fallback();
-                    if (g_is_image) InterlockedExchange(&g_pending_reload, 1);
+                    InterlockedExchange(&g_pending_reload, 1);
                 }
                 break;
             case 6:
                 if (nv != g_downscale_1080p) {
                     g_downscale_1080p = nv;
-                    if (!g_is_image) InterlockedExchange(&g_pending_reload, 1);
+                    InterlockedExchange(&g_pending_reload, 1);
                 }
                 break;
             case 7:
@@ -1877,9 +2440,7 @@ static LRESULT CALLBACK ctrl_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             KillTimer(hwnd, wp);
             if (g_translucent_bars || g_dynamic_blur) {
                 int mode = purr_core_bar_accent_mode(g_translucent_bars, g_dynamic_blur);
-                if (mode == 2 && g_tap_active && g_tap_has_xaml_blur && g_tap_has_xaml_blur()) {
-                    EnumWindows(enum_tray_cb, 0);
-                } else if (mode > 0) reapply_taskbars_only(mode);
+                if (mode > 0) reapply_taskbars_only(mode);
             }
         }
         return 0;
@@ -1954,6 +2515,8 @@ static int parse_cmd_or_forward(int argc, wchar_t **argv) {
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show) {
     (void)prev; (void)cmdline; (void)show;
+    /* CRITICAL for multi-monitor mixed-DPI (e.g. 125% laptop + 100% external): use exact physical pixels! */
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     g_inst = inst;
     InitializeCriticalSection(&g_cmd_lock);
     init_paths(); load_config();
@@ -2031,18 +2594,22 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show) {
         g_cap_fps = (argn >= 2) ? _wtoi(args[2]) : g_cap_fps;
         if (g_cap_fps < 0 || g_cap_fps > 240) g_cap_fps = 60;
         set_video(args[1], 0);
-    } else if (g_video[0]) set_video(g_video, 0);
+    } else {
+        restore_all_assignments();
+    }
+    cleanup_old_v2_cache();
+    trim_ws_proc();
     if (raw) { LocalFree(raw); raw = NULL; }
 
     if (!g_tray_only) launch_studio();
 
-    LARGE_INTEGER freq, qpc0; QueryPerformanceFrequency(&freq); QueryPerformanceCounter(&qpc0);
-    g_qpc_freq = (double)freq.QuadPart; g_qpc_start = (double)qpc0.QuadPart;
-    reset_pacing();
+    LARGE_INTEGER freq; QueryPerformanceFrequency(&freq);
+    g_qpc_freq = (double)freq.QuadPart;
 
-    int was_fs = 0, was_bat = on_battery_power(), was_lock = g_locked, was_cov = 0, was_hold = 0;
+    int was_fs = 0, was_bat = on_battery_power(), was_lock = g_locked, was_cov = 0, was_global_hold = 0, global_trimmed = 0;
     int fs = 0, bat = was_bat, cov = 0;
     ULONGLONG last_poll_ms = 0, hold_since_ms = 0;
+    const ULONGLONG PURR_SUSPEND_GRACE_MS = 3000;
     MSG msg;
 
     while (!g_stop) {
@@ -2055,10 +2622,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show) {
         /* Handle IPC-marshalled commands on main thread */
         if (InterlockedExchange(&g_pending_apply_flag, 0)) {
             wchar_t path[MAX_PATH * 4];
+            int midx = -1;
             EnterCriticalSection(&g_cmd_lock);
             wcscpy_s(path, ARRAYSIZE(path), g_pending_apply);
+            midx = g_pending_apply_mon;
             LeaveCriticalSection(&g_cmd_lock);
-            set_video(path, 1);
+            if (midx >= 0 && g_arrangement_idx == 0) apply_monitor_path(midx, path, 1);
+            else apply_all_monitors_path(path, 1);
             last_poll_ms = 0;
         }
         if (InterlockedExchange(&g_ds_ready, 0)) {
@@ -2067,40 +2637,52 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show) {
             wcscpy_s(rs, ARRAYSIZE(rs), g_ds_ready_src);
             wcscpy_s(ro, ARRAYSIZE(ro), g_ds_ready_out);
             LeaveCriticalSection(&g_cmd_lock);
-            if (g_downscale_1080p && !g_is_image && _wcsicmp(rs, g_video) == 0 && PathFileExistsW(ro)) {
-                close_video_reader();
-                IMFSourceReader *r = open_video_reader(ro);
-                if (r) {
-                    g_reader = r; g_reader_suspended = 0; g_resume_ts = 0; g_has_frame = 0;
-    reset_pacing();
-                    wcscpy_s(g_active_play_path, ARRAYSIZE(g_active_play_path), ro);
-                    purr_log(L"purrallax-win: switched to 1080p cache %s\n", ro);
+            if (g_downscale_1080p && PathFileExistsW(ro)) {
+                for (int si = 0; si < PURR_MAX_MONITORS; si++) {
+                    PurrSource *src = &g_sources[si];
+                    if (!src->active || src->is_image || _wcsicmp(src->path, rs) != 0) continue;
+                    if (src->reader) { IMFSourceReader_Release(src->reader); src->reader = NULL; }
+                    IMFSourceReader *r = open_video_reader(ro, src);
+                    if (r) {
+                        src->reader = r; src->reader_suspended = 0; src->resume_ts = 0; src->has_frame = 0;
+                        reset_source_pacing(src);
+                        wcscpy_s(src->active_path, ARRAYSIZE(src->active_path), ro);
+                        purr_log(L"purrallax-win: source %d switched to 1080p cache %s\n", si, ro);
+                    }
                 }
             }
         }
         if (InterlockedExchange(&g_pending_reload, 0)) {
-            wchar_t path[ARRAYSIZE(g_video)]; wcscpy_s(path, ARRAYSIZE(path), g_video);
-            close_video_reader(); g_video[0] = 0;
-            if (path[0]) set_video(path, 0);
+            close_all_sources();
+            restore_all_assignments();
         }
         if (InterlockedExchange(&g_reattach, 0)) {
             g_rebuilding = 1; destroy_monitors(); if (g_dev) create_desktop_windows(); g_rebuilding = 0;
             purr_core_engine_step(&g_core, 7, (uint64_t)g_mon_count);
-            reset_pacing();
-            if (g_has_frame) present_current();
+            if (any_source_has_frame() && !g_d3d_sleeping) {
+                /* Rebind monitors to existing active sources without disturbing playback! */
+                restore_all_assignments();
+                present_current();
+            } else if (!g_d3d_sleeping) {
+                restore_all_assignments();
+            }
             if (g_translucent_bars || g_dynamic_blur) apply_taskbar_appearance(0);
             last_poll_ms = 0;
         }
         if (InterlockedExchange(&g_pending_fit, 0)) {
-            if (g_has_frame && !g_d3d_sleeping) present_current();
+            if (any_source_has_frame() && !g_d3d_sleeping) present_current();
+            for (int i = 0; i < g_mon_count; i++) {
+                if (g_mons[i].is_static_native && g_mons[i].assigned_path[0])
+                    apply_static_desktop_wp(g_mons[i].assigned_path, &g_mons[i].rc_screen, g_mode, 0);
+            }
+            if (!has_any_d3d_monitor() && g_video[0] && is_native_static_wp(g_video))
+                apply_static_desktop_wp(g_video, NULL, g_mode, g_arrangement_idx);
         }
         if (InterlockedExchange(&g_pending_bars, 0)) {
             apply_taskbar_appearance(0);
         }
 
-        /* Zero-polling taskbar sync: on Win11 22H2+, purrallax_tap.dll holds native XAML
-           AcrylicBrush / SolidColorBrush via RegisterPropertyChangedCallback. Only re-attach
-           if Explorer restarted (new Shell_TrayWnd HWND). */
+        /* Re-attach TAP cleanly only if Explorer restarted (new Shell_TrayWnd HWND). */
         ULONGLONG now_ms = GetTickCount64();
         static HWND last_tray_hwnd = NULL;
         if (g_translucent_bars || g_dynamic_blur) {
@@ -2119,122 +2701,226 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show) {
         }
 
         int actions = 0;
-        if (fs != was_fs) { actions |= purr_core_engine_step(&g_core, 3, (uint64_t)fs); was_fs = fs; reset_pacing(); }
+        if (fs != was_fs) { actions |= purr_core_engine_step(&g_core, 3, (uint64_t)fs); was_fs = fs; }
         if (bat != was_bat) { actions |= purr_core_engine_step(&g_core, 6, (uint64_t)bat); was_bat = bat; }
         if (g_locked != was_lock) { actions |= purr_core_engine_step(&g_core, 5, (uint64_t)g_locked); was_lock = g_locked; }
         if (cov != was_cov) { actions |= purr_core_engine_step(&g_core, 4, (uint64_t)cov); was_cov = cov; }
 
-        int hold = is_auto_paused() || (g_pause_fullscreen && fs) || cov;
-        /* Always decode & present the first frame of a newly applied video before
-           holding/deep-sleeping so the wallpaper visibly updates even if paused. */
-        if (hold && (g_has_frame || g_is_image || !g_reader)) {
-            if (!was_hold) {
-                if (g_has_frame && !g_d3d_sleeping) present_current();
-                if (!g_is_image) suspend_decoder_and_trim();
+        int global_pause = is_auto_paused();
+        int has_d3d = has_any_d3d_monitor();
+        int all_imgs = all_d3d_sources_images();
+
+        /* Compute per-source visibility: a source pauses ONLY when ALL monitors displaying it are covered/fs! */
+        int active_video_sources = 0;
+        int any_src_playing = 0;
+        int any_src_pending_first = 0;
+        for (int si = 0; si < PURR_MAX_MONITORS; si++) {
+            PurrSource *src = &g_sources[si];
+            if (!src->active || src->is_image) continue;
+            active_video_sources++;
+            int vis = 0;
+            for (int mi = 0; mi < g_mon_count; mi++) {
+                PurrSurface *m = &g_mons[mi];
+                if (m->is_static_native || m->source_idx != si) continue;
+                int m_hold = global_pause || (g_pause_fullscreen && m->fullscreen) || (g_pause_covered && m->covered);
+                if (!m_hold || g_preview_active) vis = 1;
+            }
+            if (!src->has_frame && src->reader) { vis = 1; any_src_pending_first = 1; }
+            if (vis) any_src_playing = 1;
+        }
+
+        if (!has_d3d || all_imgs || (active_video_sources > 0 && !any_src_playing && !any_src_pending_first)) {
+            if (!was_global_hold) {
+                if (any_source_has_frame() && !g_d3d_sleeping) present_current();
                 hold_since_ms = now_ms;
-                was_hold = 1;
-            } else if (!g_d3d_sleeping && g_static_fallback && !g_is_image &&
-                       (now_ms - hold_since_ms >= 5000)) {
-                /* Deep sleep after 5 s hold when static fallback is on: free D3D11 too! */
-                release_d3d();
-                g_d3d_sleeping = 1;
-                purr_log(L"purrallax-win: deep sleep (released D3D11 device)\n");
+                was_global_hold = 1;
+                global_trimmed = 0;
             }
-            /* True 0.0% CPU event-driven wait! */
-            MsgWaitForMultipleObjects(0, NULL, FALSE, 500, QS_ALLINPUT);
-            continue;
-        }
-        if (was_hold) {
-            was_hold = 0; reset_pacing();
-            if (!g_is_image) {
-                if (g_d3d_sleeping) wake_d3d_if_sleeping();
-                if (!g_reader && g_video[0]) {
-                    const wchar_t *rp = g_active_play_path[0] ? g_active_play_path : g_video;
-                    IMFSourceReader *r = open_video_reader(rp);
-                    if (r) {
-                        g_reader = r; g_reader_suspended = 0;
-                        if (g_resume_ts > 0) {
-                            PROPVARIANT pos; PropVariantInit(&pos); pos.vt = VT_I8; pos.hVal.QuadPart = g_resume_ts;
-                            IMFSourceReader_SetCurrentPosition(g_reader, &GUID_NULL, &pos);
-                            PropVariantClear(&pos);
-                        }
-                        purr_log(L"purrallax-win: resumed decoder (ts=%.2fs)\n", (double)g_resume_ts / 10000000.0);
-                    }
-                }
+            /* Keep hardware decoder alive for a short 3s grace period so quick Alt+Tab or brief
+             * fullscreen/tray toggles resume instantaneously on the exact next frame with ZERO
+             * seek, keyframe jump, or stutter. Long pauses still drop WS to ~15 MB! */
+            if (!all_imgs && has_d3d && !global_trimmed && (now_ms - hold_since_ms >= PURR_SUSPEND_GRACE_MS)) {
+                suspend_all_decoders_and_trim();
+                global_trimmed = 1;
             }
-        }
-        if (g_is_image || g_mon_count == 0 || !g_reader) {
-            MsgWaitForMultipleObjects(0, NULL, FALSE, 500, QS_ALLINPUT);
+            MsgWaitForMultipleObjects(0, NULL, FALSE, g_d3d_sleeping ? 1000 : (global_trimmed ? 500 : 250), QS_ALLINPUT);
             continue;
         }
 
-        DWORD si = 0, flags = 0; LONGLONG ts = 0; IMFSample *sample = NULL;
-        HRESULT hr = IMFSourceReader_ReadSample(g_reader, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &si, &flags, &ts, &sample);
-        if (FAILED(hr) || (flags & MF_SOURCE_READERF_ENDOFSTREAM)) {
-            PROPVARIANT pos; PropVariantInit(&pos); pos.vt = VT_I8; pos.hVal.QuadPart = 0;
-            IMFSourceReader_SetCurrentPosition(g_reader, &GUID_NULL, &pos); PropVariantClear(&pos);
-            if (sample) IMFSample_Release(sample);
-            g_resume_ts = 0; reset_pacing(); Sleep(10); continue;
+        if (was_global_hold) {
+            was_global_hold = 0;
+            global_trimmed = 0;
+            if (g_d3d_sleeping) { wake_d3d_if_sleeping(); restore_all_assignments(); }
         }
-        if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
-            release_upload_tex();
-            query_media_type(g_reader, &g_vid_w, &g_vid_h, &g_stride, &g_src_fps);
-            g_flip_v = (g_stride < 0) ? 1 : 0; reset_pacing();
-        }
-        if (sample) {
-            if (ts >= 0) g_resume_ts = ts;
-            IMFMediaBuffer *buf = NULL;
-            if (SUCCEEDED(IMFSample_GetBufferByIndex(sample, 0, &buf)) && buf) {
-                int presented = 0;
-                IMFDXGIBuffer *db = NULL;
-                if (SUCCEEDED(IMFMediaBuffer_QueryInterface(buf, &IID_IMFDXGIBuffer, (void **)&db)) && db) {
-                    ID3D11Texture2D *tex = NULL; UINT sub = 0;
-                    if (SUCCEEDED(IMFDXGIBuffer_GetResource(db, &IID_ID3D11Texture2D, (void **)&tex)) && tex &&
-                        SUCCEEDED(IMFDXGIBuffer_GetSubresourceIndex(db, &sub))) {
-                        D3D11_TEXTURE2D_DESC td; ID3D11Texture2D_GetDesc(tex, &td);
-                        UINT bw = td.Width, bh = td.Height;
-                        if (td.Format == DXGI_FORMAT_NV12) { bw &= ~1u; bh &= ~1u; }
-                        if (!pace_frame(ts)) {
-                            presented = 1; /* Intentionally dropped frame for FPS cap */
-                        } else if (td.Format == DXGI_FORMAT_NV12 &&
-                                   (td.BindFlags & D3D11_BIND_SHADER_RESOURCE) &&
-                                   bind_direct_nv12(tex, sub, bw, bh) == 0) {
-                            /* Zero-copy path: shader samples decoder output texture directly! */
-                            int first = !g_has_frame; g_has_frame = 1;
-                            if (first) purr_log(L"purrallax-win: first direct-srv gpu frame %ux%u (vis %ux%u) sub=%u arr=%u\n", bw, bh, g_vid_w, g_vid_h, sub, td.ArraySize);
-                            present_current();
-                            presented = 1;
-                        } else if (ensure_tex_fmt(bw, bh, td.Format) == 0) {
-                            release_direct_srv();
-                            D3D11_BOX box = { 0, 0, 0, bw, bh, 1 };
-                            ID3D11DeviceContext_CopySubresourceRegion(g_ctx, (ID3D11Resource *)g_upload, 0, 0, 0, 0, (ID3D11Resource *)tex, sub, &box);
-                            int first = !g_has_frame; g_has_frame = 1;
-                            if (first) purr_log(L"purrallax-win: first gpu frame %ux%u (vis %ux%u) fmt=%u nv12=%d\n", bw, bh, g_vid_w, g_vid_h, (unsigned)td.Format, g_is_nv12);
-                            present_current();
-                            presented = 1;
-                        }
-                    }
-                    if (tex) ID3D11Texture2D_Release(tex);
-                    IMFDXGIBuffer_Release(db);
+
+        /* Decode & present each active video source independently (1 shared source = 0 overhead!) */
+        int allow_sleep = (active_video_sources == 1);
+        int did_work = 0;
+        for (int si = 0; si < PURR_MAX_MONITORS; si++) {
+            PurrSource *src = &g_sources[si];
+            if (!src->active || src->is_image) continue;
+
+            int vis = 0;
+            for (int mi = 0; mi < g_mon_count; mi++) {
+                PurrSurface *m = &g_mons[mi];
+                if (m->is_static_native || m->source_idx != si) continue;
+                int m_hold = global_pause || (g_pause_fullscreen && m->fullscreen) || (g_pause_covered && m->covered);
+                if (!m_hold || g_preview_active) vis = 1;
+            }
+            if (!src->has_frame && src->reader) vis = 1;
+
+            if (!vis) {
+                if (!src->was_hold) {
+                    if (src->has_frame) present_source(si);
+                    src->was_hold = 1;
+                    src->hold_start_ms = now_ms;
                 }
-                if (!presented) {
-                    BYTE *data = NULL; DWORD mx = 0, cl = 0;
-                    if (SUCCEEDED(IMFMediaBuffer_Lock(buf, &data, &mx, &cl)) && data) {
-                        LONG st = g_stride ? g_stride : (LONG)(g_vid_w * 4);
-                        UINT pitch = (UINT)(st < 0 ? -st : st);
-                        if (g_vid_w && g_vid_h && pitch >= g_vid_w * 4 && cl >= pitch * g_vid_h) {
-                            if (pace_frame(ts) && ensure_tex_fmt(g_vid_w, g_vid_h, DXGI_FORMAT_B8G8R8A8_UNORM) == 0) {
-                                ID3D11DeviceContext_UpdateSubresource(g_ctx, (ID3D11Resource *)g_upload, 0, NULL, data, pitch, 0);
-                                g_has_frame = 1;
-                                present_current();
+                if (src->reader && (now_ms - src->hold_start_ms >= PURR_SUSPEND_GRACE_MS)) {
+                    suspend_source_decoder(src);
+                }
+                continue;
+            }
+            if (src->was_hold) {
+                src->was_hold = 0;
+                src->hold_start_ms = 0;
+                /* If reader stayed open across the brief grace window, reset pacing so the very
+                 * next sequential frame plays immediately at 1.0x speed with zero jump. */
+                if (src->reader && src->skip_until_ts == 0) {
+                    reset_source_pacing(src);
+                }
+            }
+            if (!src->reader && src->path[0]) {
+                const wchar_t *rp = src->active_path[0] ? src->active_path : src->path;
+                IMFSourceReader *r = open_video_reader(rp, src);
+                if (r) {
+                    src->reader = r; src->reader_suspended = 0;
+                    if (src->resume_ts > 0) {
+                        /* SetCurrentPosition lands on the preceding keyframe (often 2-8s earlier).
+                         * Keep showing the frozen paused frame in src->upload while silently
+                         * decoding forward until ts catches up to skip_until_ts! */
+                        src->skip_until_ts = src->resume_ts;
+                        src->skip_count = 0;
+                        PROPVARIANT pos; PropVariantInit(&pos); pos.vt = VT_I8; pos.hVal.QuadPart = src->resume_ts;
+                        IMFSourceReader_SetCurrentPosition(src->reader, &GUID_NULL, &pos);
+                        PropVariantClear(&pos);
+                    } else {
+                        src->skip_until_ts = 0;
+                        src->skip_count = 0;
+                        reset_source_pacing(src);
+                    }
+                    purr_log(L"purrallax-win: resumed source %d (ts=%.2fs)\n", si, (double)src->resume_ts / 10000000.0);
+                }
+            }
+            if (!src->reader) continue;
+
+            if (!allow_sleep && src->skip_until_ts == 0) {
+                /* Multi-video mode: non-blocking check if it's time for this source's next frame */
+                LARGE_INTEGER qpc; QueryPerformanceCounter(&qpc);
+                double now = ((double)qpc.QuadPart - src->qpc_start) / g_qpc_freq;
+                double fps = src->src_fps > 1.0 ? src->src_fps : 30.0;
+                if (g_cap_fps > 0 && (double)g_cap_fps < fps) fps = (double)g_cap_fps;
+                if (src->has_frame && src->last_present >= 0.0 && (now - src->last_present) < (0.85 / fps))
+                    continue;
+            }
+
+            did_work = 1;
+            int batch = (src->skip_until_ts > 0) ? 8 : 1;
+            for (int bi = 0; bi < batch && src->reader; bi++) {
+                DWORD sidx = 0, flags = 0; LONGLONG ts = 0; IMFSample *sample = NULL;
+                HRESULT hr = IMFSourceReader_ReadSample(src->reader, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &sidx, &flags, &ts, &sample);
+                if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
+                    PROPVARIANT pos; PropVariantInit(&pos); pos.vt = VT_I8; pos.hVal.QuadPart = 0;
+                    IMFSourceReader_SetCurrentPosition(src->reader, &GUID_NULL, &pos); PropVariantClear(&pos);
+                    if (sample) IMFSample_Release(sample);
+                    src->resume_ts = 0; src->skip_until_ts = 0; src->skip_count = 0;
+                    reset_source_pacing(src);
+                    break;
+                }
+                if (FAILED(hr)) {
+                    if (sample) IMFSample_Release(sample);
+                    purr_log(L"purrallax-win: ReadSample transient hr=0x%08lX on src %d, reopening\n", (unsigned long)hr, si);
+                    IMFSourceReader_Release(src->reader);
+                    src->reader = NULL;
+                    src->reader_suspended = 1;
+                    src->skip_until_ts = 0; src->skip_count = 0;
+                    Sleep(40);
+                    break;
+                }
+                if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
+                    if (src->skip_until_ts == 0) release_source_tex(src);
+                    query_media_type(src->reader, &src->vid_w, &src->vid_h, &src->stride, &src->src_fps);
+                    src->flip_v = (src->stride < 0) ? 1 : 0;
+                    if (src->skip_until_ts == 0) reset_source_pacing(src);
+                }
+                if (!sample) continue;
+                if (src->skip_until_ts > 0) {
+                    if (ts >= 0 && ts < src->skip_until_ts - 150000LL && src->skip_count < 300) {
+                        src->skip_count++;
+                        IMFSample_Release(sample);
+                        continue;
+                    }
+                    /* Caught up to exact paused frame! */
+                    src->skip_until_ts = 0;
+                    src->skip_count = 0;
+                    reset_source_pacing(src);
+                }
+                if (ts >= 0) src->resume_ts = ts;
+                IMFMediaBuffer *buf = NULL;
+                if (SUCCEEDED(IMFSample_GetBufferByIndex(sample, 0, &buf)) && buf) {
+                    int presented = 0;
+                    IMFDXGIBuffer *db = NULL;
+                    if (SUCCEEDED(IMFMediaBuffer_QueryInterface(buf, &IID_IMFDXGIBuffer, (void **)&db)) && db) {
+                        ID3D11Texture2D *tex = NULL; UINT sub = 0;
+                        if (SUCCEEDED(IMFDXGIBuffer_GetResource(db, &IID_ID3D11Texture2D, (void **)&tex)) && tex &&
+                            SUCCEEDED(IMFDXGIBuffer_GetSubresourceIndex(db, &sub))) {
+                            D3D11_TEXTURE2D_DESC td; ID3D11Texture2D_GetDesc(tex, &td);
+                            UINT bw = td.Width, bh = td.Height;
+                            if (td.Format == DXGI_FORMAT_NV12) { bw &= ~1u; bh &= ~1u; }
+                            if (!pace_source_frame(src, ts, allow_sleep)) {
+                                presented = 1;
+                            } else if (td.Format == DXGI_FORMAT_NV12 &&
+                                       (td.BindFlags & D3D11_BIND_SHADER_RESOURCE) &&
+                                       bind_source_direct_nv12(src, tex, sub, bw, bh) == 0) {
+                                int first = !src->has_frame; src->has_frame = 1;
+                                if (first) purr_log(L"purrallax-win: src %d first direct-srv %ux%u\n", si, bw, bh);
+                                present_source(si);
+                                presented = 1;
+                            } else if (ensure_source_tex_fmt(src, bw, bh, td.Format) == 0) {
+                                release_source_direct_srv(src);
+                                D3D11_BOX box = { 0, 0, 0, bw, bh, 1 };
+                                ID3D11DeviceContext_CopySubresourceRegion(g_ctx, (ID3D11Resource *)src->upload, 0, 0, 0, 0, (ID3D11Resource *)tex, sub, &box);
+                                int first = !src->has_frame; src->has_frame = 1;
+                                if (first) purr_log(L"purrallax-win: src %d first gpu frame %ux%u\n", si, bw, bh);
+                                present_source(si);
+                                presented = 1;
                             }
                         }
-                        IMFMediaBuffer_Unlock(buf);
+                        if (tex) ID3D11Texture2D_Release(tex);
+                        IMFDXGIBuffer_Release(db);
                     }
+                    if (!presented) {
+                        BYTE *data = NULL; DWORD mx = 0, cl = 0;
+                        if (SUCCEEDED(IMFMediaBuffer_Lock(buf, &data, &mx, &cl)) && data) {
+                            LONG st = src->stride ? src->stride : (LONG)(src->vid_w * 4);
+                            UINT pitch = (UINT)(st < 0 ? -st : st);
+                            if (src->vid_w && src->vid_h && pitch >= src->vid_w * 4 && cl >= pitch * src->vid_h) {
+                                if (pace_source_frame(src, ts, allow_sleep) && ensure_source_tex_fmt(src, src->vid_w, src->vid_h, DXGI_FORMAT_B8G8R8A8_UNORM) == 0) {
+                                    ID3D11DeviceContext_UpdateSubresource(g_ctx, (ID3D11Resource *)src->upload, 0, NULL, data, pitch, 0);
+                                    src->has_frame = 1;
+                                    present_source(si);
+                                }
+                            }
+                            IMFMediaBuffer_Unlock(buf);
+                        }
+                    }
+                    IMFMediaBuffer_Release(buf);
                 }
-                IMFMediaBuffer_Release(buf);
+                IMFSample_Release(sample);
+                break;
             }
-            IMFSample_Release(sample);
+        }
+        if (!allow_sleep && !did_work) {
+            MsgWaitForMultipleObjects(0, NULL, FALSE, 4, QS_ALLINPUT);
         }
     }
 
@@ -2245,7 +2931,7 @@ cleanup:
     if (g_ipc_stop_evt) SetEvent(g_ipc_stop_evt);
     if (g_ipc_thread) { WaitForSingleObject(g_ipc_thread, 1500); CloseHandle(g_ipc_thread); }
     if (g_ipc_stop_evt) CloseHandle(g_ipc_stop_evt);
-    close_video_reader();
+    close_all_sources();
     release_d3d();
     apply_taskbar_appearance(1);
     WTSUnRegisterSessionNotification(g_ctrl);

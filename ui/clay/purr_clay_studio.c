@@ -103,6 +103,7 @@ enum {
     ICO_PLUS,
     ICO_POWER,
     ICO_CHEVRON_DOWN,
+    ICO_CHECK,
     ICO_WIN_MIN,
     ICO_WIN_MAX,
     ICO_WIN_CLOSE,
@@ -152,6 +153,8 @@ typedef struct {
     char search_buf[256];
     char w_search_buf[256];
     bool w_search_focused;
+    bool caret_on;
+    uint64_t last_caret_ns;
 
     /* Animation, Splash & Toast */
     float anim_phase;
@@ -371,6 +374,10 @@ static cairo_surface_t *load_vec_icon(int idx, double cr_col, double cg_col, dou
         case ICO_CHEVRON_DOWN:
             cairo_set_line_width(cr, 1.7);
             cairo_move_to(cr, 6, 9); cairo_line_to(cr, 12, 15); cairo_line_to(cr, 18, 9); cairo_stroke(cr);
+            break;
+        case ICO_CHECK:
+            cairo_set_line_width(cr, 2.0);
+            cairo_move_to(cr, 5.2, 12.6); cairo_line_to(cr, 9.8, 17.0); cairo_line_to(cr, 18.8, 7.6); cairo_stroke(cr);
             break;
         case ICO_WIN_MIN:
             cairo_set_line_width(cr, 1.85);
@@ -795,6 +802,19 @@ static void SDLCALL on_folder_cb(void *ud, const char *const *filelist, int filt
     }
 }
 
+static gpointer rmskin_import_worker(gpointer d) {
+    char *p = (char *)d;
+    bool ok = purr_widgets_import_rmskin(p);
+    g_free(p);
+    g_mutex_lock(&g_st.lock);
+    g_st.w_comm_installing = false;
+    if (ok) g_st.need_w_refresh = 1;
+    g_st.need_redraw = 1;
+    g_mutex_unlock(&g_st.lock);
+    post_toast(ok ? "Imported .rmskin widgets" : "Failed to unpack .rmskin");
+    return NULL;
+}
+
 static bool pump_pending(void) {
     bool dirty = false;
     if (g_st.need_redraw) { g_st.need_redraw = 0; dirty = true; }
@@ -897,15 +917,13 @@ static bool pump_pending(void) {
         dirty = true;
     }
     if (g_st.has_pending_rmskin) {
-        char p[1024];
+        char *p = g_strdup(g_st.pending_rmskin);
         g_mutex_lock(&g_st.lock);
-        g_strlcpy(p, g_st.pending_rmskin, sizeof(p));
         g_st.has_pending_rmskin = 0;
+        g_st.w_comm_installing = true;
         g_mutex_unlock(&g_st.lock);
-        if (purr_widgets_import_rmskin(p)) {
-            purr_widgets_load(g_st.w_rows, &g_st.w_edit);
-            set_toast("Imported .rmskin widgets");
-        } else set_toast("Failed to unpack .rmskin");
+        g_thread_unref(g_thread_new("rmskin_imp", rmskin_import_worker, p));
+        set_toast("Importing .rmskin widgets...");
         dirty = true;
     }
     if (g_st.has_pending_folder) {
@@ -1292,6 +1310,7 @@ static void build_window_controls_floating(void) {
             }) {
                 hov = Clay_Hovered();
                 if (hov && g_st.m_clicked && g_st.sdl_win) {
+                    g_st.m_clicked = false; /* consume immediately so WM_SIZE live-resize never replays! */
                     if (i == 0) SDL_MinimizeWindow(g_st.sdl_win);
                     else if (i == 1) {
                         if (g_st.maximized) { SDL_RestoreWindow(g_st.sdl_win); g_st.maximized = false; }
@@ -1759,9 +1778,15 @@ static void build_library_inspector(void) {
             .border = { .color = g_st.disp_menu_open ? C_BORDER_HI : C_BORDER, .width = { 1, 1, 1, 1 } },
         }) {
             if (Clay_Hovered() && g_st.m_clicked) g_st.disp_menu_open = !g_st.disp_menu_open;
-            Clay_String dlbl = g_st.cfg.display_connector[0]
-                ? cf("Display %d (%s)", g_st.cfg.display_idx + 1, g_st.cfg.display_connector)
-                : cs("All displays");
+            Clay_String dlbl = cs("All displays");
+            if (g_st.cfg.display_connector[0]) {
+                char expected[32];
+                snprintf(expected, sizeof(expected), "Display %d", g_st.cfg.display_idx + 1);
+                if (strcmp(g_st.cfg.display_connector, expected) == 0)
+                    dlbl = cf("Display %d", g_st.cfg.display_idx + 1);
+                else
+                    dlbl = cf("Display %d \xC2\xB7 %s", g_st.cfg.display_idx + 1, g_st.cfg.display_connector);
+            }
             CLAY_TEXT(dlbl, { .fontId = 0, .fontSize = 13, .textColor = C_TEXT });
             CLAY(CLAY_ID("IDispSp"), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
             if (g_st.icons_sub[ICO_CHEVRON_DOWN]) {
@@ -1772,29 +1797,48 @@ static void build_library_inspector(void) {
                     .floating = {
                         .attachTo = CLAY_ATTACH_TO_PARENT,
                         .attachPoints = { CLAY_ATTACH_POINT_LEFT_TOP, CLAY_ATTACH_POINT_LEFT_BOTTOM },
-                        .offset = { 0, 4 },
+                        .offset = { 0, 5 },
                         .zIndex = 60,
                     },
                     .layout = {
                         .layoutDirection = CLAY_TOP_TO_BOTTOM,
                         .sizing = { CLAY_SIZING_FIXED(264), CLAY_SIZING_FIT(0) },
-                        .padding = { 4, 4, 4, 4 },
+                        .padding = { 5, 5, 5, 5 },
                         .childGap = 2,
                     },
-                    .backgroundColor = (Clay_Color){ 28, 28, 32, 255 },
+                    .backgroundColor = (Clay_Color){ 27, 27, 31, 255 },
                     .cornerRadius = CLAY_CORNER_RADIUS(8),
-                    .border = { .color = C_BORDER_CT, .width = { 1, 1, 1, 1 } },
+                    .border = { .color = (Clay_Color){ 255, 255, 255, 28 }, .width = { 1, 1, 1, 1 } },
                 }) {
                     int total = 1 + g_st.num_displays;
                     for (int di = 0; di < total; di++) {
                         bool is_sel = (di == 0) ? (g_st.cfg.display_connector[0] == '\0')
                             : (strcmp(g_st.cfg.display_connector, g_st.displays[di - 1].connector) == 0);
-                        Clay_String lbl = (di == 0) ? cs("All displays")
-                            : cf("Display %d (%s%s · %dx%d)", di, g_st.displays[di - 1].primary ? "Primary · " : "",
-                                 g_st.displays[di - 1].connector, g_st.displays[di - 1].w, g_st.displays[di - 1].h);
+                        Clay_String main_lbl = (di == 0) ? cs("All displays") : cf("Display %d", di);
+                        Clay_String meta_lbl = cs("");
+                        if (di > 0) {
+                            const PurrDisplay *d = &g_st.displays[di - 1];
+                            char expected[32];
+                            snprintf(expected, sizeof(expected), "Display %d", di);
+                            bool dup_name = (strcmp(d->connector, expected) == 0);
+                            if (d->primary && dup_name)
+                                meta_lbl = cf("Primary \xC2\xB7 %d\xC3\x97%d", d->w, d->h);
+                            else if (d->primary)
+                                meta_lbl = cf("%s \xC2\xB7 %d\xC3\x97%d", d->connector, d->w, d->h);
+                            else if (dup_name)
+                                meta_lbl = cf("%d\xC3\x97%d", d->w, d->h);
+                            else
+                                meta_lbl = cf("%s \xC2\xB7 %d\xC3\x97%d", d->connector, d->w, d->h);
+                        }
                         CLAY(CLAY_IDI("IDispOpt", di), {
-                            .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(30) }, .padding = { 10, 10, 0, 0 }, .childAlignment = { CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_CENTER } },
-                            .backgroundColor = Clay_Hovered() ? C_ACTIVE : (is_sel ? C_HOVER : C_CLEAR),
+                            .layout = {
+                                .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(32) },
+                                .padding = { 8, 10, 0, 0 },
+                                .childGap = 8,
+                                .childAlignment = { CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_CENTER },
+                            },
+                            .backgroundColor = Clay_Hovered() ? (Clay_Color){ 255, 255, 255, 20 }
+                                             : (is_sel ? (Clay_Color){ 255, 255, 255, 11 } : C_CLEAR),
                             .cornerRadius = CLAY_CORNER_RADIUS(5),
                         }) {
                             if (Clay_Hovered() && g_st.m_clicked) {
@@ -1804,7 +1848,21 @@ static void build_library_inspector(void) {
                                 purr_cfg_write_display_conf(&g_st.cfg);
                                 g_st.disp_menu_open = false;
                             }
-                            CLAY_TEXT(lbl, { .fontId = is_sel ? 1 : 0, .fontSize = 12, .textColor = is_sel ? C_WHITE : C_TEXT });
+                            CLAY(CLAY_IDI("IDispCk", di), {
+                                .layout = { .sizing = { CLAY_SIZING_FIXED(12), CLAY_SIZING_FIXED(12) }, .childAlignment = { CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER } },
+                            }) {
+                                if (is_sel && g_st.icons_hi[ICO_CHECK]) {
+                                    CLAY(CLAY_IDI("IDispCkI", di), {
+                                        .layout = { .sizing = { CLAY_SIZING_FIXED(12), CLAY_SIZING_FIXED(12) } },
+                                        .image = { .imageData = g_st.icons_hi[ICO_CHECK] },
+                                    }) {}
+                                }
+                            }
+                            CLAY_TEXT(main_lbl, { .fontId = is_sel ? 1 : 0, .fontSize = 12, .textColor = is_sel ? C_WHITE : C_TEXT });
+                            if (meta_lbl.length > 0) {
+                                CLAY(CLAY_IDI("IDispOSp", di), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
+                                CLAY_TEXT(meta_lbl, { .fontId = 0, .fontSize = 11, .textColor = C_MUTED });
+                            }
                         }
                     }
                 }
@@ -1893,7 +1951,7 @@ static void build_community_center(void) {
         }) {
             if (g_st.m_clicked) {
                 g_st.search_focused = Clay_Hovered();
-                if (g_st.search_focused) g_st.w_search_focused = false;
+                if (g_st.search_focused) { g_st.w_search_focused = false; g_st.caret_on = true; g_st.last_caret_ns = SDL_GetTicksNS(); }
                 if (g_st.sdl_win) {
                     if (g_st.search_focused || g_st.w_search_focused) SDL_StartTextInput(g_st.sdl_win);
                     else SDL_StopTextInput(g_st.sdl_win);
@@ -1904,8 +1962,23 @@ static void build_community_center(void) {
             Clay_String ph = (empty && purr_taste_top_query(tq, sizeof(tq)))
                 ? cf("Search (For You: %s)", tq)
                 : CLAY_STRING("Search wallpapers");
-            CLAY_TEXT(empty ? ph : cf("%s%s", g_st.search_buf, g_st.search_focused ? "|" : ""),
-                      { .fontId = 0, .fontSize = 12, .textColor = empty ? C_MUTED : C_TEXT });
+            if (empty) {
+                if (g_st.search_focused && g_st.caret_on) {
+                    CLAY(CLAY_ID("SCaretE"), {
+                        .layout = { .sizing = { CLAY_SIZING_FIXED(1.5f), CLAY_SIZING_FIXED(14) } },
+                        .backgroundColor = C_TEXT,
+                    }) {}
+                }
+                CLAY_TEXT(ph, { .fontId = 0, .fontSize = 12, .textColor = C_MUTED });
+            } else {
+                CLAY_TEXT(cs(g_st.search_buf), { .fontId = 0, .fontSize = 12, .textColor = C_TEXT });
+                if (g_st.search_focused && g_st.caret_on) {
+                    CLAY(CLAY_ID("SCaret"), {
+                        .layout = { .sizing = { CLAY_SIZING_FIXED(1.5f), CLAY_SIZING_FIXED(14) } },
+                        .backgroundColor = C_TEXT,
+                    }) {}
+                }
+            }
         }
         const char *srcs[2] = { "Wallhaven", "MotionBGs" };
         int pick = 0;
@@ -2307,15 +2380,30 @@ static void build_widgets_center(void) {
             }) {
                 if (g_st.m_clicked) {
                     g_st.w_search_focused = Clay_Hovered();
-                    if (g_st.w_search_focused) g_st.search_focused = false;
+                    if (g_st.w_search_focused) { g_st.search_focused = false; g_st.caret_on = true; g_st.last_caret_ns = SDL_GetTicksNS(); }
                     if (g_st.sdl_win) {
                         if (g_st.w_search_focused || g_st.search_focused) SDL_StartTextInput(g_st.sdl_win);
                         else SDL_StopTextInput(g_st.sdl_win);
                     }
                 }
                 bool empty = (g_st.w_search_buf[0] == '\0');
-                CLAY_TEXT(empty ? CLAY_STRING("Search widgets") : cf("%s%s", g_st.w_search_buf, g_st.w_search_focused ? "|" : ""),
-                          { .fontId = 0, .fontSize = 12, .textColor = empty ? C_MUTED : C_TEXT });
+                if (empty) {
+                    if (g_st.w_search_focused && g_st.caret_on) {
+                        CLAY(CLAY_ID("WSCaretE"), {
+                            .layout = { .sizing = { CLAY_SIZING_FIXED(1.5f), CLAY_SIZING_FIXED(14) } },
+                            .backgroundColor = C_TEXT,
+                        }) {}
+                    }
+                    CLAY_TEXT(CLAY_STRING("Search widgets"), { .fontId = 0, .fontSize = 12, .textColor = C_MUTED });
+                } else {
+                    CLAY_TEXT(cs(g_st.w_search_buf), { .fontId = 0, .fontSize = 12, .textColor = C_TEXT });
+                    if (g_st.w_search_focused && g_st.caret_on) {
+                        CLAY(CLAY_ID("WSCaret"), {
+                            .layout = { .sizing = { CLAY_SIZING_FIXED(1.5f), CLAY_SIZING_FIXED(14) } },
+                            .backgroundColor = C_TEXT,
+                        }) {}
+                    }
+                }
             }
             CLAY(CLAY_ID("WSubB"), {
                 .layout = { .padding = { 14, 14, 7, 7 } },
@@ -2671,15 +2759,21 @@ static void build_widgets_inspector(void) {
                         .padding = { 4, 4, 4, 4 },
                         .childGap = 1,
                     },
-                    .backgroundColor = (Clay_Color){ 28, 28, 32, 255 },
+                    .backgroundColor = (Clay_Color){ 27, 27, 31, 255 },
                     .cornerRadius = CLAY_CORNER_RADIUS(8),
-                    .border = { .color = C_BORDER_CT, .width = { 1, 1, 1, 1 } },
+                    .border = { .color = (Clay_Color){ 255, 255, 255, 28 }, .width = { 1, 1, 1, 1 } },
                 }) {
                     for (int ai = 0; ai < 9; ai++) {
                         bool is_sel = (strcmp(r->anchor, ANCHOR_KEYS[ai]) == 0);
                         CLAY(CLAY_IDI("WAnchOpt", ai), {
-                            .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(28) }, .padding = { 10, 10, 0, 0 }, .childAlignment = { CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_CENTER } },
-                            .backgroundColor = Clay_Hovered() ? C_ACTIVE : (is_sel ? C_HOVER : C_CLEAR),
+                            .layout = {
+                                .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(28) },
+                                .padding = { 8, 10, 0, 0 },
+                                .childGap = 8,
+                                .childAlignment = { CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_CENTER },
+                            },
+                            .backgroundColor = Clay_Hovered() ? (Clay_Color){ 255, 255, 255, 20 }
+                                             : (is_sel ? (Clay_Color){ 255, 255, 255, 11 } : C_CLEAR),
                             .cornerRadius = CLAY_CORNER_RADIUS(5),
                         }) {
                             if (Clay_Hovered() && g_st.m_clicked) {
@@ -2688,6 +2782,16 @@ static void build_widgets_inspector(void) {
                                 purr_widgets_save(g_st.w_rows, g_st.w_edit);
                                 purr_widgets_sync_daemon(g_st.w_rows, g_st.w_edit);
                                 g_st.anchor_menu_open = false;
+                            }
+                            CLAY(CLAY_IDI("WAnchCk", ai), {
+                                .layout = { .sizing = { CLAY_SIZING_FIXED(12), CLAY_SIZING_FIXED(12) }, .childAlignment = { CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER } },
+                            }) {
+                                if (is_sel && g_st.icons_hi[ICO_CHECK]) {
+                                    CLAY(CLAY_IDI("WAnchCkI", ai), {
+                                        .layout = { .sizing = { CLAY_SIZING_FIXED(12), CLAY_SIZING_FIXED(12) } },
+                                        .image = { .imageData = g_st.icons_hi[ICO_CHECK] },
+                                    }) {}
+                                }
                             }
                             CLAY_TEXT(cs(ANCHOR_NAMES[ai]), { .fontId = is_sel ? 1 : 0, .fontSize = 12, .textColor = is_sel ? C_WHITE : C_TEXT });
                         }
@@ -3200,11 +3304,15 @@ static SDL_Texture *g_hw_prev_tex = NULL;
 
 static void on_win_live_resize(int nw, int nh) {
     if (!g_hw_win_ren || !g_hw_win_cr || nw < 1 || nh < 1) return;
+    /* CRITICAL: never replay a pending click (e.g. Maximize -> Restore!) during WM_SIZE live-resize */
+    bool saved_click = g_st.m_clicked;
+    g_st.m_clicked = false;
     g_st.win_w = nw;
     g_st.win_h = nh;
     Clay_SetLayoutDimensions((Clay_Dimensions){ (float)nw, (float)nh });
     Clay_SetPointerState((Clay_Vector2){ g_st.mx, g_st.my }, g_st.m_down);
     Clay_RenderCommandArray cmds = build_ui(0.0f);
+    g_st.m_clicked = saved_click;
     purr_win_hw_begin(g_hw_win_ren, g_hw_win_cr);
     render_clay(g_hw_win_cr, cmds);
     if (g_hw_prev_tex && g_st.prev_dst_valid && g_st.prev_has_frame && g_st.splash_done)
@@ -3377,17 +3485,31 @@ int main(int argc, char **argv) {
         uint64_t last_cmd_hash = 0;
         uint64_t last_ns = SDL_GetTicksNS();
         while (g_st.running) {
+            bool is_min = g_st.sdl_win && (SDL_GetWindowFlags(g_st.sdl_win) & SDL_WINDOW_MINIMIZED);
             bool has_inflight = false;
             g_mutex_lock(&g_st.lock);
             has_inflight = (g_st.inflight && g_hash_table_size(g_st.inflight) > 0);
             g_mutex_unlock(&g_st.lock);
-            bool animating = (!g_st.splash_done || g_st.applying || g_st.toast_t > 0.0f ||
+            bool animating = !is_min && (!g_st.splash_done || g_st.applying || g_st.toast_t > 0.0f ||
                               g_st.disc_fetching || g_st.w_comm_fetching || g_st.w_comm_installing ||
                               g_st.prev_loading || g_st.dl_active || has_inflight);
-            bool previewing = (g_st.prev_has_frame && (g_st.tab == 0 || (g_st.tab == 1 && g_st.disc_sel >= 0)));
+            bool input_focused = !is_min && (g_st.search_focused || g_st.w_search_focused);
+            bool previewing = !is_min && (g_st.prev_has_frame && (g_st.tab == 0 || (g_st.tab == 1 && g_st.disc_sel >= 0)));
             SDL_Event ev;
-            int got_ev = animating ? SDL_PollEvent(&ev) : SDL_WaitEventTimeout(&ev, (previewing || motion_pending) ? 8 : 100);
+            int wait_to = is_min ? 500 : ((previewing || motion_pending) ? 33 : (input_focused ? 120 : 250));
+            int got_ev = animating ? SDL_PollEvent(&ev) : SDL_WaitEventTimeout(&ev, wait_to);
             uint64_t now_ns = SDL_GetTicksNS();
+            if (input_focused) {
+                if (g_st.last_caret_ns == 0) { g_st.last_caret_ns = now_ns; g_st.caret_on = true; }
+                else if (now_ns - g_st.last_caret_ns >= 530000000ULL) {
+                    g_st.caret_on = !g_st.caret_on;
+                    g_st.last_caret_ns = now_ns;
+                    dirty = true;
+                }
+            } else {
+                g_st.caret_on = false;
+                g_st.last_caret_ns = 0;
+            }
             float dt = (float)(now_ns - last_ns) / 1e9f;
             if (dt > 0.05f) dt = 0.05f;
             last_ns = now_ns;
@@ -3411,6 +3533,7 @@ int main(int argc, char **argv) {
                     if (buf) {
                         size_t l = strlen(buf), tl = strlen(ev.text.text);
                         if (l + tl + 1 < 256) strcat(buf, ev.text.text);
+                        g_st.caret_on = true; g_st.last_caret_ns = now_ns;
                         dirty = true;
                     }
                 } else if (ev.type == SDL_EVENT_KEY_DOWN && (g_st.search_focused || g_st.w_search_focused)) {
@@ -3418,6 +3541,7 @@ int main(int argc, char **argv) {
                     if (ev.key.key == SDLK_BACKSPACE) {
                         size_t l = strlen(buf);
                         if (l > 0) buf[l - 1] = '\0';
+                        g_st.caret_on = true; g_st.last_caret_ns = now_ns;
                         dirty = true;
                     } else if ((ev.key.key == SDLK_RETURN || ev.key.key == SDLK_KP_ENTER) && g_st.search_focused) {
                         g_ptr_array_set_size(g_st.disc_items, 0);
@@ -3523,7 +3647,7 @@ int main(int argc, char **argv) {
                 SDL_RenderPresent(ren);
 #endif
             }
-            if (animating) SDL_Delay(16);
+            if (animating) SDL_Delay((!g_st.splash_done || g_st.applying || g_st.toast_t > 0.0f) ? 16 : 33);
         }
 #ifdef _WIN32
         purr_win_set_resize_cb(NULL);

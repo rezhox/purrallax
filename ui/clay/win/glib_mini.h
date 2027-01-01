@@ -472,6 +472,19 @@ static inline gboolean g_hash_table_remove(GHashTable *ht, gconstpointer key) {
     return FALSE;
 }
 static inline guint g_hash_table_size(const GHashTable *ht) { return ht ? ht->len : 0; }
+static inline void g_hash_table_remove_all(GHashTable *ht) {
+    if (!ht) return;
+    for (guint i = 0; i < ht->cap; i++) {
+        if (ht->slots[i].state == 1) {
+            if (ht->key_destroy) ht->key_destroy(ht->slots[i].key);
+            if (ht->val_destroy) ht->val_destroy(ht->slots[i].val);
+        }
+        ht->slots[i].key = NULL;
+        ht->slots[i].val = NULL;
+        ht->slots[i].state = 0;
+    }
+    ht->len = 0;
+}
 static inline void g_hash_table_destroy(GHashTable *ht) {
     if (!ht) return;
     for (guint i = 0; i < ht->cap; i++) {

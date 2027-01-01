@@ -248,6 +248,28 @@ void purr_cfg_load(PurrConfig *cfg) {
     int arr = GetPrivateProfileIntW(L"Purrallax", L"arrangement", 0, p);
     scopy(cfg->arrangement, sizeof(cfg->arrangement), arr == 1 ? "Span" : (arr == 2 ? "Duplicate" : "Per display"));
     cfg->display_idx = GetPrivateProfileIntW(L"Purrallax", L"display_idx", -1, p);
+    if (cfg->display_idx >= 0)
+        snprintf(cfg->display_connector, sizeof(cfg->display_connector), "Display %d", cfg->display_idx + 1);
+    else
+        cfg->display_connector[0] = '\0';
+
+    /* Load per-monitor wallpaper assignments (matches Linux config.json display_assignments!) */
+    g_hash_table_remove_all(cfg->display_assignments);
+    for (int i = 0; i < PURR_MAX_DISPLAYS; i++) {
+        wchar_t key[32], aval[1024];
+        _snwprintf_s(key, ARRAYSIZE(key), _TRUNCATE, L"Display %d", i + 1);
+        aval[0] = L'\0';
+        GetPrivateProfileStringW(L"DisplayAssignments", key, L"", aval, ARRAYSIZE(aval), p);
+        if (aval[0]) {
+            char u8[1024], conn[32];
+            w_to_u8(aval, u8, sizeof(u8));
+            snprintf(conn, sizeof(conn), "Display %d", i + 1);
+            PurrDisplayAssign *a = g_new0(PurrDisplayAssign, 1);
+            scopy(a->media, sizeof(a->media), u8);
+            scopy(a->kind, sizeof(a->kind), purr_is_video_ext(u8) ? "video" : "static");
+            g_hash_table_insert(cfg->display_assignments, g_strdup(conn), a);
+        }
+    }
     int fps = GetPrivateProfileIntW(L"Purrallax", L"fps", 0, p);
     if (fps <= 0) scopy(cfg->fps_cap, sizeof(cfg->fps_cap), "Auto");
     else snprintf(cfg->fps_cap, sizeof(cfg->fps_cap), "%d", fps);
@@ -297,6 +319,21 @@ bool purr_cfg_save(const PurrConfig *cfg) {
     save_ini_int(p, L"mode", mode);
     save_ini_int(p, L"arrangement", arr);
     save_ini_int(p, L"display_idx", cfg->display_idx);
+    /* Persist per-monitor assignments cleanly (remove cleared entries so stale monitors don't stick). */
+    for (int i = 0; i < PURR_MAX_DISPLAYS; i++) {
+        char conn[32];
+        wchar_t key[32];
+        snprintf(conn, sizeof(conn), "Display %d", i + 1);
+        _snwprintf_s(key, ARRAYSIZE(key), _TRUNCATE, L"Display %d", i + 1);
+        const PurrDisplayAssign *a = cfg->display_assignments
+            ? (const PurrDisplayAssign *)g_hash_table_lookup(cfg->display_assignments, conn) : NULL;
+        if (a && a->media[0]) {
+            u8_to_w(a->media, wv, ARRAYSIZE(wv));
+            WritePrivateProfileStringW(L"DisplayAssignments", key, wv, p);
+        } else {
+            WritePrivateProfileStringW(L"DisplayAssignments", key, NULL, p);
+        }
+    }
     save_ini_int(p, L"fps", fps);
     save_ini_int(p, L"pause_fullscreen", pf);
     save_ini_int(p, L"pause_covered", pc);
@@ -313,7 +350,6 @@ bool purr_cfg_save(const PurrConfig *cfg) {
         char cmd[128];
         if (!g_ipc_prev_valid || mode != g_prev_mode) { snprintf(cmd, sizeof(cmd), "fit %d", mode); pipe_call(cmd, NULL, 0); }
         if (!g_ipc_prev_valid || arr != g_prev_arr) { snprintf(cmd, sizeof(cmd), "arrange %d", arr); pipe_call(cmd, NULL, 0); }
-        if (!g_ipc_prev_valid || cfg->display_idx != g_prev_disp) { snprintf(cmd, sizeof(cmd), "display %d", cfg->display_idx); pipe_call(cmd, NULL, 0); }
         if (!g_ipc_prev_valid || fps != g_prev_fps) { snprintf(cmd, sizeof(cmd), "fps %d", fps); pipe_call(cmd, NULL, 0); }
         if (!g_ipc_prev_valid || pf != g_prev_pf) { snprintf(cmd, sizeof(cmd), "opt 1 %d", pf); pipe_call(cmd, NULL, 0); }
         if (!g_ipc_prev_valid || pc != g_prev_pc) { snprintf(cmd, sizeof(cmd), "opt 2 %d", pc); pipe_call(cmd, NULL, 0); }
@@ -412,20 +448,46 @@ void purr_run_restore(PurrConfig *cfg) { (void)cfg; ensure_host_running(); }
 
 bool purr_apply_item(PurrConfig *cfg, const char *media_path, const char *depth_path,
                      const char *kind, const char *target_conn, char *err, size_t err_sz) {
-    (void)depth_path; (void)kind; (void)target_conn;
+    (void)depth_path;
     if (!media_path || !media_path[0]) {
         if (err && err_sz) scopy(err, err_sz, "No media selected");
         return false;
     }
     ensure_host_running();
-    char cmd[1200], rep[256] = "";
-    snprintf(cmd, sizeof(cmd), "apply %s", media_path);
+    const char *eff_conn = (target_conn && target_conn[0]) ? target_conn : cfg->display_connector;
+    int target_idx = -1;
+    if (eff_conn && eff_conn[0]) {
+        if (sscanf(eff_conn, "Display %d", &target_idx) == 1 && target_idx >= 1) target_idx -= 1;
+        else target_idx = cfg->display_idx;
+    }
+    char cmd[1280], rep[256] = "";
+    if (target_idx >= 0) {
+        /* Per-display apply: ONLY updates target monitor; other monitors keep playing! */
+        snprintf(cmd, sizeof(cmd), "apply_mon %d %s", target_idx, media_path);
+    } else {
+        /* All displays (or Span/Duplicate): applies across every monitor! */
+        snprintf(cmd, sizeof(cmd), "apply_all %s", media_path);
+    }
     if (!pipe_call(cmd, rep, sizeof(rep))) {
         if (err && err_sz) scopy(err, err_sz, "Wallpaper host not reachable");
         return false;
     }
     scopy(cfg->last_media, sizeof(cfg->last_media), media_path);
     scopy(cfg->last_kind, sizeof(cfg->last_kind), kind && kind[0] ? kind : (purr_is_video_ext(media_path) ? "video" : "static"));
+    if (cfg->display_assignments) {
+        if (target_idx >= 0) {
+            char conn[32];
+            snprintf(conn, sizeof(conn), "Display %d", target_idx + 1);
+            PurrDisplayAssign *a = g_new0(PurrDisplayAssign, 1);
+            scopy(a->media, sizeof(a->media), media_path);
+            scopy(a->kind, sizeof(a->kind), cfg->last_kind);
+            g_hash_table_insert(cfg->display_assignments, g_strdup(conn), a);
+        } else {
+            /* Match Linux: applying to All displays clears per-display overrides */
+            g_hash_table_remove_all(cfg->display_assignments);
+        }
+    }
+    purr_cfg_save(cfg);
     return true;
 }
 
@@ -491,11 +553,93 @@ static void scan_dir_rec(const char *dir, int depth_rem, GPtrArray *out) {
     FindClose(hf);
 }
 
+static void lib_order_path(char *out, size_t sz) {
+    char cdir[512];
+    purr_sys_get_paths(cdir, sizeof(cdir), NULL, 0, NULL, 0);
+    snprintf(out, sz, "%s\\library_order.txt", cdir);
+}
+
+static void lib_order_load(char (*entries)[1024], int *out_n, int max_n) {
+    *out_n = 0;
+    char path[640]; lib_order_path(path, sizeof(path));
+    wchar_t wp[640]; u8_to_w(path, wp, 640);
+    FILE *f = _wfopen(wp, L"rb");
+    if (!f) return;
+    char line[1200];
+    while (*out_n < max_n && fgets(line, sizeof(line), f)) {
+        size_t l = strlen(line);
+        while (l > 0 && (line[l - 1] == '\r' || line[l - 1] == '\n' || line[l - 1] == ' ' || line[l - 1] == '\t'))
+            line[--l] = '\0';
+        if (line[0]) scopy(entries[(*out_n)++], 1024, line);
+    }
+    fclose(f);
+}
+
+static char (*g_mru_entries)[1024] = NULL;
+static int g_mru_count = 0;
+
+static int mru_rank_of(const char *media) {
+    for (int i = 0; i < g_mru_count; i++) {
+        if (g_ascii_strcasecmp(g_mru_entries[i], media) == 0) return i;
+    }
+    return 1000000;
+}
+
+static int cmp_lib_mru_win(const void *a, const void *b) {
+    const PurrLibItem *ia = *(const PurrLibItem *const *)a;
+    const PurrLibItem *ib = *(const PurrLibItem *const *)b;
+    int ra = mru_rank_of(ia->media), rb = mru_rank_of(ib->media);
+    if (ra != rb) return ra - rb;
+    return g_ascii_strcasecmp(ia->title, ib->title);
+}
+
 void purr_scan_library(const PurrConfig *cfg, GPtrArray *out_items) {
     g_ptr_array_set_size(out_items, 0);
     scan_dir_rec(cfg->wallpaper_dir, 2, out_items);
+    if (out_items->len > 1) {
+        char (*entries)[1024] = (char (*)[1024])calloc(500, sizeof(*entries));
+        if (entries) {
+            int n = 0;
+            lib_order_load(entries, &n, 500);
+            g_mru_entries = entries;
+            g_mru_count = n;
+            qsort(out_items->pdata, out_items->len, sizeof(gpointer), cmp_lib_mru_win);
+            g_mru_entries = NULL;
+            g_mru_count = 0;
+            free(entries);
+        }
+    }
 }
-void purr_library_promote(const char *media_path) { (void)media_path; }
+
+void purr_library_promote(const char *media_path) {
+    if (!media_path || !media_path[0]) return;
+    char (*entries)[1024] = (char (*)[1024])calloc(500, sizeof(*entries));
+    if (!entries) return;
+    int n = 0;
+    lib_order_load(entries, &n, 499);
+    int w = 0;
+    char (*out)[1024] = (char (*)[1024])calloc(500, sizeof(*out));
+    if (!out) { free(entries); return; }
+    scopy(out[w++], 1024, media_path);
+    for (int i = 0; i < n && w < 500; i++) {
+        if (g_ascii_strcasecmp(entries[i], media_path) != 0)
+            scopy(out[w++], 1024, entries[i]);
+    }
+    char path[640], tmp[680], cdir[512];
+    purr_sys_get_paths(cdir, sizeof(cdir), NULL, 0, NULL, 0);
+    g_mkdir_with_parents(cdir, 0755);
+    lib_order_path(path, sizeof(path));
+    snprintf(tmp, sizeof(tmp), "%s.tmp.%lu", path, (unsigned long)GetCurrentProcessId());
+    wchar_t wt[680], wp[640]; u8_to_w(tmp, wt, 680); u8_to_w(path, wp, 640);
+    FILE *f = _wfopen(wt, L"wb");
+    if (f) {
+        for (int i = 0; i < w; i++) fprintf(f, "%s\n", out[i]);
+        fclose(f);
+        MoveFileExW(wt, wp, MOVEFILE_REPLACE_EXISTING);
+    }
+    free(out);
+    free(entries);
+}
 
 static bool write_bmp_32(const char *dst, const uint8_t *bgra, int w, int h, int pitch) {
     wchar_t wd[1024]; u8_to_w(dst, wd, 1024);
@@ -972,7 +1116,7 @@ static void widget_preview_cache_path(const char *ini_path, char *out, size_t sz
     g_mkdir_with_parents(pdir, 0755);
     unsigned h = 2166136261u;
     for (const char *p = ini_path; *p; p++) { h ^= (unsigned char)*p; h *= 16777619u; }
-    snprintf(out, sz, "%s\\w2_%08x.png", pdir, h);
+    snprintf(out, sz, "%s\\w3_%08x.png", pdir, h);
 }
 
 static int count_ini_meters(const char *path) {
@@ -1142,10 +1286,22 @@ bool purr_widgets_import_rmskin(const char *rmskin_path) {
     wchar_t wcmd[2048], wsrc[1024], wdst[1024];
     u8_to_w(rmskin_path, wsrc, 1024); u8_to_w(dst, wdst, 1024);
     _snwprintf_s(wcmd, ARRAYSIZE(wcmd), _TRUNCATE, L"\"C:\\Windows\\System32\\tar.exe\" -xf \"%s\" -C \"%s\"", wsrc, wdst);
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+    HANDLE hn = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                            &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     STARTUPINFOW si = { sizeof(si) };
+    if (hn != INVALID_HANDLE_VALUE) {
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdInput = hn; si.hStdOutput = hn; si.hStdError = hn;
+    }
     PROCESS_INFORMATION pi = { 0 };
-    if (!CreateProcessW(NULL, wcmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) return false;
-    WaitForSingleObject(pi.hProcess, 15000);
+    if (!CreateProcessW(NULL, wcmd, NULL, NULL, hn != INVALID_HANDLE_VALUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        if (hn != INVALID_HANDLE_VALUE) CloseHandle(hn);
+        return false;
+    }
+    if (hn != INVALID_HANDLE_VALUE) CloseHandle(hn);
+    DWORD wr = WaitForSingleObject(pi.hProcess, 30000);
+    if (wr == WAIT_TIMEOUT) { TerminateProcess(pi.hProcess, 1); }
     DWORD code = 1; GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     return code == 0;

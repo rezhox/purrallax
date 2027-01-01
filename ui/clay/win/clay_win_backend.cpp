@@ -35,6 +35,12 @@
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
 #endif
+#ifndef DWMWA_WINDOW_CORNER_PREFERENCE
+#define DWMWA_WINDOW_CORNER_PREFERENCE 33
+#endif
+#ifndef DWMWCP_ROUND
+#define DWMWCP_ROUND 2
+#endif
 #ifndef DWMWA_BORDER_COLOR
 #define DWMWA_BORDER_COLOR 34
 #endif
@@ -718,29 +724,65 @@ static void push_ev(SDL_Window *win, const SDL_Event &ev) {
     if (win) win->queue.push_back(ev);
 }
 
+#define WM_PURR_WIN_STATE (WM_APP + 10)
+
 static LRESULT CALLBACK clay_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     SDL_Window *win = (SDL_Window *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     switch (msg) {
+    case WM_PURR_WIN_STATE:
+        if (win) ShowWindow(hwnd, (int)wp);
+        return 0;
     case WM_ERASEBKGND:
         return 1;
+    case WM_NCCALCSIZE:
+        /* True frameless borderless window: ClientRect == exact WindowRect so the right
+         * edge never distorts or drifts out of sync with D2D at 125%/150% DPI. */
+        if (wp == TRUE) {
+            if (IsZoomed(hwnd)) {
+                NCCALCSIZE_PARAMS *ncp = (NCCALCSIZE_PARAMS *)lp;
+                HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                MONITORINFO mi = { sizeof(mi) };
+                if (GetMonitorInfoW(mon, &mi)) ncp->rgrc[0] = mi.rcWork;
+            }
+            return 0;
+        }
+        return 0;
     case WM_NCHITTEST:
-        if (win && win->hit_cb) {
+        if (win) {
             POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
             ScreenToClient(hwnd, &pt);
+            RECT cr; GetClientRect(hwnd, &cr);
             float sc = win->dpi / 96.0f;
-            SDL_Point sp = { (int)(pt.x / sc), (int)(pt.y / sc) };
-            SDL_HitTestResult r = win->hit_cb(win, &sp, win->hit_data);
-            switch (r) {
-            case SDL_HITTEST_DRAGGABLE:          return HTCAPTION;
-            case SDL_HITTEST_RESIZE_TOPLEFT:     return HTTOPLEFT;
-            case SDL_HITTEST_RESIZE_TOP:         return HTTOP;
-            case SDL_HITTEST_RESIZE_TOPRIGHT:    return HTTOPRIGHT;
-            case SDL_HITTEST_RESIZE_RIGHT:       return HTRIGHT;
-            case SDL_HITTEST_RESIZE_BOTTOMRIGHT: return HTBOTTOMRIGHT;
-            case SDL_HITTEST_RESIZE_BOTTOM:      return HTBOTTOM;
-            case SDL_HITTEST_RESIZE_BOTTOMLEFT:  return HTBOTTOMLEFT;
-            case SDL_HITTEST_RESIZE_LEFT:        return HTLEFT;
-            default:                             return HTCLIENT;
+            if (!IsZoomed(hwnd)) {
+                int bw = (int)ceilf(8.0f * sc);
+                bool left   = (pt.x < bw);
+                bool right  = (pt.x >= cr.right - bw);
+                bool top    = (pt.y < bw);
+                bool bottom = (pt.y >= cr.bottom - bw);
+                if (top && left)     return HTTOPLEFT;
+                if (top && right)    return HTTOPRIGHT;
+                if (bottom && left)  return HTBOTTOMLEFT;
+                if (bottom && right) return HTBOTTOMRIGHT;
+                if (left)            return HTLEFT;
+                if (right)           return HTRIGHT;
+                if (top)             return HTTOP;
+                if (bottom)          return HTBOTTOM;
+            }
+            if (win->hit_cb) {
+                SDL_Point sp = { (int)(pt.x / sc), (int)(pt.y / sc) };
+                SDL_HitTestResult r = win->hit_cb(win, &sp, win->hit_data);
+                switch (r) {
+                case SDL_HITTEST_DRAGGABLE:          return HTCAPTION;
+                case SDL_HITTEST_RESIZE_TOPLEFT:     return HTTOPLEFT;
+                case SDL_HITTEST_RESIZE_TOP:         return HTTOP;
+                case SDL_HITTEST_RESIZE_TOPRIGHT:    return HTTOPRIGHT;
+                case SDL_HITTEST_RESIZE_RIGHT:       return HTRIGHT;
+                case SDL_HITTEST_RESIZE_BOTTOMRIGHT: return HTBOTTOMRIGHT;
+                case SDL_HITTEST_RESIZE_BOTTOM:      return HTBOTTOM;
+                case SDL_HITTEST_RESIZE_BOTTOMLEFT:  return HTBOTTOMLEFT;
+                case SDL_HITTEST_RESIZE_LEFT:        return HTLEFT;
+                default:                             return HTCLIENT;
+                }
             }
         }
         return HTCLIENT;
@@ -750,6 +792,14 @@ static LRESULT CALLBACK clay_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             float sc = win->dpi / 96.0f;
             mmi->ptMinTrackSize.x = (LONG)(900 * sc);
             mmi->ptMinTrackSize.y = (LONG)(560 * sc);
+            HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO mi = { sizeof(mi) };
+            if (GetMonitorInfoW(mon, &mi)) {
+                mmi->ptMaxPosition.x = mi.rcWork.left - mi.rcMonitor.left;
+                mmi->ptMaxPosition.y = mi.rcWork.top - mi.rcMonitor.top;
+                mmi->ptMaxSize.x = mi.rcWork.right - mi.rcWork.left;
+                mmi->ptMaxSize.y = mi.rcWork.bottom - mi.rcWork.top;
+            }
             return 0;
         }
         break;
@@ -771,6 +821,14 @@ static LRESULT CALLBACK clay_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         }
         break;
     case WM_SIZE:
+        if (win && wp == SIZE_MINIMIZED) {
+            /* Clear stuck mouse-down/capture state when minimized so restoring never locks scrolling! */
+            ReleaseCapture();
+            SDL_Event up = {}; up.type = SDL_EVENT_MOUSE_BUTTON_UP;
+            up.button.button = SDL_BUTTON_LEFT;
+            push_ev(win, up);
+            return 0;
+        }
         if (win && wp != SIZE_MINIMIZED) {
             UINT pw = std::max(1u, (UINT)LOWORD(lp));
             UINT ph = std::max(1u, (UINT)HIWORD(lp));
@@ -782,25 +840,41 @@ static LRESULT CALLBACK clay_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 g_hw_ren->rt->Resize(D2D1::SizeU(pw, ph));
                 g_hw_ren->rt->SetDpi(win->dpi, win->dpi);
             }
-            if (g_resize_cb) {
-                /* Live repaint during Win32 modal resize drag loop — zero distortion! */
+            /* NEVER re-enter render_frame() while D2D/Clay is mid-frame (prevents maximize crash!) */
+            static bool s_in_resize_cb = false;
+            if (g_resize_cb && !s_in_resize_cb && !(g_hw_ren && g_hw_ren->begun)) {
+                s_in_resize_cb = true;
                 g_resize_cb(nw, nh);
-            } else {
-                SDL_Event ev = {};
-                ev.type = SDL_EVENT_WINDOW_RESIZED;
-                ev.window.data1 = nw; ev.window.data2 = nh;
-                push_ev(win, ev);
+                s_in_resize_cb = false;
             }
+            SDL_Event ev = {};
+            ev.type = SDL_EVENT_WINDOW_RESIZED;
+            ev.window.data1 = nw; ev.window.data2 = nh;
+            push_ev(win, ev);
         }
         return 0;
     case WM_PAINT: {
         PAINTSTRUCT ps; BeginPaint(hwnd, &ps); EndPaint(hwnd, &ps);
-        if (g_resize_cb && win) g_resize_cb(win->w, win->h);
+        if (g_resize_cb && win && !(g_hw_ren && g_hw_ren->begun)) g_resize_cb(win->w, win->h);
         else if (win) { SDL_Event ev = {}; ev.type = SDL_EVENT_WINDOW_EXPOSED; push_ev(win, ev); }
         return 0;
     }
+    case WM_CAPTURECHANGED:
+    case WM_CANCELMODE:
+        if (win) {
+            SDL_Event ev = {}; ev.type = SDL_EVENT_MOUSE_BUTTON_UP;
+            ev.button.button = SDL_BUTTON_LEFT;
+            push_ev(win, ev);
+        }
+        return 0;
     case WM_SETFOCUS:
-        if (win) { SDL_Event ev = {}; ev.type = SDL_EVENT_WINDOW_FOCUS_GAINED; push_ev(win, ev); }
+        if (win) {
+            SDL_Event up = {}; up.type = SDL_EVENT_MOUSE_BUTTON_UP;
+            up.button.button = SDL_BUTTON_LEFT;
+            push_ev(win, up);
+            SDL_Event ev = {}; ev.type = SDL_EVENT_WINDOW_FOCUS_GAINED;
+            push_ev(win, ev);
+        }
         return 0;
     case WM_MOUSEMOVE:
         if (win) {
@@ -835,6 +909,12 @@ static LRESULT CALLBACK clay_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         return 0;
     case WM_MOUSEWHEEL:
         if (win) {
+            POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+            ScreenToClient(hwnd, &pt);
+            float sc = win->dpi / 96.0f;
+            SDL_Event mv = {}; mv.type = SDL_EVENT_MOUSE_MOTION;
+            mv.motion.x = pt.x / sc; mv.motion.y = pt.y / sc;
+            push_ev(win, mv);
             SDL_Event ev = {}; ev.type = SDL_EVENT_MOUSE_WHEEL;
             ev.wheel.y = (float)GET_WHEEL_DELTA_WPARAM(wp) / 120.0f;
             push_ev(win, ev);
@@ -913,15 +993,19 @@ SDL_Window *SDL_CreateWindow(const char *title, int w, int h, int flags) {
                                 nullptr, nullptr, inst, nullptr);
     SetWindowLongPtrW(win->hwnd, GWLP_USERDATA, (LONG_PTR)win);
     DWORD dark = 1;
-    COLORREF cap = RGB(0x13, 0x13, 0x15), txt = RGB(0xe5, 0xe1, 0xe4);
+    DWORD corner = DWMWCP_ROUND;
+    COLORREF cap = RGB(0x13, 0x13, 0x15), bd = RGB(0x28, 0x28, 0x2e), txt = RGB(0xe5, 0xe1, 0xe4);
     DwmSetWindowAttribute(win->hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
+    DwmSetWindowAttribute(win->hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
     DwmSetWindowAttribute(win->hwnd, DWMWA_CAPTION_COLOR, &cap, sizeof(cap));
-    DwmSetWindowAttribute(win->hwnd, DWMWA_BORDER_COLOR, &cap, sizeof(cap));
+    DwmSetWindowAttribute(win->hwnd, DWMWA_BORDER_COLOR, &bd, sizeof(bd));
     DwmSetWindowAttribute(win->hwnd, DWMWA_TEXT_COLOR, &txt, sizeof(txt));
-    /* Center on primary monitor */
+    MARGINS m = { 1, 1, 1, 1 };
+    DwmExtendFrameIntoClientArea(win->hwnd, &m);
+    /* Force WM_NCCALCSIZE recalc before first paint */
     RECT mr = { 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
     int ww = (int)(w * sc), wh = (int)(h * sc);
-    SetWindowPos(win->hwnd, nullptr, (mr.right - ww) / 2, (mr.bottom - wh) / 2, ww, wh, SWP_SHOWWINDOW);
+    SetWindowPos(win->hwnd, nullptr, (mr.right - ww) / 2, (mr.bottom - wh) / 2, ww, wh, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
     g_main_win = win;
     return win;
 }
@@ -936,9 +1020,14 @@ void SDL_DestroyWindow(SDL_Window *win) {
 void SDL_SetWindowHitTest(SDL_Window *win, SDL_HitTest cb, void *data) {
     if (win) { win->hit_cb = cb; win->hit_data = data; }
 }
-void SDL_MinimizeWindow(SDL_Window *win) { if (win && win->hwnd) ShowWindow(win->hwnd, SW_MINIMIZE); }
-void SDL_MaximizeWindow(SDL_Window *win) { if (win && win->hwnd) ShowWindow(win->hwnd, SW_MAXIMIZE); }
-void SDL_RestoreWindow(SDL_Window *win)  { if (win && win->hwnd) ShowWindow(win->hwnd, SW_RESTORE); }
+/* Post asynchronously so clicking Minimize/Maximize/Restore inside Clay's render_frame()
+ * never triggers synchronous WM_SIZE re-entrancy while D2D/Clay are mid-frame! */
+void SDL_MinimizeWindow(SDL_Window *win) { if (win && win->hwnd) PostMessageW(win->hwnd, WM_PURR_WIN_STATE, SW_MINIMIZE, 0); }
+void SDL_MaximizeWindow(SDL_Window *win) { if (win && win->hwnd) PostMessageW(win->hwnd, WM_PURR_WIN_STATE, SW_MAXIMIZE, 0); }
+void SDL_RestoreWindow(SDL_Window *win)  { if (win && win->hwnd) PostMessageW(win->hwnd, WM_PURR_WIN_STATE, SW_RESTORE, 0); }
+uint32_t SDL_GetWindowFlags(SDL_Window *win) {
+    return (win && win->hwnd && IsIconic(win->hwnd)) ? SDL_WINDOW_MINIMIZED : 0;
+}
 
 SDL_Renderer *SDL_CreateRenderer(SDL_Window *win, const char *name) {
     (void)name;

@@ -124,6 +124,7 @@ typedef struct { const char *name; const char *pattern; } SDL_DialogFileFilter;
 #define SDL_HINT_RENDER_VSYNC "SDL_RENDER_VSYNC"
 #define SDL_WINDOW_BORDERLESS 1
 #define SDL_WINDOW_RESIZABLE  2
+#define SDL_WINDOW_MINIMIZED  4
 #define SDL_PIXELFORMAT_ARGB8888 1
 #define SDL_TEXTUREACCESS_STREAMING 1
 #define SDL_BLENDMODE_BLEND 1
@@ -167,6 +168,7 @@ void SDL_SetWindowHitTest(SDL_Window *win, SDL_HitTest cb, void *data);
 void SDL_MinimizeWindow(SDL_Window *win);
 void SDL_MaximizeWindow(SDL_Window *win);
 void SDL_RestoreWindow(SDL_Window *win);
+uint32_t SDL_GetWindowFlags(SDL_Window *win);
 SDL_Renderer *SDL_CreateRenderer(SDL_Window *win, const char *name);
 void SDL_DestroyRenderer(SDL_Renderer *ren);
 const char *SDL_GetRendererName(SDL_Renderer *ren);

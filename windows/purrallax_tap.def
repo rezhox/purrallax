@@ -6,4 +6,3 @@ EXPORTS
     purr_tap_set_mode
     purr_tap_detach
     purr_tap_is_attached
-    purr_tap_has_xaml_blur
