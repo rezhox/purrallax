@@ -86,12 +86,12 @@ Section: utils
 Priority: optional
 Architecture: ${ARCH}
 Maintainer: rezhox <rezhox@users.noreply.github.com>
-Depends: libgtk-4-1, libadwaita-1-0, libgdk-pixbuf-2.0-0, libcurl4t64 | libcurl4, libjson-glib-1.0-0, ffmpeg, libglib2.0-bin, libsystemd0, libwayland-client0, libwayland-egl1, libegl1, libgles2, libva2, libva-drm2, libx11-6, libxrandr2, libcairo2, libpango-1.0-0, libpangocairo-1.0-0, libavformat62 | libavformat61 | libavformat60, libavcodec62 | libavcodec61 | libavcodec60, libavutil60 | libavutil59 | libavutil58, libswscale9 | libswscale8 | libswscale7
+Depends: libsdl3-0, libcurl4t64 | libcurl4, libjson-glib-1.0-0, ffmpeg, libglib2.0-bin, libsystemd0, libwayland-client0, libwayland-egl1, libegl1, libgles2, libva2, libva-drm2, libx11-6, libxrandr2, libcairo2, libpango-1.0-0, libpangocairo-1.0-0, libavformat62 | libavformat61 | libavformat60, libavcodec62 | libavcodec61 | libavcodec60, libavutil60 | libavutil59 | libavutil58, libswscale9 | libswscale8 | libswscale7
 Recommends: intel-media-va-driver | mesa-va-drivers, unzip
-Description: Lightweight live wallpaper & widget engine written in pure C11
+Description: Lightweight live wallpaper & widget engine written in pure C11 + Clay
  Depth-map parallax, zero-EGL VA-API DMA-BUF video wallpapers on Wayland,
  Rainmeter-compatible widget engine with sandboxed Lua 5.4.7, native
- sd-bus system tray, and GTK4/libadwaita Studio — zero Python at runtime.
+ sd-bus system tray, and unified Clay/SDL3 Studio — zero GTK, Qt, or Python.
 EOF
 
 # Post-install script (updates desktop/icon caches + pre-enables GNOME extension when available)

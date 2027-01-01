@@ -17,6 +17,7 @@
 #include <glib.h>
 #include <ifaddrs.h>
 #include <linux/input-event-codes.h>
+#include <malloc.h>
 #include <math.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -40,6 +41,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <wayland-client.h>
+#include <wayland-cursor.h>
 
 #include "../video_dmabuf/protocols/wlr-layer-shell-unstable-v1-client-protocol.h"
 #include "../video_dmabuf/protocols/xdg-shell-client-protocol.h"
@@ -85,6 +87,10 @@ static struct wl_compositor *g_comp = NULL;
 static struct wl_shm *g_shm = NULL;
 static struct wl_seat *g_seat = NULL;
 static struct wl_pointer *g_ptr = NULL;
+static struct wl_cursor_theme *g_cursor_theme = NULL;
+static struct wl_surface *g_cursor_surf = NULL;
+static uint32_t g_ptr_enter_serial = 0;
+static const char *g_cur_cursor = NULL;
 static struct zwlr_layer_shell_v1 *g_layer_shell = NULL;
 static struct xdg_wm_base *g_xdg_base = NULL;
 static struct wl_output *g_output = NULL;
@@ -128,6 +134,9 @@ static int g_resize_start_sx = 100, g_resize_start_sy = 100;
 static double g_bbox_min_x = 0, g_bbox_min_y = 0, g_bbox_max_x = 0, g_bbox_max_y = 0;
 static char g_mpris_bus[192] = "";
 static char g_mpris_obj_path[192] = "";
+static char g_mpris_trackid[256] = "";
+static char g_hits_path[288] = "";
+static char g_last_hits[2048] = "";
 
 // System metrics sampling state
 static RmMetrics g_metrics;
@@ -144,6 +153,9 @@ static int64_t g_next_chameleon_ms = 0;
 static int64_t g_next_watch_ms = 0;
 static GDBusConnection *g_dbus = NULL;
 static void execute_rm_action(WidgetInst *w, const char *action);
+static void sync_audio_collector(void);
+static void layout_and_draw_skin(cairo_t *cr, WidgetInst *w, int draw);
+static void compute_widget_box(WidgetInst *w);
 
 static void free_skin_lua(RmSkin *sk) {
     if (!sk) return;
@@ -188,10 +200,13 @@ static void copy_cstr(char *dst, size_t sz, const char *src) {
 
 static void resolve_paths(void) {
     const char *xdg_rt = getenv("XDG_RUNTIME_DIR");
-    if (xdg_rt && xdg_rt[0])
+    if (xdg_rt && xdg_rt[0]) {
         snprintf(g_ipc_path, sizeof(g_ipc_path), "%s/purrallax-widgets.sock", xdg_rt);
-    else
+        snprintf(g_hits_path, sizeof(g_hits_path), "%s/purrallax-widgets.hits", xdg_rt);
+    } else {
         snprintf(g_ipc_path, sizeof(g_ipc_path), "/tmp/purrallax-widgets-%ld.sock", (long)getuid());
+        snprintf(g_hits_path, sizeof(g_hits_path), "/tmp/purrallax-widgets-%ld.hits", (long)getuid());
+    }
 
     const char *xdg_cfg = getenv("XDG_CONFIG_HOME");
     const char *home = getenv("HOME");
@@ -242,6 +257,12 @@ static void load_conf(void) {
 
     FILE *fp = fopen(g_conf_path, "r");
     if (!fp) return;
+
+    /* Free existing Lua VMs and reset drag state before reloading so adding/removing
+     * a 2nd widget never leaks Lua state or leaves g_drag_idx pointing at the wrong slot. */
+    for (int i = 0; i < g_num_widgets; i++) free_skin_lua(&g_widgets[i].skin);
+    g_drag_idx = -1;
+    g_resize_mode = 0;
 
     int count = 0;
     char line[1024];
@@ -298,6 +319,19 @@ static void load_conf(void) {
     }
     fclose(fp);
     g_num_widgets = count;
+    if (g_edit_mode) g_paused = 0;
+    /* Immediately measure bounding boxes so input region & hit-testing are valid
+     * even before the next Wayland frame callback fires. */
+    cairo_surface_t *ms = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 4, 4);
+    cairo_t *mcr = cairo_create(ms);
+    for (int i = 0; i < g_num_widgets; i++) {
+        if (!g_widgets[i].loaded) continue;
+        layout_and_draw_skin(mcr, &g_widgets[i], 0);
+        compute_widget_box(&g_widgets[i]);
+    }
+    cairo_destroy(mcr);
+    cairo_surface_destroy(ms);
+    sync_audio_collector();
     g_dirty = 1;
     g_input_dirty = 1;
 }
@@ -471,6 +505,7 @@ static void sample_mpris(void) {
     g_metrics.media_pos_sec = 0;
     g_metrics.media_len_sec = 0;
     g_metrics.media_progress = 0;
+    g_mpris_trackid[0] = '\0';
 
     GVariant *names_ret = g_dbus_connection_call_sync(
         g_dbus, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
@@ -481,12 +516,33 @@ static void sample_mpris(void) {
     g_variant_get(names_ret, "(as)", &iter);
     const char *name = NULL;
     char chosen[192] = "";
+    char first_bus[192] = "";
     while (g_variant_iter_loop(iter, "&s", &name)) {
-        if (strncmp(name, "org.mpris.MediaPlayer2.", 23) == 0) {
-            copy_cstr(chosen, sizeof(chosen), name);
-            break;
+        if (strncmp(name, "org.mpris.MediaPlayer2.", 23) != 0) continue;
+        if (!first_bus[0]) copy_cstr(first_bus, sizeof(first_bus), name);
+        /* Prefer the actively Playing player over a paused/idle tab */
+        GVariant *st_ret = g_dbus_connection_call_sync(
+            g_dbus, name, "/org/mpris/MediaPlayer2",
+            "org.freedesktop.DBus.Properties", "Get",
+            g_variant_new("(ss)", "org.mpris.MediaPlayer2.Player", "PlaybackStatus"),
+            G_VARIANT_TYPE("(v)"), G_DBUS_CALL_FLAGS_NONE, 80, NULL, NULL);
+        if (st_ret) {
+            GVariant *sv = NULL;
+            g_variant_get(st_ret, "(v)", &sv);
+            if (sv) {
+                const char *st = g_variant_get_string(sv, NULL);
+                if (st && strcasecmp(st, "Playing") == 0) {
+                    copy_cstr(chosen, sizeof(chosen), name);
+                    g_variant_unref(sv);
+                    g_variant_unref(st_ret);
+                    break;
+                }
+                g_variant_unref(sv);
+            }
+            g_variant_unref(st_ret);
         }
     }
+    if (!chosen[0]) copy_cstr(chosen, sizeof(chosen), first_bus);
     g_variant_iter_free(iter);
     g_variant_unref(names_ret);
     if (!chosen[0]) {
@@ -543,6 +599,11 @@ static void sample_mpris(void) {
                 g_metrics.media_len_sec = (double)g_variant_get_int64(vl) / 1000000.0;
                 g_variant_unref(vl);
             }
+            GVariant *vtid = g_variant_lookup_value(v_meta, "mpris:trackid", G_VARIANT_TYPE_OBJECT_PATH);
+            if (vtid) {
+                copy_cstr(g_mpris_trackid, sizeof(g_mpris_trackid), g_variant_get_string(vtid, NULL));
+                g_variant_unref(vtid);
+            }
             GVariant *vart = g_variant_lookup_value(v_meta, "mpris:artUrl", G_VARIANT_TYPE_STRING);
             if (vart) {
                 const char *au = g_variant_get_string(vart, NULL);
@@ -566,6 +627,28 @@ static void sample_mpris(void) {
         g_variant_unref(dict);
     }
     g_variant_unref(props_ret);
+
+    /* MPRIS2 spec: GetAll may omit or cache Position; explicitly fetch live Position! */
+    GVariant *pos_ret = g_dbus_connection_call_sync(
+        g_dbus, chosen, "/org/mpris/MediaPlayer2",
+        "org.freedesktop.DBus.Properties", "Get",
+        g_variant_new("(ss)", "org.mpris.MediaPlayer2.Player", "Position"),
+        G_VARIANT_TYPE("(v)"), G_DBUS_CALL_FLAGS_NONE, 80, NULL, NULL);
+    if (pos_ret) {
+        GVariant *pv = NULL;
+        g_variant_get(pos_ret, "(v)", &pv);
+        if (pv && g_variant_is_of_type(pv, G_VARIANT_TYPE_INT64)) {
+            double psec = (double)g_variant_get_int64(pv) / 1000000.0;
+            if (psec < 0.0) psec = 0.0;
+            if (g_metrics.media_len_sec > 0.1 && psec > g_metrics.media_len_sec)
+                psec = g_metrics.media_len_sec;
+            g_metrics.media_pos_sec = psec;
+            if (g_metrics.media_len_sec > 0.1)
+                g_metrics.media_progress = fmin(1.0, fmax(0.0, psec / g_metrics.media_len_sec));
+        }
+        if (pv) g_variant_unref(pv);
+        g_variant_unref(pos_ret);
+    }
 }
 
 static void sample_sysinfo(void) {
@@ -1093,7 +1176,19 @@ static void tick_metrics(int64_t now_ms) {
     }
     if (now_ms >= g_next_mpris_ms) {
         sample_mpris();
-        g_next_mpris_ms = now_ms + 1000;
+        int is_playing = (g_metrics.has_media && strcasecmp(g_metrics.media_status, "Playing") == 0);
+        g_next_mpris_ms = now_ms + (is_playing ? 500 : 1000);
+        if (is_playing) {
+            for (int i = 0; i < g_num_widgets; i++) {
+                if (!g_widgets[i].loaded) continue;
+                for (int j = 0; j < g_widgets[i].skin.num_measures; j++) {
+                    if (g_widgets[i].skin.measures[j].kind == RM_M_MEDIA) {
+                        g_widgets[i].next_update_ms = 0;
+                        break;
+                    }
+                }
+            }
+        }
     }
     if (now_ms >= g_next_trash_ms) {
         sample_trash();
@@ -1373,14 +1468,32 @@ static void mpris_action(int kind, double seek_frac) {
         if (g_metrics.media_len_sec <= 0.1) return;
         if (seek_frac < 0.0) seek_frac = 0.0;
         if (seek_frac > 1.0) seek_frac = 1.0;
-        gint64 target_us = (gint64)(seek_frac * g_metrics.media_len_sec * 1000000.0);
-        gint64 cur_us = (gint64)(g_metrics.media_pos_sec * 1000000.0);
-        gint64 delta = target_us - cur_us;
-        GVariant *r = g_dbus_connection_call_sync(
-            g_dbus, g_mpris_bus, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player",
-            "Seek", g_variant_new("(x)", delta), NULL, G_DBUS_CALL_FLAGS_NONE, 150, NULL, NULL);
+        double target_sec = seek_frac * g_metrics.media_len_sec;
+        gint64 target_us = (gint64)(target_sec * 1000000.0);
+        GVariant *r = NULL;
+        if (g_mpris_trackid[0]) {
+            r = g_dbus_connection_call_sync(
+                g_dbus, g_mpris_bus, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player",
+                "SetPosition", g_variant_new("(ox)", g_mpris_trackid, target_us),
+                NULL, G_DBUS_CALL_FLAGS_NONE, 150, NULL, NULL);
+        }
+        if (!r) {
+            gint64 cur_us = (gint64)(g_metrics.media_pos_sec * 1000000.0);
+            r = g_dbus_connection_call_sync(
+                g_dbus, g_mpris_bus, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player",
+                "Seek", g_variant_new("(x)", target_us - cur_us),
+                NULL, G_DBUS_CALL_FLAGS_NONE, 150, NULL, NULL);
+        }
         if (r) g_variant_unref(r);
-        g_next_mpris_ms = 0;
+        /* Update displayed seekbar immediately without waiting for the next 500ms poll */
+        g_metrics.media_pos_sec = target_sec;
+        g_metrics.media_progress = seek_frac;
+        for (int i = 0; i < g_num_widgets; i++) {
+            if (!g_widgets[i].loaded) continue;
+            rm_update_skin(&g_widgets[i].skin, &g_metrics, g_win_w, g_win_h);
+        }
+        g_dirty = 1;
+        g_next_mpris_ms = mono_ms() + 180;
         return;
     }
     const char *method = NULL;
@@ -1590,18 +1703,26 @@ static void layout_and_draw_skin(cairo_t *cr, WidgetInst *w, int draw) {
         switch (mt->kind) {
             case RM_T_SHAPE: {
                 double sw = 0, sh = 0;
+                double base_sw = 0, base_sh = 0;
                 for (int si = 0; si < mt->num_shapes; si++) {
                     if (!mt->shape_specs[si][0]) continue;
+                    double this_sw = 0, this_sh = 0;
                     if (draw) {
-                        draw_shape_spec(cr, sk, mt->shape_specs[si], mx, my, &sw, &sh);
+                        draw_shape_spec(cr, sk, mt->shape_specs[si], mx, my, &this_sw, &this_sh);
                     } else {
                         cairo_save(cr);
                         cairo_push_group(cr);
-                        draw_shape_spec(cr, sk, mt->shape_specs[si], mx, my, &sw, &sh);
+                        draw_shape_spec(cr, sk, mt->shape_specs[si], mx, my, &this_sw, &this_sh);
                         cairo_pattern_destroy(cairo_pop_group(cr));
                         cairo_restore(cr);
                     }
+                    if (si == 0) { base_sw = this_sw; base_sh = this_sh; }
+                    if (this_sw > sw) sw = this_sw;
+                    if (this_sh > sh) sh = this_sh;
                 }
+                /* Keep seekbar/progress shape bounds anchored to Shape1 (the track)
+                 * so a moving thumb ellipse never shifts/dances the entire widget! */
+                if (base_sw > 0 && mt->num_shapes > 1) { sw = base_sw; sh = base_sh; }
                 if (sw > mw) mw = sw;
                 if (sh > mh) mh = sh;
                 break;
@@ -2060,13 +2181,28 @@ static void update_input_region(void) {
     if (!g_comp || !g_surf) return;
     struct wl_region *reg = wl_compositor_create_region(g_comp);
     if (!reg) return;
+    char hits_buf[2048];
+    size_t hits_len = 0;
+    hits_buf[0] = '\0';
     if (!g_paused) {
-        if (g_edit_mode) {
+        if (g_edit_mode && g_drag_idx >= 0) {
+            /* Hold full-surface input capture while actively dragging/resizing so fast
+             * pointer movement across widget gaps can never fire wl_pointer.leave mid-edit. */
+            wl_region_add(reg, 0, 0, g_win_w, g_win_h);
+        } else if (g_edit_mode) {
             for (int i = 0; i < g_num_widgets; i++) {
                 WidgetInst *w = &g_widgets[i];
-                if (!w->loaded) continue;
-                wl_region_add(reg, (int32_t)floor(w->box_x) - 10, (int32_t)floor(w->box_y) - 26,
-                              (int32_t)ceil(w->box_w) + 28, (int32_t)ceil(w->box_h) + 44);
+                if (!w->loaded || w->box_w <= 0 || w->box_h <= 0) continue;
+                int32_t rx0 = (int32_t)floor(w->box_x) - 10;
+                int32_t ry0 = (int32_t)floor(w->box_y) - 26;
+                int32_t rx1 = (int32_t)ceil(w->box_x + w->box_w) + 18;
+                int32_t ry1 = (int32_t)ceil(w->box_y + w->box_h) + 18;
+                if (rx0 < 0) rx0 = 0;
+                if (ry0 < 0) ry0 = 0;
+                if (rx1 > g_win_w) rx1 = g_win_w;
+                if (ry1 > g_win_h) ry1 = g_win_h;
+                if (rx1 > rx0 && ry1 > ry0)
+                    wl_region_add(reg, rx0, ry0, rx1 - rx0, ry1 - ry0);
             }
         } else {
             // Normal mode: empty input region everywhere EXCEPT interactive media buttons / seek bars
@@ -2077,12 +2213,26 @@ static void update_input_region(void) {
                 for (int j = 0; j < w->skin.num_meters; j++) {
                     RmMeter *mt = &w->skin.meters[j];
                     if (mt->action_kind > 0 && mt->hit_w > 0 && mt->hit_h > 0) {
-                        wl_region_add(reg, (int32_t)floor(mt->hit_x), (int32_t)floor(mt->hit_y),
-                                      (int32_t)ceil(mt->hit_w), (int32_t)ceil(mt->hit_h));
+                        int32_t hx = (int32_t)floor(mt->hit_x);
+                        int32_t hy = (int32_t)floor(mt->hit_y);
+                        int32_t hw = (int32_t)ceil(mt->hit_w);
+                        int32_t hh = (int32_t)ceil(mt->hit_h);
+                        wl_region_add(reg, hx, hy, hw, hh);
+                        if (hits_len + 48 < sizeof(hits_buf)) {
+                            hits_len += (size_t)snprintf(hits_buf + hits_len, sizeof(hits_buf) - hits_len,
+                                                         "%d %d %d %d\n", hx, hy, hw, hh);
+                        }
                     }
                 }
             }
         }
+    }
+    if (g_hits_path[0] && strcmp(hits_buf, g_last_hits) != 0) {
+        copy_cstr(g_last_hits, sizeof(g_last_hits), hits_buf);
+        char htmp[320];
+        snprintf(htmp, sizeof(htmp), "%s.tmp", g_hits_path);
+        FILE *hf = fopen(htmp, "w");
+        if (hf) { fputs(hits_buf, hf); fclose(hf); rename(htmp, g_hits_path); }
     }
     wl_surface_set_input_region(g_surf, reg);
     wl_region_destroy(reg);
@@ -2134,10 +2284,15 @@ static void render_frame(void) {
             cairo_translate(cr, w->box_x, w->box_y);
             cairo_scale(cr, sc_x, sc_y);
             if (alpha < 0.995) {
+                /* Clip tightly to widget bounds so cairo_push_group allocates ~150 KiB instead of 8.3 MiB! */
+                cairo_save(cr);
+                cairo_rectangle(cr, -16.0, -16.0, w->skin.canvas_w + 32.0, w->skin.canvas_h + 32.0);
+                cairo_clip(cr);
                 cairo_push_group(cr);
                 layout_and_draw_skin(cr, w, 1);
                 cairo_pop_group_to_source(cr);
                 cairo_paint_with_alpha(cr, alpha);
+                cairo_restore(cr);
             } else {
                 layout_and_draw_skin(cr, w, 1);
             }
@@ -2267,18 +2422,118 @@ static void wm_ping(void *d, struct xdg_wm_base *wm, uint32_t serial) {
 }
 static const struct xdg_wm_base_listener g_wm_l = { .ping = wm_ping };
 
+static void set_cursor_shape(const char *const *names, int count) {
+    if (!g_ptr || !g_shm || !g_comp || g_ptr_enter_serial == 0) return;
+    if (!g_cursor_theme) g_cursor_theme = wl_cursor_theme_load(NULL, 24, g_shm);
+    if (!g_cursor_theme) return;
+    if (!g_cursor_surf) g_cursor_surf = wl_compositor_create_surface(g_comp);
+    if (!g_cursor_surf) return;
+    struct wl_cursor *cur = NULL;
+    const char *picked = NULL;
+    for (int i = 0; i < count; i++) {
+        cur = wl_cursor_theme_get_cursor(g_cursor_theme, names[i]);
+        if (cur && cur->image_count > 0) { picked = names[i]; break; }
+    }
+    if (!cur || !picked) return;
+    if (g_cur_cursor && strcmp(g_cur_cursor, picked) == 0) return;
+    struct wl_cursor_image *img = cur->images[0];
+    struct wl_buffer *buf = wl_cursor_image_get_buffer(img);
+    if (!buf) return;
+    wl_pointer_set_cursor(g_ptr, g_ptr_enter_serial, g_cursor_surf, (int32_t)img->hotspot_x, (int32_t)img->hotspot_y);
+    wl_surface_attach(g_cursor_surf, buf, 0, 0);
+    wl_surface_damage_buffer(g_cursor_surf, 0, 0, (int32_t)img->width, (int32_t)img->height);
+    wl_surface_commit(g_cursor_surf);
+    g_cur_cursor = picked;
+}
+
+static void update_hover_cursor(void) {
+    static const char *CUR_DEF[]   = { "default", "left_ptr" };
+    static const char *CUR_PTR[]   = { "pointer", "hand2", "left_ptr" };
+    static const char *CUR_MOVE[]  = { "grab", "fleur", "move", "all-scroll", "left_ptr" };
+    static const char *CUR_GRAB[]  = { "grabbing", "fleur", "move", "left_ptr" };
+    static const char *CUR_EW[]    = { "ew-resize", "e-resize", "right_side", "size_hor", "left_ptr" };
+    static const char *CUR_NS[]    = { "ns-resize", "s-resize", "bottom_side", "size_ver", "left_ptr" };
+    static const char *CUR_NWSE[]  = { "nwse-resize", "se-resize", "bottom_right_corner", "size_fdiag", "left_ptr" };
+
+    if (g_edit_mode) {
+        if (g_drag_idx >= 0) {
+            if (g_resize_mode == 1) set_cursor_shape(CUR_NWSE, 5);
+            else if (g_resize_mode == 2) set_cursor_shape(CUR_EW, 5);
+            else if (g_resize_mode == 3) set_cursor_shape(CUR_NS, 5);
+            else set_cursor_shape(CUR_GRAB, 5);
+            return;
+        }
+        for (int i = g_num_widgets - 1; i >= 0; i--) {
+            WidgetInst *w = &g_widgets[i];
+            if (!w->loaded) continue;
+            double hx = w->box_x + w->box_w - 8, hy = w->box_y + w->box_h - 8;
+            double rx = w->box_x + w->box_w - 6, ry = w->box_y + w->box_h * 0.5 - 16;
+            double bx_h = w->box_x + w->box_w * 0.5 - 16, by_h = w->box_y + w->box_h - 6;
+            if (g_ptr_x >= hx && g_ptr_x <= hx + 22 && g_ptr_y >= hy && g_ptr_y <= hy + 22) {
+                set_cursor_shape(CUR_NWSE, 5); return;
+            }
+            if (g_ptr_x >= rx && g_ptr_x <= rx + 18 && g_ptr_y >= ry && g_ptr_y <= ry + 32) {
+                set_cursor_shape(CUR_EW, 5); return;
+            }
+            if (g_ptr_x >= bx_h && g_ptr_x <= bx_h + 32 && g_ptr_y >= by_h && g_ptr_y <= by_h + 18) {
+                set_cursor_shape(CUR_NS, 5); return;
+            }
+            if (g_ptr_x >= w->box_x - 6 && g_ptr_x <= w->box_x + w->box_w + 6 &&
+                g_ptr_y >= w->box_y - 24 && g_ptr_y <= w->box_y + w->box_h + 6) {
+                set_cursor_shape(CUR_MOVE, 5); return;
+            }
+        }
+        set_cursor_shape(CUR_DEF, 2);
+        return;
+    }
+
+    for (int i = g_num_widgets - 1; i >= 0; i--) {
+        WidgetInst *w = &g_widgets[i];
+        if (!w->loaded || w->click_through) continue;
+        for (int j = w->skin.num_meters - 1; j >= 0; j--) {
+            RmMeter *mt = &w->skin.meters[j];
+            if (mt->hit_w <= 0 || mt->hit_h <= 0) continue;
+            if (mt->kind != RM_T_BUTTON && !mt->mouse_action[0] && !mt->mouse_over_action[0]) continue;
+            if (g_ptr_x >= mt->hit_x && g_ptr_x <= mt->hit_x + mt->hit_w &&
+                g_ptr_y >= mt->hit_y && g_ptr_y <= mt->hit_y + mt->hit_h) {
+                set_cursor_shape(CUR_PTR, 3); return;
+            }
+        }
+    }
+    set_cursor_shape(CUR_DEF, 2);
+}
+
 static void ptr_enter(void *d, struct wl_pointer *p, uint32_t s, struct wl_surface *sf, wl_fixed_t x, wl_fixed_t y) {
-    (void)d; (void)p; (void)s; (void)sf;
+    (void)d; (void)p; (void)sf;
+    g_ptr_enter_serial = s;
+    g_cur_cursor = NULL;
     g_ptr_x = wl_fixed_to_double(x);
     g_ptr_y = wl_fixed_to_double(y);
+    update_hover_cursor();
 }
+static void commit_input_region_now(void) {
+    if (!g_comp || !g_surf) return;
+    update_input_region();
+    wl_surface_commit(g_surf);
+    if (g_wl) wl_display_flush(g_wl);
+}
+
 static void ptr_leave(void *d, struct wl_pointer *p, uint32_t s, struct wl_surface *sf) {
     (void)d; (void)p; (void)s; (void)sf;
+    g_cur_cursor = NULL;
+    if (g_drag_idx >= 0) {
+        g_drag_idx = -1;
+        g_resize_mode = 0;
+        save_conf();
+        g_dirty = 1;
+        g_input_dirty = 1;
+    }
 }
 static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y) {
     (void)d; (void)p; (void)t;
     g_ptr_x = wl_fixed_to_double(x);
     g_ptr_y = wl_fixed_to_double(y);
+    update_hover_cursor();
     if (g_edit_mode && g_drag_idx >= 0 && g_drag_idx < g_num_widgets) {
         WidgetInst *w = &g_widgets[g_drag_idx];
         if (g_resize_mode != 0) {
@@ -2371,7 +2626,17 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t s, uint32_t t, ui
                     }
                     if (btn == BTN_LEFT && mt->action_kind > 0) {
                         if (mt->action_kind >= 1 && mt->action_kind <= 7) {
-                            double frac = (mt->hit_w > 1.0) ? ((g_ptr_x - mt->hit_x) / mt->hit_w) : 0.0;
+                            double frac = 0.0;
+                            if (mt->action_kind == 7) {
+                                /* Subtract the 8px hitbox padding so 0%/50%/100% map to the exact bar */
+                                double sc_x = 1.0, sc_y = 1.0;
+                                widget_scales(w, &sc_x, &sc_y);
+                                double pad = 8.0 * sc_x;
+                                double bw = fmax(1.0, mt->hit_w - pad * 2.0);
+                                frac = (g_ptr_x - (mt->hit_x + pad)) / bw;
+                            } else if (mt->hit_w > 1.0) {
+                                frac = (g_ptr_x - mt->hit_x) / mt->hit_w;
+                            }
                             mpris_action(mt->action_kind, frac);
                         } else {
                             execute_rm_action(w, mt->mouse_action);
@@ -2424,6 +2689,8 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t s, uint32_t t, ui
                     g_drag_off_y = g_ptr_y - w->box_y;
                 }
                 g_dirty = 1;
+                commit_input_region_now();
+                update_hover_cursor();
                 break;
             }
         }
@@ -2432,7 +2699,8 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t s, uint32_t t, ui
         g_resize_mode = 0;
         save_conf();
         g_dirty = 1;
-        g_input_dirty = 1;
+        commit_input_region_now();
+        update_hover_cursor();
     }
 }
 static void ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t a, wl_fixed_t v) {
@@ -2549,21 +2817,45 @@ static void handle_ipc(void) {
             char reply[256] = "ok\n";
             if (strcmp(buf, "reload") == 0) {
                 load_conf();
+                malloc_trim(0);
             } else if (strcmp(buf, "edit on") == 0 || strcmp(buf, "edit 1") == 0) {
                 g_edit_mode = 1;
+                g_paused = 0;
+                g_drag_idx = -1;
+                g_resize_mode = 0;
                 g_dirty = 1;
                 g_input_dirty = 1;
                 save_conf();
             } else if (strcmp(buf, "edit off") == 0 || strcmp(buf, "edit 0") == 0) {
                 g_edit_mode = 0;
                 g_drag_idx = -1;
+                g_resize_mode = 0;
                 g_dirty = 1;
                 g_input_dirty = 1;
                 save_conf();
             } else if (strcmp(buf, "pause on") == 0 || strcmp(buf, "pause 1") == 0) {
-                if (!g_paused) { g_paused = 1; g_dirty = 1; g_input_dirty = 1; }
+                /* Never hide widgets while Edit Mode is active so handles remain draggable.
+                 * Keep SHM buffer allocated so exiting fullscreen resumes in <2ms! */
+                if (!g_paused && !g_edit_mode) {
+                    g_paused = 1;
+                    g_frame_pending = 0;
+                    g_dirty = 1;
+                    g_input_dirty = 1;
+                }
             } else if (strcmp(buf, "pause off") == 0 || strcmp(buf, "pause 0") == 0) {
-                if (g_paused) { g_paused = 0; g_dirty = 1; g_input_dirty = 1; }
+                if (g_paused) {
+                    g_paused = 0;
+                    g_frame_pending = 0;
+                    g_next_mpris_ms = 0;
+                    for (int i = 0; i < g_num_widgets; i++) g_widgets[i].next_update_ms = 0;
+                    g_dirty = 1;
+                    g_input_dirty = 1;
+                    if (g_configured) {
+                        tick_metrics(mono_ms());
+                        render_frame();
+                        wl_display_flush(g_wl);
+                    }
+                }
             } else if (strcmp(buf, "status") == 0) {
                 int loaded = 0;
                 for (int i = 0; i < g_num_widgets; i++) if (g_widgets[i].loaded) loaded++;
@@ -2583,6 +2875,8 @@ static void handle_ipc(void) {
 }
 
 static void check_mtime_reload(void) {
+    /* Never reload widgets.conf mid-drag/resize or we would drop the active edit handle */
+    if (g_drag_idx >= 0) return;
     struct stat st;
     if (stat(g_conf_path, &st) == 0 && st.st_mtime != g_conf_mtime) {
         load_conf();
@@ -2840,9 +3134,12 @@ int main(int argc, char **argv) {
     g_audio_running = 0;
     for (int i = 0; i < g_num_widgets; i++) free_skin_lua(&g_widgets[i].skin);
     if (g_ipc_fd >= 0) { close(g_ipc_fd); unlink(g_ipc_path); }
+    if (g_hits_path[0]) unlink(g_hits_path);
     if (lock_fd >= 0) { close(lock_fd); }
     for (int i = 0; i < SHM_SLOTS; i++) free_shm(&g_shm_bufs[i]);
     if (g_dbus) g_object_unref(g_dbus);
+    if (g_cursor_surf) wl_surface_destroy(g_cursor_surf);
+    if (g_cursor_theme) wl_cursor_theme_destroy(g_cursor_theme);
     if (g_ptr) wl_pointer_destroy(g_ptr);
     if (g_seat) wl_seat_destroy(g_seat);
     if (g_output) wl_output_destroy(g_output);

@@ -67,9 +67,8 @@ class MainActivity : Activity() {
     private val io = Executors.newFixedThreadPool(3)
     private val ui = Handler(Looper.getMainLooper())
     private val prefs by lazy { getSharedPreferences("purrallax", MODE_PRIVATE) }
-    private val community by lazy {
-        CommunityClient { "https://raw.githubusercontent.com/rezhox/purrallax-wallpapers/main/index.json" }
-    }
+    private val community by lazy { CommunityClient() }
+    private val taste by lazy { TasteEngine(this) }
     // Bounded LRU thumbnail cache (max 4 MB) instead of unbounded Map
     private val thumbCache = object : LruCache<String, Bitmap>(4 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = (value.allocationByteCount / 1024).coerceAtLeast(1)
@@ -103,14 +102,19 @@ class MainActivity : Activity() {
     private var prevAppliedUri: String? = null
     private var awaitingPickerResult = false
 
-    private var commKind = "all"
-    private var commCompat = "mobile"
+    private var commSource = DiscoverSource.WALLHAVEN
+    private var commPage = 1
+    private var commFetching = false
+    private var commHasMore = true
     private var commQuery = ""
-    private var commRaw: List<CommunityWallpaper> = emptyList()
+    private var commSearchJob: Runnable? = null
+    private var commRaw: MutableList<CommunityWallpaper> = mutableListOf()
     private var commGridHolder: LinearLayout? = null
     private var commStatus: TextView? = null
     private var commLoader: LogoLoaderView? = null
+    private var commBottomSpin: LogoLoaderView? = null
     private val downloadingIds = mutableSetOf<String>()
+    private val dlProgressMap = mutableMapOf<String, String>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -170,10 +174,7 @@ class MainActivity : Activity() {
                 background = rounded(Color.parseColor("#1FFFFFFF"), 999)
                 setPadding(dp(14), dp(7), dp(14), dp(7))
                 attachPressScale(this)
-                setOnClickListener {
-                    if (currentTab == "community") openCommunityUpload()
-                    else openVideoPicker()
-                }
+                setOnClickListener { openVideoPicker() }
             }
             addView(headerAddBtn)
         }
@@ -265,12 +266,18 @@ class MainActivity : Activity() {
         root.addView(pillWrapper, pillLp)
 
         // Real-time dynamic frosted blur refresh on scroll, fling, and layout changes
-        scroll.setOnScrollChangeListener { _, _, scrollY, _, _ ->
+        scroll.setOnScrollChangeListener { v, _, scrollY, _, _ ->
             val p = (scrollY.toFloat() / dp(28)).coerceIn(0f, 1f)
             headerBlur.alpha = p
             headerDivider.alpha = p
             headerBlur.refresh()
             pillBlur.refresh()
+            if (currentTab == "community" && !commFetching && commHasMore && commRaw.isNotEmpty() && commQuery.isEmpty()) {
+                val ch = (v as? ScrollView)?.getChildAt(0)
+                if (ch != null && scrollY + v.height >= ch.height - dp(280)) {
+                    fetchCommunityPage(append = true)
+                }
+            }
         }
         scroll.viewTreeObserver.addOnScrollChangedListener {
             val p = (scroll.scrollY.toFloat() / dp(28)).coerceIn(0f, 1f)
@@ -406,13 +413,9 @@ class MainActivity : Activity() {
         switchTab("library")
     }
 
-    private fun openCommunityUpload() {
-        val url = "https://github.com/rezhox/purrallax-wallpapers/issues/new?template=submit-wallpaper.yml"
-        try {
-            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-        } catch (_: Exception) {
-            Toast.makeText(this, "No browser available to open GitHub", Toast.LENGTH_SHORT).show()
-        }
+    private fun isImageFile(file: File): Boolean {
+        val n = file.name.lowercase()
+        return n.endsWith(".jpg") || n.endsWith(".jpeg") || n.endsWith(".png") || n.endsWith(".webp")
     }
 
     private fun openVideoPicker() {
@@ -555,6 +558,7 @@ class MainActivity : Activity() {
                     .putString("applied_uri", pending)
                     .putString("video_uri", pending)
                     .commit()
+                Uri.parse(pending).path?.let { promoteLibraryName(File(it).name) }
                 pendingApplyUri = null
                 prevAppliedUri = null
                 if (showToast) Toast.makeText(this, "Wallpaper applied", Toast.LENGTH_SHORT).show()
@@ -619,10 +623,6 @@ class MainActivity : Activity() {
                 headerAddBtn.text = "+ Add"
                 headerAddBtn.visibility = View.VISIBLE
             }
-            "community" -> {
-                headerAddBtn.text = "Upload"
-                headerAddBtn.visibility = View.VISIBLE
-            }
             else -> headerAddBtn.visibility = View.GONE
         }
         for ((k, pair) in navItems) {
@@ -653,9 +653,25 @@ class MainActivity : Activity() {
         refreshBlurs()
     }
 
+    private fun loadLibraryOrder(): List<String> {
+        val raw = prefs.getString("library_order", "") ?: ""
+        return raw.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
+    }
+
+    private fun promoteLibraryName(name: String) {
+        if (name.isBlank()) return
+        val next = mutableListOf(name)
+        loadLibraryOrder().forEach { if (it != name && !next.contains(it)) next.add(it) }
+        prefs.edit().putString("library_order", next.joinToString("\n")).apply()
+    }
+
     private fun libraryFiles(): List<File> {
         val dir = File(filesDir, "community")
-        return dir.listFiles()?.filter { it.isFile }?.sortedByDescending { it.lastModified() }.orEmpty()
+        val raw = dir.listFiles()?.filter { it.isFile }.orEmpty()
+        val order = loadLibraryOrder().withIndex().associate { it.value to it.index }
+        return raw.sortedWith(
+            compareBy<File>({ order[it.name] ?: Int.MAX_VALUE }, { -it.lastModified() }),
+        )
     }
 
     private fun renderLibrary() {
@@ -724,7 +740,11 @@ class MainActivity : Activity() {
             setDimAmount(0.68f)
         }
 
-        val (vw, vh) = getVideoDimensions(file)
+        val (vw, vh) = if (isImageFile(file)) {
+            val b = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, b)
+            b.outWidth.coerceAtLeast(1) to b.outHeight.coerceAtLeast(1)
+        } else getVideoDimensions(file)
         val dm = resources.displayMetrics
         val maxW = (dm.widthPixels * 0.86f).toInt()
         val maxH = (dm.heightPixels * 0.56f).toInt()
@@ -767,21 +787,23 @@ class MainActivity : Activity() {
         frame.addView(img)
         loadLocalThumb(file, img)
 
-        val v = VideoView(this).apply {
-            layoutParams = FrameLayout.LayoutParams(MATCH, MATCH, Gravity.CENTER)
-            alpha = 0f
-            setVideoURI(Uri.fromFile(file))
-            setOnPreparedListener { mp ->
-                mp.isLooping = true
-                mp.setVolume(0f, 0f)
-                start()
-                animate().alpha(1f).setDuration(180L).start()
+        if (!isImageFile(file)) {
+            val v = VideoView(this).apply {
+                layoutParams = FrameLayout.LayoutParams(MATCH, MATCH, Gravity.CENTER)
+                alpha = 0f
+                setVideoURI(Uri.fromFile(file))
+                setOnPreparedListener { mp ->
+                    mp.isLooping = true
+                    mp.setVolume(0f, 0f)
+                    start()
+                    animate().alpha(1f).setDuration(180L).start()
+                }
+                setOnErrorListener { _, _, _ -> true }
             }
-            setOnErrorListener { _, _, _ -> true }
-        }
-        frame.addView(v)
-        dlg.setOnDismissListener {
-            try { v.stopPlayback() } catch (_: Exception) {}
+            frame.addView(v)
+            dlg.setOnDismissListener {
+                try { v.stopPlayback() } catch (_: Exception) {}
+            }
         }
 
         sheet.addView(frame, LinearLayout.LayoutParams(pw, ph).apply {
@@ -790,8 +812,12 @@ class MainActivity : Activity() {
         })
 
         val fileUri = Uri.fromFile(file).toString()
-        val isServiceActive = isPurrallaxActive()
-        val isApplied = isServiceActive && prefs.getString("applied_uri", null) == fileUri
+        val isImg = isImageFile(file)
+        val isApplied = if (isImg) {
+            prefs.getString("applied_uri", null) == fileUri
+        } else {
+            isPurrallaxActive() && prefs.getString("applied_uri", null) == fileUri
+        }
 
         sheet.addView(TextView(this).apply {
             text = prettyTitle(file.nameWithoutExtension)
@@ -801,7 +827,7 @@ class MainActivity : Activity() {
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         })
         sheet.addView(TextView(this).apply {
-            text = "${vw}×${vh} · Video" + if (isApplied) " · Active" else ""
+            text = "${vw}×${vh} · ${if (isImg) "Image" else "Video"}" + if (isApplied) " · Active" else ""
             setTextColor(if (isApplied) FG else MUTED)
             textSize = 12.5f
             setPadding(0, dp(3), 0, dp(16))
@@ -810,7 +836,7 @@ class MainActivity : Activity() {
         sheet.addView(primaryButton(if (isApplied) "Applied" else "Set wallpaper", 0f, heightDp = 46, enabled = !isApplied) {
             selectedFile = file
             dlg.dismiss()
-            applyWallpaperUri(fileUri)
+            if (isImg) applyStaticImageFile(file) else applyWallpaperUri(fileUri)
         })
         sheet.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(1, dp(8)) })
         sheet.addView(softButton("Remove from Library", 0f, heightDp = 40, textSizeSp = 12.5f) {
@@ -930,8 +956,34 @@ class MainActivity : Activity() {
     }
 
     private fun isPortraitFile(file: File): Boolean {
+        if (isImageFile(file)) {
+            val b = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, b)
+            return b.outHeight > b.outWidth * 1.05f
+        }
         val (w, h) = getVideoDimensions(file)
         return h > w * 1.15f
+    }
+
+    private fun applyStaticImageFile(file: File) {
+        Toast.makeText(this, "Applying wallpaper…", Toast.LENGTH_SHORT).show()
+        io.execute {
+            try {
+                val bmp = BitmapFactory.decodeFile(file.absolutePath)
+                    ?: throw IllegalStateException("Could not decode image")
+                WallpaperManager.getInstance(this).setBitmap(bmp)
+                val uri = Uri.fromFile(file).toString()
+                promoteLibraryName(file.name)
+                prefs.edit().putString("applied_uri", uri).apply()
+                taste.record(file.nameWithoutExtension, 4.0)
+                ui.post {
+                    Toast.makeText(this, "Wallpaper applied", Toast.LENGTH_SHORT).show()
+                    if (currentTab == "library") renderLibrary()
+                }
+            } catch (e: Exception) {
+                ui.post { Toast.makeText(this, "Apply failed: ${e.message}", Toast.LENGTH_SHORT).show() }
+            }
+        }
     }
 
     private fun thumbMaxDim(): Int = if (prefs.getBoolean("low_memory_mode", false)) 384 else 640
@@ -970,11 +1022,15 @@ class MainActivity : Activity() {
         thumbCache.get(key)?.let { img.setImageBitmap(it); return }
         io.execute {
             val bmp = try {
-                val r = MediaMetadataRetriever()
-                r.setDataSource(file.absolutePath)
-                val b = r.getScaledFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, maxDim, maxDim)
-                r.release()
-                b
+                if (isImageFile(file)) {
+                    decodeSampledFile(file.absolutePath, maxDim)
+                } else {
+                    val r = MediaMetadataRetriever()
+                    r.setDataSource(file.absolutePath)
+                    val b = r.getScaledFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, maxDim, maxDim)
+                    r.release()
+                    b
+                }
             } catch (_: Exception) {
                 null
             }
@@ -1016,16 +1072,35 @@ class MainActivity : Activity() {
     }
 
     private fun renderCommunity() {
-        // Borderless modern pill search input with vector magnifier
+        // Source switcher: ONLY Wallhaven & MotionBGs mobile wallpapers (matches desktop Studio!)
+        content.addView(
+            segmented(
+                listOf("Wallhaven" to "wallhaven", "MotionBGs" to "motionbgs"),
+                if (commSource == DiscoverSource.MOTIONBGS) "motionbgs" else "wallhaven",
+            ) { picked ->
+                val next = if (picked == "motionbgs") DiscoverSource.MOTIONBGS else DiscoverSource.WALLHAVEN
+                if (next != commSource) {
+                    commSource = next
+                    commPage = 1
+                    commHasMore = true
+                    commRaw.clear()
+                    fetchCommunityPage(append = false)
+                }
+            },
+            LinearLayout.LayoutParams(MATCH, WRAP).apply { bottomMargin = dp(12) },
+        )
+
+        // Borderless modern pill search input with evolving For You tag hint
+        val topTag = taste.topTag()
         val searchWrap = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             background = rounded(SURFACE, 999)
             setPadding(dp(14), dp(0), dp(14), dp(0))
-            layoutParams = LinearLayout.LayoutParams(MATCH, dp(42)).apply { bottomMargin = dp(12) }
+            layoutParams = LinearLayout.LayoutParams(MATCH, dp(42)).apply { bottomMargin = dp(14) }
             addView(SearchIconView(this@MainActivity), LinearLayout.LayoutParams(dp(16), dp(16)).apply { rightMargin = dp(10) })
             addView(EditText(this@MainActivity).apply {
-                hint = "Search wallpapers"
+                hint = if (topTag != null) "Search (For You: $topTag)" else "Search mobile wallpapers"
                 setHintTextColor(MUTED_DIM)
                 setTextColor(WHITE)
                 textSize = 13.5f
@@ -1037,37 +1112,29 @@ class MainActivity : Activity() {
                     override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
                     override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
                     override fun afterTextChanged(s: Editable?) {
-                        commQuery = s?.toString()?.trim().orEmpty()
-                        applyCommunityView()
+                        val nextQ = s?.toString()?.trim().orEmpty()
+                        if (nextQ == commQuery) return
+                        commQuery = nextQ
+                        commSearchJob?.let { ui.removeCallbacks(it) }
+                        val job = Runnable {
+                            if (commQuery.length >= 2) taste.record(commQuery, 2.5)
+                            commPage = 1
+                            commHasMore = true
+                            commRaw.clear()
+                            fetchCommunityPage(append = false)
+                        }
+                        commSearchJob = job
+                        ui.postDelayed(job, 550L)
                     }
                 })
             })
         }
         content.addView(searchWrap)
 
-        // Clean borderless segmented filter row
-        val filters = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(MATCH, WRAP).apply { bottomMargin = dp(14) }
-        }
-        filters.addView(
-            segmented(listOf("All" to "all", "Video" to "video", "Static" to "static"), commKind) {
-                commKind = it; applyCommunityView()
-            },
-            LinearLayout.LayoutParams(0, WRAP, 1.15f).apply { rightMargin = dp(8) },
-        )
-        filters.addView(
-            segmented(listOf("Mobile" to "mobile", "All sizes" to "all"), commCompat) {
-                commCompat = it; applyCommunityView()
-            },
-            LinearLayout.LayoutParams(0, WRAP, 1f),
-        )
-        content.addView(filters)
-
-        val loader = LogoLoaderView(this, dp(48), true).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48)).apply {
+        val loader = LogoLoaderView(this, dp(44), true).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44)).apply {
                 gravity = Gravity.CENTER_HORIZONTAL
-                topMargin = dp(48)
+                topMargin = dp(42)
             }
         }
         commLoader = loader
@@ -1086,31 +1153,77 @@ class MainActivity : Activity() {
         commGridHolder = holder
         content.addView(holder)
 
+        // Centered bottom spinner only for infinite scroll (no "Load More" button)
+        val bspin = LogoLoaderView(this, dp(28), true).apply {
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(dp(28), dp(28)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                topMargin = dp(12)
+                bottomMargin = dp(18)
+            }
+        }
+        commBottomSpin = bspin
+        content.addView(bspin)
+
         if (commRaw.isNotEmpty()) {
             loader.visibility = View.GONE
             applyCommunityView()
         } else {
-            val fetchStart = System.currentTimeMillis()
-            loader.start()
-            status.text = "Loading wallpapers…"
-            io.execute {
-                try {
-                    val items = community.list()
-                    val waitMs = (560L - (System.currentTimeMillis() - fetchStart)).coerceAtLeast(0L)
-                    ui.postDelayed({
-                        if (currentTab != "community") return@postDelayed
-                        commRaw = items
-                        loader.stop()
-                        loader.visibility = View.GONE
-                        applyCommunityView()
-                        refreshBlurs()
-                    }, waitMs)
-                } catch (e: Exception) {
-                    ui.post {
-                        if (currentTab != "community") return@post
-                        loader.stop()
-                        loader.visibility = View.GONE
-                        status.text = "Could not load feed: ${e.message}"
+            fetchCommunityPage(append = false)
+        }
+    }
+
+    private fun fetchCommunityPage(append: Boolean) {
+        if (commFetching) return
+        commFetching = true
+        val reqSource = commSource
+        val reqQuery = commQuery
+        val reqPage = if (append) commPage + 1 else 1
+        if (append) {
+            commBottomSpin?.visibility = View.VISIBLE
+            commBottomSpin?.start()
+        } else {
+            commGridHolder?.removeAllViews()
+            commLoader?.visibility = View.VISIBLE
+            commLoader?.start()
+            commStatus?.text = "Loading ${if (reqSource == DiscoverSource.MOTIONBGS) "MotionBGs mobile" else "Wallhaven portrait"}…"
+            commStatus?.visibility = View.VISIBLE
+        }
+        io.execute {
+            try {
+                val items = community.fetch(reqSource, reqQuery, reqPage)
+                ui.post {
+                    commFetching = false
+                    if (currentTab != "community" || reqSource != commSource || reqQuery != commQuery) return@post
+                    commLoader?.stop()
+                    commLoader?.visibility = View.GONE
+                    commBottomSpin?.stop()
+                    commBottomSpin?.visibility = View.GONE
+                    if (!append) {
+                        commRaw.clear()
+                        commRaw.addAll(taste.rank(items))
+                    } else {
+                        val existing = commRaw.map { it.id }.toSet()
+                        val fresh = items.filter { !existing.contains(it.id) }
+                        if (fresh.isEmpty()) commHasMore = false
+                        else commRaw.addAll(fresh)
+                    }
+                    commPage = reqPage
+                    if (reqQuery.isNotEmpty() || items.isEmpty()) commHasMore = false
+                    applyCommunityView()
+                    refreshBlurs()
+                }
+            } catch (e: Exception) {
+                ui.post {
+                    commFetching = false
+                    if (currentTab != "community") return@post
+                    commLoader?.stop()
+                    commLoader?.visibility = View.GONE
+                    commBottomSpin?.stop()
+                    commBottomSpin?.visibility = View.GONE
+                    if (!append) {
+                        commStatus?.text = "Could not load feed: ${e.message}"
+                        commStatus?.visibility = View.VISIBLE
                     }
                 }
             }
@@ -1125,37 +1238,17 @@ class MainActivity : Activity() {
         val holder = commGridHolder ?: return
         val status = commStatus ?: return
         holder.removeAllViews()
-        val upvoted = prefs.getStringSet("upvoted_ids", emptySet()).orEmpty()
-        val q = commQuery.lowercase()
-        val filtered = commRaw.filter {
-            (commKind == "all" || it.kind == commKind) &&
-                (q.isEmpty() || it.title.lowercase().contains(q) || it.author.lowercase().contains(q)) &&
-                (commCompat == "all" || it.aspect == "portrait" || it.aspect == "square")
-        }.sortedByDescending { it.upvotes + if (upvoted.contains(it.id)) 1 else 0 }
-
         status.text = when {
-            commRaw.isEmpty() -> "No community wallpapers yet."
-            filtered.isEmpty() -> "No wallpapers match this filter."
+            commFetching && commRaw.isEmpty() -> "Loading wallpapers…"
+            commRaw.isEmpty() -> "No mobile wallpapers found."
             else -> ""
         }
         status.visibility = if (status.text.isEmpty()) View.GONE else View.VISIBLE
-        if (filtered.isEmpty()) return
-
-        val mobileItems = filtered.filter { it.aspect == "portrait" }
-        val desktopItems = filtered.filter { it.aspect != "portrait" }
-        val showHeaders = mobileItems.isNotEmpty() && desktopItems.isNotEmpty()
-
-        if (mobileItems.isNotEmpty()) {
-            if (showHeaders) holder.addView(sectionLabel("MOBILE"))
-            addCommGrid(holder, mobileItems, upvoted, portrait = true)
-        }
-        if (desktopItems.isNotEmpty()) {
-            if (showHeaders) holder.addView(sectionLabel("DESKTOP"))
-            addCommGrid(holder, desktopItems, upvoted, portrait = false)
-        }
+        if (commRaw.isEmpty()) return
+        addCommGrid(holder, commRaw, portrait = true)
     }
 
-    private fun addCommGrid(holder: LinearLayout, list: List<CommunityWallpaper>, upvoted: Set<String>, portrait: Boolean) {
+    private fun addCommGrid(holder: LinearLayout, list: List<CommunityWallpaper>, portrait: Boolean) {
         var cardIdx = 0
         list.chunked(2).forEach { pair ->
             val r = LinearLayout(this).apply {
@@ -1165,7 +1258,7 @@ class MainActivity : Activity() {
             for (col in 0..1) {
                 if (col == 1) r.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(12), 1) })
                 if (col < pair.size) {
-                    val card = buildCommCard(pair[col], upvoted, portrait)
+                    val card = buildCommCard(pair[col], portrait)
                     revealCard(card, cardIdx++)
                     r.addView(card)
                 } else r.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) })
@@ -1174,13 +1267,16 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun buildCommCard(item: CommunityWallpaper, upvoted: Set<String>, portrait: Boolean): View {
+    private fun buildCommCard(item: CommunityWallpaper, portrait: Boolean): View {
         val thumbH = if (portrait) dp(248) else dp(112)
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, WRAP, 1f)
             attachPressScale(this)
-            setOnClickListener { showCommunityPreviewDialog(item) }
+            setOnClickListener {
+                taste.record(item.title, 1.0)
+                showCommunityPreviewDialog(item)
+            }
         }
         val frame = FrameLayout(this).apply {
             background = rounded(CARD, 14)
@@ -1192,33 +1288,9 @@ class MainActivity : Activity() {
             layoutParams = FrameLayout.LayoutParams(MATCH, thumbH)
         }
         frame.addView(img)
-
-        // Subtle frosted upvote pill tucked neatly inside bottom-right of thumbnail (cuts action-row clutter!)
-        val votes = item.upvotes + if (upvoted.contains(item.id)) 1 else 0
-        val isUp = upvoted.contains(item.id)
-        frame.addView(TextView(this).apply {
-            text = "▲ $votes"
-            textSize = 10.5f
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setTextColor(if (isUp) BG else WHITE)
-            background = rounded(if (isUp) WHITE else Color.parseColor("#9C141417"), 999)
-            setPadding(dp(8), dp(3), dp(8), dp(3))
-            layoutParams = FrameLayout.LayoutParams(WRAP, WRAP, Gravity.BOTTOM or Gravity.END).apply {
-                rightMargin = dp(8)
-                bottomMargin = dp(8)
-            }
-            setOnClickListener { btn ->
-                btn.animate().scaleX(1.18f).scaleY(1.18f).setDuration(90L).withEndAction {
-                    btn.animate().scaleX(1f).scaleY(1f).setDuration(140L).start()
-                }.start()
-                ui.postDelayed({ toggleUpvote(item.id) }, 95L)
-            }
-        })
-
         card.addView(frame, LinearLayout.LayoutParams(MATCH, thumbH))
-        item.thumbUrl?.let { fetchBitmap(it, img) }
+        fetchBitmap(item.thumbUrl, img)
 
-        val res = item.resLabel()
         card.addView(TextView(this).apply {
             text = item.title
             setTextColor(WHITE)
@@ -1230,7 +1302,7 @@ class MainActivity : Activity() {
             setPadding(dp(2), dp(8), dp(2), 0)
         })
         card.addView(TextView(this).apply {
-            text = "@${item.author}" + if (res.isNotEmpty()) " · $res" else ""
+            text = item.meta
             setTextColor(MUTED)
             textSize = 11f
             maxLines = 1
@@ -1241,27 +1313,14 @@ class MainActivity : Activity() {
         val dlDone = isDownloaded(item)
         val dlBusy = downloadingIds.contains(item.id)
         val dlLabel = when {
-            dlBusy -> "Saving…"
-            dlDone -> "Downloaded"
-            else -> "Download"
+            dlBusy -> dlProgressMap[item.id] ?: "Saving…"
+            dlDone -> "Saved"
+            else -> "Get"
         }
         card.addView(softButton(dlLabel, 0f, heightDp = 32, textSizeSp = 11.5f, enabled = !dlDone && !dlBusy) {
             downloadItem(item)
         })
         return card
-    }
-
-    private fun upvotePill(votes: Int, active: Boolean, onClick: () -> Unit) = TextView(this).apply {
-        text = "▲ $votes"
-        textSize = 11.5f
-        gravity = Gravity.CENTER
-        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        setTextColor(if (active) BG else FG)
-        background = rounded(if (active) WHITE else Color.parseColor("#252529"), 999)
-        setPadding(dp(12), dp(0), dp(12), dp(0))
-        layoutParams = LinearLayout.LayoutParams(WRAP, dp(30))
-        attachPressScale(this)
-        setOnClickListener { onClick() }
     }
 
     private fun showCommunityPreviewDialog(item: CommunityWallpaper) {
@@ -1274,8 +1333,8 @@ class MainActivity : Activity() {
         }
 
         val dm = resources.displayMetrics
-        val iw = if (item.width > 0) item.width else if (item.aspect == "portrait") 720 else 1920
-        val ih = if (item.height > 0) item.height else if (item.aspect == "portrait") 1280 else 1080
+        val iw = if (item.width > 0) item.width else 720
+        val ih = if (item.height > 0) item.height else 1280
         val maxW = (dm.widthPixels * 0.86f).toInt()
         val maxH = (dm.heightPixels * 0.56f).toInt()
         var pw = maxW
@@ -1315,81 +1374,50 @@ class MainActivity : Activity() {
             layoutParams = FrameLayout.LayoutParams(MATCH, MATCH)
         }
         frame.addView(img)
-        item.thumbUrl?.let { fetchBitmap(it, img) }
+        fetchBitmap(item.thumbUrl, img)
 
         val localFile = File(File(filesDir, "community"), item.mediaFilename)
         var videoView: VideoView? = null
-        var fallbackStarted = false
-        var animRunning = true
-        var animIdx = 0
-        val spriteFrames = mutableListOf<Bitmap>()
-        val step = object : Runnable {
-            override fun run() {
-                if (!animRunning || spriteFrames.isEmpty()) return
-                img.setImageBitmap(spriteFrames[animIdx % spriteFrames.size])
-                animIdx++
-                ui.postDelayed(this, 650L)
-            }
-        }
-
-        fun startSpriteFallback() {
-            if (fallbackStarted || !animRunning) return
-            fallbackStarted = true
-            val url = item.previewUrl ?: return
-            val count = if (item.previewFrames > 0) item.previewFrames else 12
-            io.execute {
-                val bmp = downloadBitmap(url) ?: return@execute
-                val fw = bmp.width / count
-                if (fw <= 0 || bmp.height <= 0) return@execute
-                val list = (0 until count).map { i -> Bitmap.createBitmap(bmp, i * fw, 0, fw, bmp.height) }
-                ui.post {
-                    if (!animRunning) return@post
-                    spriteFrames.addAll(list)
-                    ui.post(step)
-                }
-            }
-        }
+        var triedFallback = false
 
         if (item.kind == "video") {
-            val streamUri = if (localFile.isFile) Uri.fromFile(localFile)
-            else item.mediaUrl?.let { Uri.parse(it) }
-            if (streamUri != null) {
-                val loader = LogoLoaderView(this, dp(36), true).apply {
-                    layoutParams = FrameLayout.LayoutParams(dp(36), dp(36), Gravity.CENTER)
+            val primaryUri = if (localFile.isFile) Uri.fromFile(localFile)
+            else Uri.parse(item.previewVideoUrl ?: item.mediaUrl)
+            val loader = LogoLoaderView(this, dp(36), true).apply {
+                layoutParams = FrameLayout.LayoutParams(dp(36), dp(36), Gravity.CENTER)
+            }
+            loader.start()
+            val v = VideoView(this).apply {
+                layoutParams = FrameLayout.LayoutParams(MATCH, MATCH, Gravity.CENTER)
+                alpha = 0f
+                setVideoURI(primaryUri)
+                setOnPreparedListener { mp ->
+                    mp.isLooping = true
+                    mp.setVolume(0f, 0f)
+                    loader.stop()
+                    loader.visibility = View.GONE
+                    start()
+                    animate().alpha(1f).setDuration(180L).start()
                 }
-                loader.start()
-                val v = VideoView(this).apply {
-                    layoutParams = FrameLayout.LayoutParams(MATCH, MATCH, Gravity.CENTER)
-                    alpha = 0f
-                    setVideoURI(streamUri)
-                    setOnPreparedListener { mp ->
-                        if (!animRunning) return@setOnPreparedListener
-                        mp.isLooping = true
-                        mp.setVolume(0f, 0f)
-                        loader.stop()
-                        loader.visibility = View.GONE
-                        start()
-                        animate().alpha(1f).setDuration(180L).start()
-                    }
-                    setOnErrorListener { _, _, _ ->
+                setOnErrorListener { _, _, _ ->
+                    val fb = item.previewFallbackUrl
+                    if (!triedFallback && !localFile.isFile && !fb.isNullOrBlank()) {
+                        triedFallback = true
+                        setVideoURI(Uri.parse(fb))
+                    } else {
                         loader.stop()
                         loader.visibility = View.GONE
                         visibility = View.GONE
-                        startSpriteFallback()
-                        true
                     }
+                    true
                 }
-                videoView = v
-                frame.addView(v)
-                frame.addView(loader)
-            } else {
-                startSpriteFallback()
             }
+            videoView = v
+            frame.addView(v)
+            frame.addView(loader)
         }
 
         dlg.setOnDismissListener {
-            animRunning = false
-            ui.removeCallbacks(step)
             try { videoView?.stopPlayback() } catch (_: Exception) {}
         }
 
@@ -1398,7 +1426,6 @@ class MainActivity : Activity() {
             bottomMargin = dp(16)
         })
 
-        val res = item.resLabel()
         sheet.addView(TextView(this).apply {
             text = item.title
             setTextColor(WHITE)
@@ -1407,24 +1434,38 @@ class MainActivity : Activity() {
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         })
         sheet.addView(TextView(this).apply {
-            text = "@${item.author} · ${item.kind.replaceFirstChar { it.uppercase() }}" + if (res.isNotEmpty()) " · $res" else ""
+            text = item.description.ifBlank { item.meta }
             setTextColor(MUTED)
             textSize = 12.5f
-            setPadding(0, dp(3), 0, dp(16))
+            setPadding(0, dp(4), 0, dp(16))
         })
 
         if (localFile.isFile) {
-            val isApplied = isPurrallaxActive() && prefs.getString("applied_uri", null) == Uri.fromFile(localFile).toString()
+            val uri = Uri.fromFile(localFile).toString()
+            val isApplied = if (item.kind == "static") {
+                prefs.getString("applied_uri", null) == uri
+            } else {
+                isPurrallaxActive() && prefs.getString("applied_uri", null) == uri
+            }
             sheet.addView(primaryButton(if (isApplied) "Applied" else "Set wallpaper", 0f, heightDp = 46, enabled = !isApplied) {
                 selectedFile = localFile
                 dlg.dismiss()
-                applyWallpaperUri(Uri.fromFile(localFile).toString())
+                if (item.kind == "static") applyStaticImageFile(localFile) else applyWallpaperUri(uri)
             })
         } else {
             val dlBusy = downloadingIds.contains(item.id)
-            sheet.addView(primaryButton(if (dlBusy) "Downloading…" else "Download to Library", 0f, heightDp = 46, enabled = !dlBusy) {
+            sheet.addView(primaryButton(if (dlBusy) (dlProgressMap[item.id] ?: "Downloading…") else "Download to Library", 0f, heightDp = 46, enabled = !dlBusy) {
                 downloadItem(item)
                 dlg.dismiss()
+            })
+        }
+
+        if (item.sourcePage.isNotBlank()) {
+            sheet.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(1, dp(8)) })
+            sheet.addView(softButton("Open Source Page", 0f, heightDp = 40, textSizeSp = 12.5f) {
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(item.sourcePage)))
+                } catch (_: Exception) {}
             })
         }
 
@@ -1434,28 +1475,31 @@ class MainActivity : Activity() {
         dlg.show()
     }
 
-    private fun toggleUpvote(id: String) {
-        val set = prefs.getStringSet("upvoted_ids", emptySet())?.toMutableSet() ?: mutableSetOf()
-        if (!set.add(id)) set.remove(id)
-        prefs.edit().putStringSet("upvoted_ids", set).apply()
-        applyCommunityView()
-    }
-
     private fun downloadItem(item: CommunityWallpaper) {
         if (isDownloaded(item) || !downloadingIds.add(item.id)) return
+        taste.record(item.title, 6.0)
+        dlProgressMap[item.id] = "0%"
         if (currentTab == "community") applyCommunityView()
         io.execute {
             try {
-                val f = community.download(item, File(filesDir, "community"))
+                val f = community.downloadWithProgress(item, File(filesDir, "community")) { pct, nowMb, totalMb ->
+                    val lbl = if (pct >= 0) "$pct%" else String.format("%.1f MB", nowMb)
+                    ui.post {
+                        dlProgressMap[item.id] = lbl
+                        if (currentTab == "community" && totalMb >= 0.0) applyCommunityView()
+                    }
+                }
                 ui.post {
                     downloadingIds.remove(item.id)
+                    dlProgressMap.remove(item.id)
                     if (selectedFile == null) selectedFile = f
                     if (currentTab == "community") applyCommunityView()
-                    Toast.makeText(this, "Saved to Library", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "Saved \"${item.title}\" to Library", Toast.LENGTH_SHORT).show()
                 }
             } catch (e: Exception) {
                 ui.post {
                     downloadingIds.remove(item.id)
+                    dlProgressMap.remove(item.id)
                     if (currentTab == "community") applyCommunityView()
                     Toast.makeText(this, "Download failed: ${e.message}", Toast.LENGTH_SHORT).show()
                 }

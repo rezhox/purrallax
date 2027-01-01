@@ -65,7 +65,6 @@ const WIDGET_APP_IDS = new Set(['purrallax-widgets']);
 const WORKER_TITLES = new Set([
     'Purrallax Wallpaper Engine',
     'Purrallax Static',
-    'Purrallax',
 ]);
 const WIDGET_TITLES = new Set(['Purrallax Widgets']);
 
@@ -243,27 +242,51 @@ export default class PurrallaxAnchorExtension extends Extension {
         return false;
     }
 
+    _widgetsHitRects() {
+        const rt = GLib.getenv('XDG_RUNTIME_DIR');
+        if (!rt) return [];
+        const path = GLib.build_filenamev([rt, 'purrallax-widgets.hits']);
+        if (!GLib.file_test(path, GLib.FileTest.EXISTS)) return [];
+        try {
+            const [ok, raw] = GLib.file_get_contents(path);
+            if (!ok || !raw) return [];
+            const rects = [];
+            for (const line of new TextDecoder().decode(raw).split('\n')) {
+                const parts = line.trim().split(/\s+/);
+                if (parts.length === 4) {
+                    const x = parseInt(parts[0], 10);
+                    const y = parseInt(parts[1], 10);
+                    const w = parseInt(parts[2], 10);
+                    const h = parseInt(parts[3], 10);
+                    if (w > 0 && h > 0) rects.push([x, y, w, h]);
+                }
+            }
+            return rects;
+        } catch (_e) {}
+        return [];
+    }
+
     _widgetsInteractive() {
-        // Reactive & above ding when Edit Mode is on OR any enabled widget has click_through == 0
-        // (Wayland wl_surface_set_input_region still limits clicks strictly to active buttons/bars).
+        // Edit Mode: whole widget overlay is reactive & above ding so dragging/resizing works everywhere.
         if (this._widgetsEditMode())
             return true;
+        // Outside Edit Mode: keep widgets NON-REACTIVE and BELOW ding everywhere EXCEPT when the
+        // pointer is actually hovering a clickable widget button! This guarantees desktop icons
+        // and the rubberband selection rectangle work 100% across the entire desktop.
+        if (this._lastWidgetPaused === true)
+            return false;
+        const rects = this._widgetsHitRects();
+        if (rects.length === 0)
+            return false;
         try {
-            const xdg = GLib.getenv('XDG_CONFIG_HOME');
-            const base = (xdg && xdg.length > 0) ? xdg : GLib.build_filenamev([GLib.get_home_dir(), '.config']);
-            const path = GLib.build_filenamev([base, 'purrallax', 'widgets.conf']);
-            if (!GLib.file_test(path, GLib.FileTest.EXISTS))
-                return false;
-            const [ok, raw] = GLib.file_get_contents(path);
-            if (!ok || !raw)
-                return false;
-            const text = new TextDecoder().decode(raw);
-            for (const line of text.split('\n')) {
-                const t = line.trim();
-                if (!t || t.startsWith('#') || t.startsWith('@'))
-                    continue;
-                const p = t.split('\t');
-                if (p.length >= 12 && p[1] === '1' && p[8] === '0')
+            const [px, py] = global.get_pointer();
+            const mon = Main.layoutManager?.primaryMonitor;
+            const ox = mon ? mon.x : 0;
+            const oy = mon ? mon.y : 0;
+            const lx = px - ox;
+            const ly = py - oy;
+            for (const [x, y, w, h] of rects) {
+                if (lx >= x && lx <= x + w && ly >= y && ly <= y + h)
                     return true;
             }
         } catch (_e) {}
@@ -302,23 +325,22 @@ export default class PurrallaxAnchorExtension extends Extension {
                 try { w.lower(); } catch (_e) {}
             }
             if (editMode) {
+                // Keep widgets right above any DESKTOP icon window (ding) and workers,
+                // while staying strictly below all normal app windows.
                 for (const w of widgets) {
-                    try {
-                        w.lower();
-                        // Put widget right above any DESKTOP icon window (ding) while staying below all normal windows.
-                        const actors = global.get_window_actors?.() || [];
-                        for (const act of actors) {
-                            const mw = act?.meta_window ?? act?.get_meta_window?.();
-                            if (!mw || mw === w || this._isWorker(mw) || this._isWidget(mw))
-                                continue;
-                            if (mw.get_window_type?.() === Meta.WindowType.DESKTOP) {
-                                try { mw.lower(); } catch (_e2) {}
-                            }
-                        }
-                        for (const wk of workers) {
-                            try { wk.lower(); } catch (_e2) {}
-                        }
-                    } catch (_e) {}
+                    try { w.lower(); } catch (_e) {}
+                }
+                const actors = global.get_window_actors?.() || [];
+                for (const act of actors) {
+                    const mw = act?.meta_window ?? act?.get_meta_window?.();
+                    if (!mw || this._isWorker(mw) || this._isWidget(mw))
+                        continue;
+                    if (mw.get_window_type?.() === Meta.WindowType.DESKTOP) {
+                        try { mw.lower(); } catch (_e2) {}
+                    }
+                }
+                for (const wk of workers) {
+                    try { wk.lower(); } catch (_e2) {}
                 }
             }
         } catch (_e) {}
@@ -336,7 +358,7 @@ export default class PurrallaxAnchorExtension extends Extension {
         if (!win)
             return false;
         const wmClass = (win.get_wm_class() || '').toLowerCase();
-        if (wmClass.includes('studio'))
+        if (wmClass.includes('studio') || wmClass === 'purrallax-ui')
             return false;
         const title = win.get_title() || '';
         if (WORKER_APP_IDS.has(wmClass) || WORKER_TITLES.has(title))
@@ -695,16 +717,35 @@ export default class PurrallaxAnchorExtension extends Extension {
     }
 
     _syncWidgetsPause(paused) {
+        const rt = GLib.getenv('XDG_RUNTIME_DIR');
+        const sock = rt ? GLib.build_filenamev([rt, 'purrallax-widgets.sock']) : null;
+        if (!sock || !GLib.file_test(sock, GLib.FileTest.EXISTS)) {
+            this._lastWidgetPaused = null;
+            this._lastWidgetSockIno = null;
+            return;
+        }
+        let ino = null;
+        try {
+            const st = Gio.File.new_for_path(sock)
+                .query_info('id::file', Gio.FileQueryInfoFlags.NONE, null);
+            ino = st?.get_attribute_string?.('id::file') ?? null;
+        } catch (_e) {}
+        if (ino && this._lastWidgetSockIno && ino !== this._lastWidgetSockIno)
+            this._lastWidgetPaused = null;
+        this._lastWidgetSockIno = ino;
         if (this._lastWidgetPaused === paused)
             return;
         if (this._sendIpcTo('purrallax-widgets.sock', paused ? 'pause on' : 'pause off'))
             this._lastWidgetPaused = paused;
+        else
+            this._lastWidgetPaused = null;
     }
 
     _syncDaemonState() {
         const { fullscreen: fs, occluded: occ, monFs, monOcc } = this._detectCoverState();
         const locked = Boolean(Main.screenShield?.locked);
-        this._syncWidgetsPause(Boolean(fs || occ || locked));
+        /* Only pause widgets on fullscreen or lock (never on maximized windows, which sit above them anyway) */
+        this._syncWidgetsPause(!this._widgetsEditMode() && Boolean(fs || locked));
 
         const rt = GLib.getenv('XDG_RUNTIME_DIR');
         if (!rt)

@@ -1218,12 +1218,16 @@ void rm_update_skin(RmSkin *skin, const RmMetrics *metrics, int screen_w, int sc
                 break;
             case RM_M_CALC: {
                 double v = rm_eval_expr(m->formula, skin);
-                // Guard negative zero on remaining-time countdown formulas
+                // Guard negative zero & fractional drift on remaining-time / countdown formulas
+                int is_remain = (strcasestr(m->name, "Remain") != NULL);
                 if (fabs(v) < 0.0001) v = 0.0;
-                if (v < 0.0 && strcasestr(m->name, "Remain")) v = 0.0;
+                if (is_remain) {
+                    if (v < 0.0) v = 0.0;
+                    v = floor(v + 0.0001);
+                }
                 m->num_val = v;
-                if (fabs(v - round(v)) < 1e-4)
-                    snprintf(m->text_val, sizeof(m->text_val), "%.0f", round(v));
+                if (is_remain || fabs(v - round(v)) < 1e-4)
+                    snprintf(m->text_val, sizeof(m->text_val), "%.0f", fabs(v) < 0.5 ? 0.0 : round(v));
                 else
                     snprintf(m->text_val, sizeof(m->text_val), "%.1f", v);
                 apply_substitutes(m, m->text_val, sizeof(m->text_val));
@@ -1258,11 +1262,11 @@ void rm_update_skin(RmSkin *skin, const RmMetrics *metrics, int screen_w, int sc
                     m->max_val = 100.0;
                     snprintf(m->text_val, sizeof(m->text_val), "%.0f%%", m->num_val);
                 } else if (strcasecmp(pt, "Position") == 0) {
-                    long s = (long)metrics->media_pos_sec;
+                    long s = (long)floor(fmax(0.0, metrics->media_pos_sec));
                     snprintf(m->text_val, sizeof(m->text_val), "%ld:%02ld", s / 60, s % 60);
                     m->num_val = (double)s;
                 } else if (strcasecmp(pt, "Duration") == 0) {
-                    long s = (long)metrics->media_len_sec;
+                    long s = (long)floor(fmax(0.0, metrics->media_len_sec));
                     snprintf(m->text_val, sizeof(m->text_val), "%ld:%02ld", s / 60, s % 60);
                     m->num_val = (double)s;
                 } else if (strcasecmp(pt, "Cover") == 0) {

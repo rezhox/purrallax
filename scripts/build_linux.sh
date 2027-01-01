@@ -68,7 +68,7 @@ if pkg-config --exists wayland-client cairo pangocairo glib-2.0 gio-2.0 2>/dev/n
     widgets/lua/*.c \
     video_dmabuf/protocols/wlr-layer-shell-unstable-v1-protocol.c \
     video_dmabuf/protocols/xdg-shell-protocol.c \
-    $(pkg-config --cflags --libs wayland-client cairo pangocairo glib-2.0 gio-2.0) -lm -pthread
+    $(pkg-config --cflags --libs wayland-client wayland-cursor cairo pangocairo glib-2.0 gio-2.0) -lm -pthread
   strip bin/purrallax-widgets
 fi
 
@@ -82,20 +82,18 @@ strip bin/purrallaxd bin/purrallax-render bin/purrallax-video bin/purrallax-x11 
 [ -f bin/purrallax-tray ] && strip bin/purrallax-tray
 [ -f bin/purrallax-kde-watch ] && strip bin/purrallax-kde-watch
 
-# Pure C11 GTK4 / libadwaita Studio UI (zero Python at runtime!)
-if pkg-config --exists gtk4 libadwaita-1 libcurl json-glib-1.0 gdk-pixbuf-2.0 2>/dev/null; then
-  clang -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-deprecated-declarations -o bin/purrallax-ui \
-    ui/c/purr_studio.c \
-    ui/c/purr_config.c \
-    ui/c/purr_ipc.c \
-    ui/c/purr_style.c \
-    ui/c/purr_widgets_page.c \
-    $(pkg-config --cflags --libs gtk4 libadwaita-1 libcurl json-glib-1.0 gdk-pixbuf-2.0) -lm
+# Pure C11 + Clay 0.14 + SDL3 + Cairo/Pango Studio UI (zero GTK, zero Qt, zero Python!)
+if pkg-config --exists sdl3 cairo pangocairo gio-2.0 glib-2.0 libcurl json-glib-1.0 2>/dev/null; then
+  clang -std=gnu11 -O2 -Wall -Wextra -Wno-missing-field-initializers -Wno-unused-parameter -Iui/clay \
+    ui/clay/purr_clay_studio.c \
+    ui/clay/purr_sys.c \
+    $(pkg-config --cflags --libs sdl3 cairo pangocairo gio-2.0 glib-2.0 libcurl json-glib-1.0) -lm \
+    -o bin/purrallax-ui
   strip bin/purrallax-ui
 else
   cat << 'EOF' > bin/purrallax-ui
 #!/usr/bin/env bash
-echo "purrallax-ui requires gtk4, libadwaita-1, libcurl, and json-glib-1.0 dev packages" >&2
+echo "purrallax-ui requires sdl3, cairo, pangocairo, libcurl, and json-glib-1.0 dev packages" >&2
 exit 1
 EOF
   chmod +x bin/purrallax-ui

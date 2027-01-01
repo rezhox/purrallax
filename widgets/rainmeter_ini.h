@@ -10,14 +10,14 @@
 extern "C" {
 #endif
 
-#define RM_MAX_VARS 256
-#define RM_MAX_MEASURES 128
-#define RM_MAX_METERS 192
-#define RM_MAX_UNSUP 24
-#define RM_MAX_SHAPES 16
-#define RM_MAX_SUBS 16
-#define RM_MAX_STYLES 64
-#define RM_MAX_STYLE_KVS 32
+#define RM_MAX_VARS 128
+#define RM_MAX_MEASURES 64
+#define RM_MAX_METERS 64
+#define RM_MAX_UNSUP 16
+#define RM_MAX_SHAPES 8
+#define RM_MAX_SUBS 8
+#define RM_MAX_STYLES 24
+#define RM_MAX_STYLE_KVS 20
 #define RM_MAX_AUDIO_BANDS 64
 #define RM_HIST_LEN 64
 #define RM_MAX_STR 256
