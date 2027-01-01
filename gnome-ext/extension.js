@@ -741,11 +741,68 @@ export default class PurrallaxAnchorExtension extends Extension {
             this._lastWidgetPaused = null;
     }
 
+    _widgetMonitorIndices() {
+        const monitors = Main.layoutManager?.monitors || [];
+        const mons = new Set();
+        if (this._entries) {
+            for (const w of this._entries.keys()) {
+                if (!this._isWidget(w))
+                    continue;
+                const title = w.get_title?.() || '';
+                if (title.includes('[span]')) {
+                    for (let i = 0; i < monitors.length; i++)
+                        mons.add(i);
+                    continue;
+                }
+                let mi = -1;
+                const m = title.match(/\[mon:([^\]]+)\]/);
+                if (m) {
+                    const key = m[1].trim();
+                    if (/^\d+$/.test(key)) {
+                        const want = parseInt(key, 10);
+                        if (want >= 0 && want < monitors.length)
+                            mi = want;
+                    } else {
+                        mi = this._monitorIndexForConnector(key);
+                    }
+                }
+                if (mi < 0) {
+                    try {
+                        const rect = this._rectFor(w);
+                        if (typeof global.display.get_monitor_index_for_rect === 'function' &&
+                            rect && rect.width > 0 && rect.height > 0) {
+                            mi = global.display.get_monitor_index_for_rect(rect);
+                        }
+                    } catch (_e) {}
+                }
+                if (mi < 0) {
+                    try { mi = w.get_monitor(); } catch (_e) {}
+                }
+                if (mi >= 0 && (monitors.length === 0 || mi < monitors.length))
+                    mons.add(mi);
+            }
+        }
+        if (mons.size === 0) {
+            const pidx = Main.layoutManager?.primaryIndex ?? 0;
+            mons.add(pidx >= 0 ? pidx : 0);
+        }
+        return mons;
+    }
+
     _syncDaemonState() {
         const { fullscreen: fs, occluded: occ, monFs, monOcc } = this._detectCoverState();
         const locked = Boolean(Main.screenShield?.locked);
-        /* Only pause widgets on fullscreen or lock (never on maximized windows, which sit above them anyway) */
-        this._syncWidgetsPause(!this._widgetsEditMode() && Boolean(fs || locked));
+        /* Only pause widgets on lock or when every monitor showing widgets is fullscreen
+         * (never hide/pause widgets on monitor 1 when another monitor is fullscreen). */
+        const widgetMons = this._widgetMonitorIndices();
+        let widgetsFs = widgetMons.size > 0;
+        for (const mi of widgetMons) {
+            if (!monFs.has(mi)) {
+                widgetsFs = false;
+                break;
+            }
+        }
+        this._syncWidgetsPause(!this._widgetsEditMode() && Boolean(locked || widgetsFs));
 
         const rt = GLib.getenv('XDG_RUNTIME_DIR');
         if (!rt)

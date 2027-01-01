@@ -7,11 +7,10 @@ import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
-import java.net.URLEncoder
 import java.util.Calendar
 import kotlin.math.pow
 
-enum class DiscoverSource { WALLHAVEN, MOTIONBGS }
+enum class DiscoverSource { MOTIONBGS }
 
 data class CommunityWallpaper(
     val id: String,
@@ -52,7 +51,7 @@ class TasteEngine(context: Context) {
 
     private val stopWords = setOf(
         "the", "and", "for", "with", "from", "live", "wallpaper", "wallpapers",
-        "wallhaven", "motionbgs", "mobile", "phone", "video", "image", "mp4",
+        "motionbgs", "mobile", "phone", "video", "image", "mp4",
         "1080p", "2160p", "720x1280", "1080x1920", "hd", "4k", "fps", "curtains",
     )
 
@@ -163,7 +162,7 @@ class TasteEngine(context: Context) {
 }
 
 /**
- * Direct client for Wallhaven (portrait) and MotionBGs (mobile portrait MP4).
+ * Direct client for MotionBGs mobile portrait MP4 wallpapers.
  * Zero intermediate backend or Purrallax community catalog required.
  */
 class CommunityClient {
@@ -191,75 +190,8 @@ class CommunityClient {
         }
     }
 
-    fun fetch(source: DiscoverSource, query: String, page: Int): List<CommunityWallpaper> {
-        return when (source) {
-            DiscoverSource.WALLHAVEN -> fetchWallhavenPortrait(query, page)
-            DiscoverSource.MOTIONBGS -> fetchMotionBgsMobile(query, page)
-        }
-    }
-
-    private fun fetchWallhavenPortrait(query: String, page: Int): List<CommunityWallpaper> {
-        val q = query.trim()
-        val enc = URLEncoder.encode(q, "UTF-8")
-        val url = if (q.isNotEmpty()) {
-            "https://wallhaven.cc/api/v1/search?q=$enc&ratios=portrait&purity=100&sorting=relevance&page=$page"
-        } else {
-            "https://wallhaven.cc/api/v1/search?ratios=portrait&purity=100&sorting=toplist&page=$page"
-        }
-        val text = httpGetText(url, 15000)
-        val arr = JSONObject(text).optJSONArray("data") ?: return emptyList()
-        val out = mutableListOf<CommunityWallpaper>()
-        for (i in 0 until arr.length()) {
-            val o = arr.optJSONObject(i) ?: continue
-            val id = o.optString("id")
-            val path = o.optString("path")
-            if (id.isBlank() || path.isBlank()) continue
-            val w = o.optInt("dimension_x", 0)
-            val h = o.optInt("dimension_y", 0)
-            val res = o.optString("resolution", if (w > 0 && h > 0) "${w}×${h}" else "Portrait")
-            val ratio = o.optString("ratio", "")
-            val fsize = o.optLong("file_size", 0L)
-            val mb = if (fsize > 0L) String.format("%.1f MB", fsize / (1024.0 * 1024.0)) else ""
-            val views = o.optInt("views", 0)
-            val favs = o.optInt("favorites", 0)
-            val cat = o.optString("category", "General").replaceFirstChar { it.uppercase() }
-            val thumbs = o.optJSONObject("thumbs")
-            val thumb = thumbs?.optString("large").orEmpty()
-                .ifBlank { thumbs?.optString("small").orEmpty() }
-                .ifBlank { path }
-            val ext = when {
-                path.endsWith(".png", ignoreCase = true) -> "png"
-                path.endsWith(".webp", ignoreCase = true) -> "webp"
-                else -> "jpg"
-            }
-            val title = "Wallhaven $id"
-            val meta = "Wallhaven · $res"
-            val desc = buildString {
-                append(cat).append(" · ").append(res)
-                if (ratio.isNotBlank()) append(" (").append(ratio).append(")")
-                if (mb.isNotBlank()) append(" · ").append(mb)
-                if (views > 0 || favs > 0) append("\n").append(views).append(" views · ").append(favs).append(" favorites")
-            }
-            out.add(
-                CommunityWallpaper(
-                    id = "wh-$id",
-                    title = title,
-                    source = DiscoverSource.WALLHAVEN,
-                    kind = "static",
-                    width = w,
-                    height = h,
-                    aspect = "portrait",
-                    meta = meta,
-                    description = desc,
-                    sourcePage = o.optString("url", "https://wallhaven.cc/w/$id"),
-                    mediaFilename = titleToFilename(title, ext),
-                    mediaUrl = path,
-                    thumbUrl = thumb,
-                    fileSizeBytes = fsize,
-                ),
-            )
-        }
-        return out
+    fun fetch(query: String, page: Int): List<CommunityWallpaper> {
+        return fetchMotionBgsMobile(query, page)
     }
 
     private fun fetchMotionBgsMobile(query: String, page: Int): List<CommunityWallpaper> {

@@ -107,7 +107,6 @@ class MainActivity : Activity() {
     private var prevAppliedUri: String? = null
     private var awaitingPickerResult = false
 
-    private var commSource = DiscoverSource.WALLHAVEN
     private var commPage = 1
     private var commFetching = false
     private var commHasMore = true
@@ -120,6 +119,9 @@ class MainActivity : Activity() {
     private var commBottomSpin: LogoLoaderView? = null
     private val downloadingIds = mutableSetOf<String>()
     private val dlProgressMap = mutableMapOf<String, String>()
+    private val dlCardButtons = mutableMapOf<String, TextView>()
+    private var activePreviewId: String? = null
+    private var activePreviewDlBtn: TextView? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -1192,24 +1194,7 @@ class MainActivity : Activity() {
     }
 
     private fun renderCommunity() {
-        // Source switcher: ONLY Wallhaven & MotionBGs mobile wallpapers (matches desktop Studio!)
-        content.addView(
-            segmented(
-                listOf("Wallhaven" to "wallhaven", "MotionBGs" to "motionbgs"),
-                if (commSource == DiscoverSource.MOTIONBGS) "motionbgs" else "wallhaven",
-            ) { picked ->
-                val next = if (picked == "motionbgs") DiscoverSource.MOTIONBGS else DiscoverSource.WALLHAVEN
-                if (next != commSource) {
-                    commSource = next
-                    commPage = 1
-                    commHasMore = true
-                    commRaw.clear()
-                    fetchCommunityPage(append = false)
-                }
-            },
-            LinearLayout.LayoutParams(MATCH, WRAP).apply { bottomMargin = dp(12) },
-        )
-
+        // MotionBGs mobile portrait MP4 wallpapers only
         // Borderless modern pill search input with evolving For You tag hint
         val topTag = taste.topTag()
         val searchWrap = LinearLayout(this).apply {
@@ -1296,25 +1281,25 @@ class MainActivity : Activity() {
     private fun fetchCommunityPage(append: Boolean) {
         if (commFetching) return
         commFetching = true
-        val reqSource = commSource
         val reqQuery = commQuery
         val reqPage = if (append) commPage + 1 else 1
         if (append) {
             commBottomSpin?.visibility = View.VISIBLE
             commBottomSpin?.start()
         } else {
+            dlCardButtons.clear()
             commGridHolder?.removeAllViews()
             commLoader?.visibility = View.VISIBLE
             commLoader?.start()
-            commStatus?.text = "Loading ${if (reqSource == DiscoverSource.MOTIONBGS) "MotionBGs mobile" else "Wallhaven portrait"}…"
+            commStatus?.text = "Loading MotionBGs mobile…"
             commStatus?.visibility = View.VISIBLE
         }
         io.execute {
             try {
-                val items = community.fetch(reqSource, reqQuery, reqPage)
+                val items = community.fetch(reqQuery, reqPage)
                 ui.post {
                     commFetching = false
-                    if (currentTab != "community" || reqSource != commSource || reqQuery != commQuery) return@post
+                    if (currentTab != "community" || reqQuery != commQuery) return@post
                     commLoader?.stop()
                     commLoader?.visibility = View.GONE
                     commBottomSpin?.stop()
@@ -1357,6 +1342,7 @@ class MainActivity : Activity() {
     private fun applyCommunityView() {
         val holder = commGridHolder ?: return
         val status = commStatus ?: return
+        dlCardButtons.clear()
         holder.removeAllViews()
         status.text = when {
             commFetching && commRaw.isEmpty() -> "Loading wallpapers…"
@@ -1437,9 +1423,11 @@ class MainActivity : Activity() {
             dlDone -> "Saved"
             else -> "Get"
         }
-        card.addView(softButton(dlLabel, 0f, heightDp = 32, textSizeSp = 11.5f, enabled = !dlDone && !dlBusy) {
+        val dlBtn = softButton(dlLabel, 0f, heightDp = 32, textSizeSp = 11.5f, enabled = !dlDone && !dlBusy) {
             downloadItem(item)
-        })
+        }
+        dlCardButtons[item.id] = dlBtn
+        card.addView(dlBtn)
         return card
     }
 
@@ -1491,6 +1479,7 @@ class MainActivity : Activity() {
 
         val localFile = File(File(filesDir, "community"), item.mediaFilename)
 
+        var videoCleanup: (() -> Unit)? = null
         if (item.kind == "video") {
             val primaryUri = if (localFile.isFile) Uri.fromFile(localFile)
             else Uri.parse(item.previewVideoUrl ?: item.mediaUrl)
@@ -1500,9 +1489,18 @@ class MainActivity : Activity() {
             }
             loader.start()
             attachTextureVideo(frame, primaryUri, fbUri, loader) { cleanup ->
-                dlg.setOnDismissListener { cleanup() }
+                videoCleanup = cleanup
             }
             frame.addView(loader)
+        }
+
+        dlg.setOnDismissListener {
+            videoCleanup?.invoke()
+            videoCleanup = null
+            if (activePreviewId == item.id) {
+                activePreviewId = null
+                activePreviewDlBtn = null
+            }
         }
 
         sheet.addView(frame, LinearLayout.LayoutParams(pw, ph).apply {
@@ -1538,10 +1536,13 @@ class MainActivity : Activity() {
             })
         } else {
             val dlBusy = downloadingIds.contains(item.id)
-            sheet.addView(primaryButton(if (dlBusy) (dlProgressMap[item.id] ?: "Downloading…") else "Download to Library", 0f, heightDp = 46, enabled = !dlBusy) {
+            val pbtn = primaryButton(if (dlBusy) (dlProgressMap[item.id] ?: "Downloading…") else "Download to Library", 0f, heightDp = 46, enabled = !dlBusy) {
                 downloadItem(item)
                 dlg.dismiss()
-            })
+            }
+            activePreviewId = item.id
+            activePreviewDlBtn = pbtn
+            sheet.addView(pbtn)
         }
 
         if (item.sourcePage.isNotBlank()) {
@@ -1556,32 +1557,83 @@ class MainActivity : Activity() {
         presentBottomSheet(dlg, sheet)
     }
 
+    private fun updateDownloadButtonView(btn: TextView, item: CommunityWallpaper, label: String, enabled: Boolean, isPrimary: Boolean) {
+        if (btn.text.toString() != label) btn.text = label
+        if (btn.isEnabled != enabled) {
+            btn.isEnabled = enabled
+            if (isPrimary) {
+                btn.setTextColor(if (enabled) BG else MUTED)
+                btn.background = rounded(if (enabled) WHITE else Color.parseColor("#232327"), 999)
+                btn.alpha = if (enabled) 1f else 0.72f
+            } else {
+                btn.setTextColor(if (enabled) FG else MUTED_DIM)
+                btn.background = rounded(if (enabled) Color.parseColor("#252529") else Color.parseColor("#18181B"), 999)
+                btn.alpha = 1f
+            }
+            btn.scaleX = 1f
+            btn.scaleY = 1f
+            if (enabled) {
+                attachPressScale(btn)
+                btn.setOnClickListener { downloadItem(item) }
+            } else {
+                btn.setOnTouchListener(null)
+                btn.setOnClickListener(null)
+            }
+        }
+    }
+
+    private fun updateDownloadButtons(item: CommunityWallpaper) {
+        val dlDone = isDownloaded(item)
+        val dlBusy = downloadingIds.contains(item.id)
+        val cardLabel = when {
+            dlBusy -> dlProgressMap[item.id] ?: "Saving…"
+            dlDone -> "Saved"
+            else -> "Get"
+        }
+        val enabled = !dlDone && !dlBusy
+        dlCardButtons[item.id]?.let { btn ->
+            updateDownloadButtonView(btn, item, cardLabel, enabled, isPrimary = false)
+        }
+        if (activePreviewId == item.id) {
+            activePreviewDlBtn?.let { pbtn ->
+                val pLabel = when {
+                    dlBusy -> dlProgressMap[item.id] ?: "Downloading…"
+                    dlDone -> "Saved"
+                    else -> "Download to Library"
+                }
+                updateDownloadButtonView(pbtn, item, pLabel, enabled, isPrimary = true)
+            }
+        }
+    }
+
     private fun downloadItem(item: CommunityWallpaper) {
         if (isDownloaded(item) || !downloadingIds.add(item.id)) return
         taste.record(item.title, 6.0)
         dlProgressMap[item.id] = "0%"
-        if (currentTab == "community") applyCommunityView()
+        updateDownloadButtons(item)
         io.execute {
             try {
-                val f = community.downloadWithProgress(item, File(filesDir, "community")) { pct, nowMb, totalMb ->
+                val f = community.downloadWithProgress(item, File(filesDir, "community")) { pct, nowMb, _ ->
                     val lbl = if (pct >= 0) "$pct%" else String.format("%.1f MB", nowMb)
                     ui.post {
                         dlProgressMap[item.id] = lbl
-                        if (currentTab == "community" && totalMb >= 0.0) applyCommunityView()
+                        if (downloadingIds.contains(item.id)) {
+                            updateDownloadButtons(item)
+                        }
                     }
                 }
                 ui.post {
                     downloadingIds.remove(item.id)
                     dlProgressMap.remove(item.id)
                     if (selectedFile == null) selectedFile = f
-                    if (currentTab == "community") applyCommunityView()
+                    updateDownloadButtons(item)
                     Toast.makeText(this, "Saved \"${item.title}\" to Library", Toast.LENGTH_SHORT).show()
                 }
             } catch (e: Exception) {
                 ui.post {
                     downloadingIds.remove(item.id)
                     dlProgressMap.remove(item.id)
-                    if (currentTab == "community") applyCommunityView()
+                    updateDownloadButtons(item)
                     Toast.makeText(this, "Download failed: ${e.message}", Toast.LENGTH_SHORT).show()
                 }
             }
