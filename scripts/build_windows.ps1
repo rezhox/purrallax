@@ -55,11 +55,19 @@ $fxcCmd = "fxc /nologo /O3 /T vs_4_0 /E main /Vn g_vs_bc /Fh windows\vs_bc.h win
           "fxc /nologo /O3 /T ps_4_0 /E main /Vn g_ps_rgb_bc /Fh windows\ps_rgb_bc.h windows\shaders\rgb.ps.hlsl && " +
           "fxc /nologo /O3 /T ps_4_0 /E main /Vn g_ps_nv12_bc /Fh windows\ps_nv12_bc.h windows\shaders\nv12.ps.hlsl"
 
+# 3b) Shared pure C11 Rainmeter engine + vendored Lua 5.4.7 (1:1 shared with Linux!)
+$luaSrcs = (Get-ChildItem "widgets\lua\*.c" | Sort-Object Name | ForEach-Object { "`"$($_.FullName)`"" }) -join " "
+$rmLib = Join-Path $outDir "purr_rm.lib"
+$rmBuildDir = Join-Path $root "dist\rm_obj"
+New-Item -ItemType Directory -Force -Path $rmBuildDir | Out-Null
+$rmCompileCmd = "cl /nologo /O2 /std:c11 /W2 /utf-8 /c /I`"widgets`" /Fo:`"$rmBuildDir\\`" `"widgets\rainmeter_ini.c`" `"widgets\rm_lua.c`" $luaSrcs"
+$rmLibCmd = "lib /nologo /OUT:`"$rmLib`" `"$rmBuildDir\*.obj`""
+
 # 4) Headless Win32/D3D11/MF host
 $vcvars = Find-Vcvars64
 $hostArgs = "/nologo /O2 /W3 /utf-8 /c `"windows\purrallax_win.c`" /I`"$outDir`""
-$hostWidgArgs = "/nologo /O2 /W3 /EHsc /utf-8 /DPURR_WIDGETS_HOST /c `"ui\clay\win\purr_widgets_win.cpp`""
-$hostLinkArgs = "/nologo purrallax_win.obj purr_widgets_win.obj `"$lib`" " +
+$hostWidgArgs = "/nologo /O2 /W3 /EHsc /utf-8 /DPURR_WIDGETS_HOST /I`"widgets`" /c `"ui\clay\win\purr_widgets_win.cpp`""
+$hostLinkArgs = "/nologo purrallax_win.obj purr_widgets_win.obj `"$lib`" `"$rmLib`" " +
             "d3d11.lib dxgi.lib dxguid.lib mfplat.lib mfreadwrite.lib mfuuid.lib " +
             "d2d1.lib dwrite.lib windowscodecs.lib iphlpapi.lib ws2_32.lib " +
             "ole32.lib shell32.lib shlwapi.lib comdlg32.lib user32.lib dwmapi.lib " +
@@ -71,8 +79,8 @@ $hostLinkArgs = "/nologo purrallax_win.obj purr_widgets_win.obj `"$lib`" " +
 $studioCArgs = "/nologo /O2 /W3 /wd4244 /wd4305 /utf-8 /c /I`"ui\clay`" /I`"ui\clay\win`" " +
                "`"ui\clay\purr_clay_studio.c`" `"ui\clay\win\purr_sys_win.c`""
 $studioCppArgs = "/nologo /O2 /W3 /EHsc /utf-8 /c /I`"ui\clay`" /I`"ui\clay\win`" `"ui\clay\win\clay_win_backend.cpp`""
-$studioWidgArgs = "/nologo /O2 /W3 /EHsc /utf-8 /c /Fo:`"purr_widgets_prev.obj`" `"ui\clay\win\purr_widgets_win.cpp`""
-$studioLinkArgs = "/nologo purr_clay_studio.obj purr_sys_win.obj clay_win_backend.obj purr_widgets_prev.obj " +
+$studioWidgArgs = "/nologo /O2 /W3 /EHsc /utf-8 /I`"widgets`" /c /Fo:`"purr_widgets_prev.obj`" `"ui\clay\win\purr_widgets_win.cpp`""
+$studioLinkArgs = "/nologo purr_clay_studio.obj purr_sys_win.obj clay_win_backend.obj purr_widgets_prev.obj `"$rmLib`" " +
                   "d3d11.lib dxgi.lib d2d1.lib dwrite.lib windowscodecs.lib winhttp.lib bcrypt.lib iphlpapi.lib ws2_32.lib " +
                   "mfplat.lib mfreadwrite.lib mfuuid.lib ole32.lib shell32.lib shlwapi.lib " +
                   "comdlg32.lib user32.lib dwmapi.lib gdi32.lib advapi32.lib " +
@@ -80,13 +88,14 @@ $studioLinkArgs = "/nologo purr_clay_studio.obj purr_sys_win.obj clay_win_backen
 
 if ($vcvars) {
     Write-Host "Using MSVC: $vcvars"
-    cmd /c "`"$vcvars`" && $coreCmd && $tapCmd && $fxcCmd && cl $hostArgs && cl $hostWidgArgs && cl $hostLinkArgs && cl $studioCArgs && cl $studioCppArgs && cl $studioWidgArgs && cl $studioLinkArgs"
+    cmd /c "`"$vcvars`" && $coreCmd && $tapCmd && $fxcCmd && $rmCompileCmd && $rmLibCmd && cl $hostArgs && cl $hostWidgArgs && cl $hostLinkArgs && cl $studioCArgs && cl $studioCppArgs && cl $studioWidgArgs && cl $studioLinkArgs"
 } else {
     Write-Host "Using MSVC already initialized in this shell."
-    cmd /c "$coreCmd && $tapCmd && $fxcCmd && cl $hostArgs && cl $hostWidgArgs && cl $hostLinkArgs && cl $studioCArgs && cl $studioCppArgs && cl $studioWidgArgs && cl $studioLinkArgs"
+    cmd /c "$coreCmd && $tapCmd && $fxcCmd && $rmCompileCmd && $rmLibCmd && cl $hostArgs && cl $hostWidgArgs && cl $hostLinkArgs && cl $studioCArgs && cl $studioCppArgs && cl $studioWidgArgs && cl $studioLinkArgs"
 }
 if ($LASTEXITCODE -ne 0) { throw "Build failed with exit code $LASTEXITCODE" }
 Remove-Item "purrallax_core.obj", "purrallax_tap.obj", "purrallax_tap.exp", "purrallax_tap.lib", "purrallax_win.obj", "purr_widgets_win.obj", "purr_widgets_prev.obj", "purr_clay_studio.obj", "purr_sys_win.obj", "clay_win_backend.obj" -ErrorAction SilentlyContinue
+Remove-Item $rmBuildDir -Recurse -Force -ErrorAction SilentlyContinue
 if (-not (Test-Path $exe)) { throw "Host executable $exe was not produced." }
 if (-not (Test-Path $studioExe)) { throw "Studio executable $studioExe was not produced." }
 

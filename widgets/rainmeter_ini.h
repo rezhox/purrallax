@@ -386,7 +386,11 @@ void rm_decode_escapes(char *s, size_t sz);
 void rm_resolve_path(const char *base_dir, const char *rel, char *out, size_t out_sz);
 const RmMeasure *rm_find_measure(const RmSkin *skin, const char *name);
 RmMeter *rm_find_meter_mut(RmSkin *skin, const char *name);
+const RmStyle *rm_find_style_const(const RmSkin *skin, const char *name);
+const char *rm_find_style_kv(const RmSkin *skin, const char *style_name, const char *key);
 void rm_set_var(RmSkin *skin, const char *key, const char *val);
+void rm_set_meter_hidden(RmSkin *skin, const char *name, int hidden);
+void rm_set_group_hidden(RmSkin *skin, const char *group, int hidden);
 void rm_apply_str_case(char *s, int mode);
 int rm_compat_pct(const RmSkin *skin);
 

@@ -11,7 +11,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#define strcasecmp _stricmp
+#else
 #include <strings.h>
+#endif
 
 struct RmLuaCtx {
     lua_State *L;
@@ -383,4 +387,17 @@ int rm_lua_call_update(RmLuaCtx *ctx, double *out_num, char *out_str, size_t out
     }
     lua_pop(ctx->L, 1);
     return valid;
+}
+
+int rm_lua_call_func(RmLuaCtx *ctx, const char *call_expr) {
+    if (!ctx || !ctx->L || !call_expr || !call_expr[0]) return 0;
+    if (!ctx->initialized) rm_lua_call_init(ctx);
+    lua_sethook(ctx->L, limit_hook, LUA_MASKCOUNT, 200000);
+    if (luaL_dostring(ctx->L, call_expr) != LUA_OK) {
+        fprintf(stderr, "purrallax-widgets: lua CommandMeasure error (%s): %s\n",
+                call_expr, lua_tostring(ctx->L, -1));
+        lua_pop(ctx->L, 1);
+        return -1;
+    }
+    return 1;
 }

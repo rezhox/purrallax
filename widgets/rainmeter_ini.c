@@ -3,15 +3,63 @@
 #include "rainmeter_ini.h"
 
 #include <ctype.h>
-#include <glib.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 #include <sys/stat.h>
-#include <sys/statvfs.h>
 #include <time.h>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#define strcasecmp  _stricmp
+#define strncasecmp _strnicmp
+#define strtok_r    strtok_s
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+static char *purr_strcasestr_impl(const char *hay, const char *ndl) {
+    if (!hay || !ndl) return NULL;
+    size_t nl = strlen(ndl);
+    if (!nl) return (char *)hay;
+    for (const char *p = hay; *p; p++) {
+        if (_strnicmp(p, ndl, nl) == 0) return (char *)p;
+    }
+    return NULL;
+}
+#define strcasestr purr_strcasestr_impl
+#define localtime_r(t, out) localtime_s((out), (t))
+static FILE *rm_fopen_utf8(const char *path, const char *mode) {
+    wchar_t wp[1024], wm[16];
+    if (!path || !mode) return NULL;
+    if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wp, 1024) <= 0) return NULL;
+    if (MultiByteToWideChar(CP_UTF8, 0, mode, -1, wm, 16) <= 0) return NULL;
+    return _wfopen(wp, wm);
+}
+static int rm_stat_utf8(const char *path, struct stat *st) {
+    wchar_t wp[1024];
+    if (!path || !st) return -1;
+    if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wp, 1024) <= 0) return -1;
+    struct _stat64i32 s32;
+    if (_wstat64i32(wp, &s32) != 0) return -1;
+    memset(st, 0, sizeof(*st));
+    st->st_mode = s32.st_mode;
+    st->st_size = s32.st_size;
+    st->st_mtime = s32.st_mtime;
+    return 0;
+}
+#define rm_is_dir_mode(m) (((m) & _S_IFDIR) != 0)
+#else
+#include <glib.h>
+#include <strings.h>
+#include <sys/statvfs.h>
+#define rm_fopen_utf8 fopen
+#define rm_stat_utf8  stat
+#define rm_is_dir_mode(m) S_ISDIR(m)
+#endif
 
 static char *trim_ws(char *s) {
     while (*s && (unsigned char)*s <= ' ') s++;
@@ -142,7 +190,7 @@ static const char *get_var(const RmSkin *skin, const char *key) {
 
 // Convert UTF-8 or UTF-16LE/BE (common in Windows Rainmeter .ini files) to UTF-8.
 static char *read_file_utf8(const char *path, size_t *out_len) {
-    FILE *fp = fopen(path, "rb");
+    FILE *fp = rm_fopen_utf8(path, "rb");
     if (!fp) return NULL;
     fseek(fp, 0, SEEK_END);
     long sz = ftell(fp);
@@ -341,17 +389,20 @@ static void expr_ws(ExprCtx *c) {
     while (*c->p && (unsigned char)*c->p <= ' ') c->p++;
 }
 
+static double expr_ternary(ExprCtx *c);
+
 static double expr_primary(ExprCtx *c) {
     expr_ws(c);
     if (*c->p == '(') {
         c->p++;
-        double v = expr_add(c);
+        double v = expr_ternary(c);
         expr_ws(c);
         if (*c->p == ')') c->p++;
         return v;
     }
     if (*c->p == '-') { c->p++; return -expr_primary(c); }
     if (*c->p == '+') { c->p++; return expr_primary(c); }
+    if (*c->p == '!') { c->p++; return expr_primary(c) == 0.0 ? 1.0 : 0.0; }
     if (isdigit((unsigned char)*c->p) || *c->p == '.') {
         char *end = NULL;
         double v = strtod(c->p, &end);
@@ -419,6 +470,47 @@ static double expr_add(ExprCtx *c) {
     return v;
 }
 
+static double expr_cmp(ExprCtx *c) {
+    double v = expr_add(c);
+    for (;;) {
+        expr_ws(c);
+        if (c->p[0] == '>' && c->p[1] == '=') { c->p += 2; v = (v >= expr_add(c)) ? 1.0 : 0.0; }
+        else if (c->p[0] == '<' && c->p[1] == '=') { c->p += 2; v = (v <= expr_add(c)) ? 1.0 : 0.0; }
+        else if ((c->p[0] == '<' && c->p[1] == '>') || (c->p[0] == '!' && c->p[1] == '=')) { c->p += 2; v = (v != expr_add(c)) ? 1.0 : 0.0; }
+        else if (c->p[0] == '=' && c->p[1] == '=') { c->p += 2; v = (v == expr_add(c)) ? 1.0 : 0.0; }
+        else if (c->p[0] == '>') { c->p++; v = (v > expr_add(c)) ? 1.0 : 0.0; }
+        else if (c->p[0] == '<') { c->p++; v = (v < expr_add(c)) ? 1.0 : 0.0; }
+        else if (c->p[0] == '=') { c->p++; v = (v == expr_add(c)) ? 1.0 : 0.0; }
+        else break;
+    }
+    return v;
+}
+
+static double expr_logic(ExprCtx *c) {
+    double v = expr_cmp(c);
+    for (;;) {
+        expr_ws(c);
+        if (c->p[0] == '&' && c->p[1] == '&') { c->p += 2; double r = expr_cmp(c); v = (v != 0.0 && r != 0.0) ? 1.0 : 0.0; }
+        else if (c->p[0] == '|' && c->p[1] == '|') { c->p += 2; double r = expr_cmp(c); v = (v != 0.0 || r != 0.0) ? 1.0 : 0.0; }
+        else break;
+    }
+    return v;
+}
+
+static double expr_ternary(ExprCtx *c) {
+    double cond = expr_logic(c);
+    expr_ws(c);
+    if (*c->p == '?') {
+        c->p++;
+        double t = expr_ternary(c);
+        expr_ws(c);
+        double f = 0.0;
+        if (*c->p == ':') { c->p++; f = expr_ternary(c); }
+        return (cond != 0.0) ? t : f;
+    }
+    return cond;
+}
+
 void rm_expand_measures(const RmSkin *skin, const char *in, char *out, size_t out_sz) {
     if (!in || !out || out_sz == 0) return;
     size_t o = 0;
@@ -465,19 +557,18 @@ double rm_eval_expr(const char *expr, const RmSkin *skin) {
     if (skin) rm_expand_measures(skin, step1, expanded, sizeof(expanded));
     else copy_str(expanded, sizeof(expanded), step1);
     ExprCtx ctx = { .p = expanded, .skin = skin };
-    return expr_add(&ctx);
+    return expr_ternary(&ctx);
 }
 
 static void resolve_rel_path(const char *base_dir, const char *rel, char *out, size_t out_sz) {
     if (!rel || !*rel) { out[0] = '\0'; return; }
-    // Convert Windows backslashes safely
     char norm[RM_MAX_LONG];
     size_t n = 0;
     for (size_t i = 0; rel[i] && n + 1 < sizeof(norm); i++) {
         norm[n++] = (rel[i] == '\\') ? '/' : rel[i];
     }
     norm[n] = '\0';
-    if (norm[0] == '/') {
+    if (norm[0] == '/' || (isalpha((unsigned char)norm[0]) && norm[1] == ':')) {
         copy_str(out, out_sz, norm);
     } else {
         snprintf(out, out_sz, "%s/%s", base_dir, norm);
@@ -524,6 +615,7 @@ static void apply_substitutes(const RmMeasure *ms, char *text, size_t sz) {
         const char *t = ms->subs[i].to;
         if (!f[0]) continue;
         if (ms->regexp_sub) {
+#ifndef _WIN32
             // Convert Rainmeter \1..\9 backreferences to GLib GRegex syntax seamlessly
             GError *err = NULL;
             GRegex *re = g_regex_new(f, (GRegexCompileFlags)0, (GRegexMatchFlags)0, &err);
@@ -536,6 +628,7 @@ static void apply_substitutes(const RmMeasure *ms, char *text, size_t sz) {
                 g_regex_unref(re);
             }
             if (err) g_error_free(err);
+#endif
         } else {
             // Non-regex Rainmeter Substitute replaces all occurrences of `from` with `to`
             if (strcmp(cur, f) == 0) {
@@ -734,6 +827,7 @@ static void apply_kv(RmSkin *skin, const char *sec, const char *key, const char 
         else if (strcasecmp(val, "Loop") == 0) { ms->kind = RM_M_LOOP; ms->loop_start = 1; ms->loop_end = 100; ms->loop_step = 1; ms->loop_cur = 0; }
         else if (strcasecmp(val, "RecycleManager") == 0) ms->kind = RM_M_RECYCLE;
         else if (strcasecmp(val, "SysInfo") == 0) ms->kind = RM_M_SYSINFO;
+        else if (strcasecmp(val, "NowPlaying") == 0) ms->kind = RM_M_MEDIA;
         else if (strcasecmp(val, "Script") == 0) ms->kind = RM_M_SCRIPT;
         else if (strcasecmp(val, "Plugin") == 0) ms->kind = RM_M_UNSUPPORTED;
         else {
@@ -796,7 +890,8 @@ static void apply_kv(RmSkin *skin, const char *sec, const char *key, const char 
         else if (strcasecmp(key, "IfFalseAction") == 0) copy_str(ms->if_false_action, sizeof(ms->if_false_action), val);
         else if (strcasecmp(key, "Plugin") == 0) {
             copy_str(ms->raw_plugin, sizeof(ms->raw_plugin), val);
-            if (strcasecmp(val, "WebNowPlaying") == 0 || strcasecmp(val, "NowPlaying") == 0) {
+            if (strcasecmp(val, "WebNowPlaying") == 0 || strcasecmp(val, "NowPlaying") == 0 ||
+                strcasecmp(val, "SpotifyPlugin") == 0 || strcasecmp(val, "GPMDPPlugin") == 0) {
                 ms->kind = RM_M_MEDIA;
             } else if (strcasecmp(val, "AudioLevel") == 0) {
                 ms->kind = RM_M_AUDIO;
@@ -830,8 +925,9 @@ static void apply_kv(RmSkin *skin, const char *sec, const char *key, const char 
                 snprintf(note, sizeof(note), "Plugin=%s", val);
                 add_unsupported(skin, note);
             }
-        } else if (strcasecmp(key, "PlayerType") == 0) {
-            copy_str(ms->media_type, sizeof(ms->media_type), val);
+        } else if (strcasecmp(key, "PlayerType") == 0 || strcasecmp(key, "Type") == 0) {
+            if (ms->kind == RM_M_MEDIA) copy_str(ms->media_type, sizeof(ms->media_type), val);
+            else copy_str(ms->audio_type, sizeof(ms->audio_type), val);
         } else if (strcasecmp(key, "Substitute") == 0) {
             parse_substitutes(ms, val);
         } else if (strcasecmp(key, "RegExpSubstitute") == 0) {
@@ -1031,30 +1127,35 @@ static void apply_meter_kv(RmSkin *skin, RmMeter *mt, const char *key, const cha
 int rm_load_skin(const char *ini_path, int screen_w, int screen_h, RmSkin *out) {
     if (!ini_path || !out) return -1;
     struct stat st;
-    if (stat(ini_path, &st) != 0) return -1;
+    if (rm_stat_utf8(ini_path, &st) != 0) return -1;
 
     memset(out, 0, sizeof(*out));
-    copy_str(out->skin_path, sizeof(out->skin_path), ini_path);
+    /* Normalize separators to '/' internally so both Windows & Linux paths work identically */
+    size_t pn = 0;
+    for (size_t i = 0; ini_path[i] && pn + 1 < sizeof(out->skin_path); i++)
+        out->skin_path[pn++] = (ini_path[i] == '\\') ? '/' : ini_path[i];
+    out->skin_path[pn] = '\0';
     out->mtime = st.st_mtime;
     out->update_ms = 1000;
 
     // Derive skin directory
-    const char *slash = strrchr(ini_path, '/');
+    const char *slash = strrchr(out->skin_path, '/');
     if (slash) {
-        size_t dn = (size_t)(slash - ini_path);
+        size_t dn = (size_t)(slash - out->skin_path);
         if (dn >= sizeof(out->skin_dir)) dn = sizeof(out->skin_dir) - 1;
-        memcpy(out->skin_dir, ini_path, dn);
+        memcpy(out->skin_dir, out->skin_path, dn);
         out->skin_dir[dn] = '\0';
         copy_str(out->meta_name, sizeof(out->meta_name), slash + 1);
     } else {
         copy_str(out->skin_dir, sizeof(out->skin_dir), ".");
-        copy_str(out->meta_name, sizeof(out->meta_name), ini_path);
+        copy_str(out->meta_name, sizeof(out->meta_name), out->skin_path);
     }
 
     // Built-in Rainmeter variables (including #@# -> nearest @Resources/ folder)
     char buf[RM_MAX_LONG];
     set_var(out, "CURRENTPATH", out->skin_dir);
-    set_var(out, "CURRENTFILE", ini_path);
+    set_var(out, "CURRENTFILE", out->skin_path);
+    set_var(out, "MPMode", "NowPlaying");
     {
         char probe[RM_MAX_LONG];
         copy_str(probe, sizeof(probe), out->skin_dir);
@@ -1062,7 +1163,7 @@ int rm_load_skin(const char *ini_path, int screen_w, int screen_h, RmSkin *out) 
             char cand[RM_MAX_LONG];
             struct stat rst;
             snprintf(cand, sizeof(cand), "%s/@Resources", probe);
-            if (stat(cand, &rst) == 0 && S_ISDIR(rst.st_mode)) {
+            if (rm_stat_utf8(cand, &rst) == 0 && rm_is_dir_mode(rst.st_mode)) {
                 snprintf(buf, sizeof(buf), "%s/", cand);
                 set_var(out, "@", buf);
                 snprintf(buf, sizeof(buf), "%s/", probe);
@@ -1081,7 +1182,7 @@ int rm_load_skin(const char *ini_path, int screen_w, int screen_h, RmSkin *out) 
     set_var(out, "SCREENAREAHEIGHT", buf);
     set_var(out, "WORKAREAHEIGHT", buf);
 
-    parse_ini_file(out, ini_path, screen_w, screen_h, 0);
+    parse_ini_file(out, out->skin_path, screen_w, screen_h, 0);
 
     // Strip .ini suffix if Metadata Name wasn't supplied
     char *dot = strrchr(out->meta_name, '.');
@@ -1095,6 +1196,40 @@ const RmMeasure *rm_find_measure(const RmSkin *skin, const char *name) {
 
 RmMeter *rm_find_meter_mut(RmSkin *skin, const char *name) {
     return skin && name ? find_meter(skin, name) : NULL;
+}
+
+const RmStyle *rm_find_style_const(const RmSkin *skin, const char *name) {
+    if (!skin || !name) return NULL;
+    for (int i = 0; i < skin->num_styles; i++) {
+        if (strcasecmp(skin->styles[i].name, name) == 0) return &skin->styles[i];
+    }
+    return NULL;
+}
+
+const char *rm_find_style_kv(const RmSkin *skin, const char *style_name, const char *key) {
+    const RmStyle *st = rm_find_style_const(skin, style_name);
+    if (!st || !key) return NULL;
+    for (int i = 0; i < st->num_kvs; i++) {
+        if (strcasecmp(st->kvs[i].key, key) == 0) return st->kvs[i].val;
+    }
+    return NULL;
+}
+
+void rm_set_meter_hidden(RmSkin *skin, const char *name, int hidden) {
+    RmMeter *mt = rm_find_meter_mut(skin, name);
+    if (!mt) return;
+    if (hidden < 0) mt->hidden = !mt->hidden;
+    else mt->hidden = hidden ? 1 : 0;
+}
+
+void rm_set_group_hidden(RmSkin *skin, const char *group, int hidden) {
+    if (!skin || !group || !group[0]) return;
+    for (int i = 0; i < skin->num_meters; i++) {
+        if (skin->meters[i].group[0] && strcasestr(skin->meters[i].group, group)) {
+            if (hidden < 0) skin->meters[i].hidden = !skin->meters[i].hidden;
+            else skin->meters[i].hidden = hidden ? 1 : 0;
+        }
+    }
 }
 
 int rm_compat_pct(const RmSkin *skin) {
@@ -1169,6 +1304,23 @@ void rm_update_skin(RmSkin *skin, const RmMetrics *metrics, int screen_w, int sc
                 break;
             }
             case RM_M_DISK: {
+#ifdef _WIN32
+                wchar_t wd[64] = L"C:\\";
+                if (m->drive[0] && isalpha((unsigned char)m->drive[0])) {
+                    wd[0] = (wchar_t)m->drive[0];
+                    wd[1] = L':'; wd[2] = L'\\'; wd[3] = L'\0';
+                }
+                ULARGE_INTEGER avail_b = {0}, total_b = {0}, free_b = {0};
+                if (GetDiskFreeSpaceExW(wd, &avail_b, &total_b, &free_b) && total_b.QuadPart > 0) {
+                    double total = (double)total_b.QuadPart;
+                    double avail = (double)avail_b.QuadPart;
+                    double val = m->total ? total : (m->invert ? (total - avail) : avail);
+                    m->num_val = val;
+                    m->min_val = 0.0;
+                    m->max_val = total;
+                    rm_format_bytes(val, 1, m->text_val, sizeof(m->text_val));
+                }
+#else
                 const char *mp = (m->drive[0] == '/') ? m->drive : "/";
                 struct statvfs sv;
                 if (statvfs(mp, &sv) == 0 && sv.f_blocks > 0) {
@@ -1180,6 +1332,7 @@ void rm_update_skin(RmSkin *skin, const RmMetrics *metrics, int screen_w, int sc
                     m->max_val = total;
                     rm_format_bytes(val, 1, m->text_val, sizeof(m->text_val));
                 }
+#endif
                 break;
             }
             case RM_M_UPTIME: {
@@ -1240,15 +1393,15 @@ void rm_update_skin(RmSkin *skin, const RmMetrics *metrics, int screen_w, int sc
                 break;
             case RM_M_MEDIA: {
                 const char *pt = m->media_type[0] ? m->media_type : "Title";
-                if (strcasecmp(pt, "Artist") == 0) {
+                if (strcasecmp(pt, "Artist") == 0 || strcasecmp(pt, "ArtistName") == 0) {
                     copy_str(m->text_val, sizeof(m->text_val),
                              metrics->has_media && metrics->media_artist[0] ? metrics->media_artist : "—");
-                } else if (strcasecmp(pt, "Album") == 0) {
+                } else if (strcasecmp(pt, "Album") == 0 || strcasecmp(pt, "AlbumName") == 0) {
                     copy_str(m->text_val, sizeof(m->text_val), metrics->media_album);
                 } else if (strcasecmp(pt, "Status") == 0) {
                     copy_str(m->text_val, sizeof(m->text_val),
                              metrics->has_media ? metrics->media_status : "Stopped");
-                } else if (strcasecmp(pt, "State") == 0) {
+                } else if (strcasecmp(pt, "State") == 0 || strcasecmp(pt, "Playing") == 0) {
                     int st_code = 0;
                     if (metrics->has_media) {
                         if (strcasecmp(metrics->media_status, "Playing") == 0) st_code = 1;
@@ -1265,7 +1418,7 @@ void rm_update_skin(RmSkin *skin, const RmMetrics *metrics, int screen_w, int sc
                     long s = (long)floor(fmax(0.0, metrics->media_pos_sec));
                     snprintf(m->text_val, sizeof(m->text_val), "%ld:%02ld", s / 60, s % 60);
                     m->num_val = (double)s;
-                } else if (strcasecmp(pt, "Duration") == 0) {
+                } else if (strcasecmp(pt, "Duration") == 0 || strcasecmp(pt, "Length") == 0) {
                     long s = (long)floor(fmax(0.0, metrics->media_len_sec));
                     snprintf(m->text_val, sizeof(m->text_val), "%ld:%02ld", s / 60, s % 60);
                     m->num_val = (double)s;

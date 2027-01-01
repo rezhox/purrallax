@@ -133,6 +133,7 @@ typedef struct { const char *name; const char *pattern; } SDL_DialogFileFilter;
 #define SDLK_BACKSPACE 8
 #define SDLK_RETURN    13
 #define SDLK_KP_ENTER  13
+#define SDLK_DELETE    127
 
 enum {
     SDL_EVENT_QUIT = 1,

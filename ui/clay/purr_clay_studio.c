@@ -3548,6 +3548,20 @@ int main(int argc, char **argv) {
                         start_disc_fetch(false);
                         dirty = true;
                     }
+                } else if (ev.type == SDL_EVENT_KEY_DOWN && ev.key.key == SDLK_DELETE &&
+                           !g_st.search_focused && !g_st.w_search_focused &&
+                           g_st.tab == 2 && g_st.w_tab == 0 &&
+                           g_st.w_sel >= 0 && g_st.w_sel < (int)g_st.w_rows->len) {
+                    PurrWidgetRow *wr = (PurrWidgetRow *)g_st.w_rows->pdata[g_st.w_sel];
+                    if (wr->is_user) {
+                        g_st.confirm_remove_widget = true;
+                    } else if (wr->enabled) {
+                        wr->enabled = false;
+                        purr_widgets_save(g_st.w_rows, g_st.w_edit);
+                        purr_widgets_sync_daemon(g_st.w_rows, g_st.w_edit);
+                        set_toast("Widget removed from desktop");
+                    }
+                    dirty = true;
                 } else if (ev.type == SDL_EVENT_WINDOW_RESIZED) {
                     g_st.win_w = ev.window.data1; g_st.win_h = ev.window.data2;
 #ifndef _WIN32

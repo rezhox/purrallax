@@ -24,10 +24,16 @@
 #include <windows.media.control.h>
 #include <windows.storage.h>
 #include <windows.system.userprofile.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
+#include <shellapi.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
 #include <netioapi.h>
+
+#include "rainmeter_ini.h"
+#include "rm_lua.h"
 
 #include <algorithm>
 #include <cmath>
@@ -112,8 +118,30 @@ struct SkinFonts {
 
 struct ClickZone {
     float x = 0, y = 0, w = 0, h = 0;
-    int action = 0; /* 1=prev, 2=playpause, 3=next, 4=play, 5=pause, 6=seek */
+    int action = 0; /* 1=prev, 2=playpause, 3=next, 4=play, 5=pause, 6=seek, 7=bang */
+    std::string meter_name;
+    std::string raw_action;
+    std::string down_action;
+    std::string up_action;
+    std::string drag_action;
+    std::string scroll_up;
+    std::string scroll_down;
 };
+
+struct HoverZone {
+    float x = 0, y = 0, w = 0, h = 0;
+    std::string id;
+    std::string over_action;
+    std::string leave_action;
+};
+
+struct ContextMenuItem {
+    std::string title;
+    std::string action;
+};
+
+struct MeterRect { float x = 0, y = 0, w = 0, h = 0; };
+struct MVal { double num = 0.0; double pct = 0.0; std::string text; };
 
 struct ParsedSkin {
     int update_ms = 1000;
@@ -125,18 +153,57 @@ struct ParsedSkin {
     bool uses_net = false;
     bool uses_sys = false;
     bool uses_media = false;
+    bool uses_audio = false;
     bool uses_time = false;
     bool uses_sec = false;
     std::string res_dir;
     std::string ini_dir;
+    std::string skin_scroll_up;
+    std::string skin_scroll_down;
+    std::string on_refresh_action;
     std::shared_ptr<SkinFonts> fonts;
     std::map<std::string, std::string> vars;
     std::vector<IniSection> sections;
     std::map<std::string, std::vector<double>> history;
     std::vector<ClickZone> click_zones;
+    std::vector<HoverZone> hover_zones;
+    std::vector<ContextMenuItem> context_items;
+    std::map<std::string, bool> disabled_measures;
+    std::map<std::string, MeterRect> last_rects;
+    std::map<std::string, MVal> last_vals;
 
     std::string subst(std::string s) const {
-        for (int pass = 0; pass < 3; pass++) {
+        for (int pass = 0; pass < 4; pass++) {
+            bool changed = false;
+            /* Resolve [#VarName] bracket variable refs (e.g. Mond Clock's ([#Scale]+0.01)) */
+            size_t bp = 0;
+            while ((bp = s.find("[#", bp)) != std::string::npos) {
+                size_t bq = s.find(']', bp + 2);
+                if (bq == std::string::npos) break;
+                std::string k = lower_s(s.substr(bp + 2, bq - bp - 2));
+                auto it = vars.find(k);
+                if (it != vars.end()) {
+                    s.replace(bp, bq - bp + 1, it->second);
+                    bp += it->second.size();
+                    changed = true;
+                } else {
+                    bp = bq + 1;
+                }
+            }
+            size_t sp = 0;
+            while ((sp = s.find("#*", sp)) != std::string::npos) {
+                size_t sq = s.find("*#", sp + 2);
+                if (sq == std::string::npos) break;
+                std::string k = lower_s(s.substr(sp + 2, sq - sp - 2));
+                auto it = vars.find(k);
+                if (it != vars.end()) {
+                    s.replace(sp, sq - sp + 2, it->second);
+                    sp += it->second.size();
+                    changed = true;
+                } else {
+                    sp = sq + 2;
+                }
+            }
             size_t p = 0;
             while ((p = s.find('#', p)) != std::string::npos) {
                 size_t q = s.find('#', p + 1);
@@ -146,23 +213,77 @@ struct ParsedSkin {
                 if (it != vars.end()) {
                     s.replace(p, q - p + 1, it->second);
                     p += it->second.size();
+                    changed = true;
                 } else {
                     p = q + 1;
                 }
             }
+            if (!changed) break;
         }
         return s;
     }
 };
 
-/* Tiny safe arithmetic evaluator for Rainmeter expressions like (14*#Scale#), (340*#Scale#) */
+/* Arithmetic + comparison + ternary + Rainmeter math function evaluator:
+ * (14*#Scale#), (#ShowProgressBar# = 1), (Round((Clamp(0.5, 0, 1)*2), 2)) */
 struct ExprParser {
     const char *p = nullptr;
+    void skip_ws() { while (*p == ' ' || *p == '\t') p++; }
+    double parse_func(const std::string &fn) {
+        skip_ws();
+        if (*p != '(') return 0.0;
+        p++;
+        double a[4] = { 0, 0, 0, 0 };
+        int n = 0;
+        skip_ws();
+        if (*p != ')') {
+            while (n < 4) {
+                a[n++] = parse_ternary();
+                skip_ws();
+                if (*p == ',') { p++; continue; }
+                break;
+            }
+        }
+        skip_ws();
+        if (*p == ')') p++;
+        if (fn == "clamp") {
+            double lo = (n >= 2) ? a[1] : 0.0, hi = (n >= 3) ? a[2] : 1.0;
+            return a[0] < lo ? lo : (a[0] > hi ? hi : a[0]);
+        }
+        if (fn == "round") {
+            int dec = (n >= 2) ? clamp_v((int)a[1], 0, 8) : 0;
+            double mul = pow(10.0, (double)dec);
+            return floor(a[0] * mul + (a[0] >= 0.0 ? 0.5 : -0.5)) / mul;
+        }
+        if (fn == "floor") return floor(a[0]);
+        if (fn == "ceil")  return ceil(a[0]);
+        if (fn == "trunc" || fn == "int") return trunc(a[0]);
+        if (fn == "abs")   return fabs(a[0]);
+        if (fn == "sqrt")  return a[0] >= 0.0 ? sqrt(a[0]) : 0.0;
+        if (fn == "pow")   return (n >= 2) ? pow(a[0], a[1]) : a[0];
+        if (fn == "min")   return (n >= 2) ? std::min(a[0], a[1]) : a[0];
+        if (fn == "max")   return (n >= 2) ? std::max(a[0], a[1]) : a[0];
+        if (fn == "mod")   return (n >= 2 && a[1] != 0.0) ? fmod(a[0], a[1]) : 0.0;
+        if (fn == "sin")   return sin(a[0]);
+        if (fn == "cos")   return cos(a[0]);
+        if (fn == "tan")   return tan(a[0]);
+        return (n >= 1) ? a[0] : 0.0;
+    }
     double parse_num() {
-        while (*p == ' ' || *p == '\t') p++;
-        if (*p == '(') { p++; double v = parse_add(); while (*p == ' ' || *p == '\t') p++; if (*p == ')') p++; return v; }
+        skip_ws();
+        if (*p == '(') { p++; double v = parse_ternary(); skip_ws(); if (*p == ')') p++; return v; }
         if (*p == '-') { p++; return -parse_num(); }
         if (*p == '+') { p++; return parse_num(); }
+        if (*p == '!') { p++; return parse_num() == 0.0 ? 1.0 : 0.0; }
+        if (isalpha((unsigned char)*p)) {
+            const char *st = p;
+            while (isalnum((unsigned char)*p) || *p == '_') p++;
+            std::string fn = lower_s(std::string(st, (size_t)(p - st)));
+            skip_ws();
+            if (*p == '(') return parse_func(fn);
+            if (fn == "pi") return 3.141592653589793;
+            return 0.0;
+        }
         char *end = nullptr;
         double v = strtod(p, &end);
         if (end == p) return 0.0;
@@ -172,9 +293,10 @@ struct ExprParser {
     double parse_mul() {
         double v = parse_num();
         for (;;) {
-            while (*p == ' ' || *p == '\t') p++;
+            skip_ws();
             if (*p == '*') { p++; v *= parse_num(); }
             else if (*p == '/') { p++; double d = parse_num(); if (d != 0.0) v /= d; }
+            else if (*p == '%') { p++; double d = parse_num(); if (d != 0.0) v = fmod(v, d); }
             else break;
         }
         return v;
@@ -182,20 +304,64 @@ struct ExprParser {
     double parse_add() {
         double v = parse_mul();
         for (;;) {
-            while (*p == ' ' || *p == '\t') p++;
+            skip_ws();
             if (*p == '+') { p++; v += parse_mul(); }
             else if (*p == '-') { p++; v -= parse_mul(); }
             else break;
         }
         return v;
     }
+    double parse_cmp() {
+        double v = parse_add();
+        for (;;) {
+            skip_ws();
+            if (p[0] == '>' && p[1] == '=') { p += 2; v = (v >= parse_add()) ? 1.0 : 0.0; }
+            else if (p[0] == '<' && p[1] == '=') { p += 2; v = (v <= parse_add()) ? 1.0 : 0.0; }
+            else if ((p[0] == '<' && p[1] == '>') || (p[0] == '!' && p[1] == '=')) { p += 2; v = (v != parse_add()) ? 1.0 : 0.0; }
+            else if (p[0] == '=' && p[1] == '=') { p += 2; v = (v == parse_add()) ? 1.0 : 0.0; }
+            else if (p[0] == '>') { p++; v = (v > parse_add()) ? 1.0 : 0.0; }
+            else if (p[0] == '<') { p++; v = (v < parse_add()) ? 1.0 : 0.0; }
+            else if (p[0] == '=') { p++; v = (v == parse_add()) ? 1.0 : 0.0; }
+            else break;
+        }
+        return v;
+    }
+    double parse_logic() {
+        double v = parse_cmp();
+        for (;;) {
+            skip_ws();
+            if (p[0] == '&' && p[1] == '&') { p += 2; double r = parse_cmp(); v = (v != 0.0 && r != 0.0) ? 1.0 : 0.0; }
+            else if (p[0] == '|' && p[1] == '|') { p += 2; double r = parse_cmp(); v = (v != 0.0 || r != 0.0) ? 1.0 : 0.0; }
+            else break;
+        }
+        return v;
+    }
+    double parse_ternary() {
+        double c = parse_logic();
+        skip_ws();
+        if (*p == '?') {
+            p++;
+            double t = parse_ternary();
+            skip_ws();
+            double f = 0.0;
+            if (*p == ':') { p++; f = parse_ternary(); }
+            return (c != 0.0) ? t : f;
+        }
+        return c;
+    }
 };
 
 static double eval_expr(const std::string &s, double fb = 0.0) {
     if (s.empty()) return fb;
     ExprParser ep; ep.p = s.c_str();
-    double v = ep.parse_add();
+    double v = ep.parse_ternary();
     return std::isfinite(v) ? v : fb;
+}
+
+static std::string strip_outer_quotes(const std::string &s) {
+    if (s.size() >= 2 && s.front() == '"' && s.back() == '"')
+        return s.substr(1, s.size() - 2);
+    return s;
 }
 
 static std::string upper_s(std::string s) {
@@ -219,24 +385,124 @@ static std::string find_resources_dir(const std::string &ini_path) {
     return dir_of(ini_path) + "\\";
 }
 
-static void load_inc_vars(const std::string &inc_path, std::map<std::string, std::string> &vars) {
-    FILE *f = _wfopen(u8w(inc_path).c_str(), L"rb");
-    if (!f) return;
-    char line[1024];
-    bool in_vars = false;
-    while (fgets(line, sizeof(line), f)) {
-        std::string s = trim(line);
+/* Read any Rainmeter .ini/.inc file (UTF-8, UTF-8 BOM, UTF-16LE, or ANSI) into UTF-8 lines. */
+static bool read_ini_lines_utf8(const std::string &path, std::vector<std::string> &lines) {
+    FILE *f = _wfopen(u8w(path).c_str(), L"rb");
+    if (!f) return false;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz <= 0 || sz > 4 * 1024 * 1024) { fclose(f); return sz == 0; }
+    std::vector<unsigned char> raw((size_t)sz);
+    size_t rd = fread(raw.data(), 1, (size_t)sz, f);
+    fclose(f);
+    std::string text;
+    if (rd >= 2 && raw[0] == 0xFF && raw[1] == 0xFE) {
+        int wlen = (int)((rd - 2) / 2);
+        const wchar_t *ws = reinterpret_cast<const wchar_t *>(raw.data() + 2);
+        int n = WideCharToMultiByte(CP_UTF8, 0, ws, wlen, nullptr, 0, nullptr, nullptr);
+        if (n > 0) {
+            text.resize((size_t)n);
+            WideCharToMultiByte(CP_UTF8, 0, ws, wlen, &text[0], n, nullptr, nullptr);
+        }
+    } else if (rd >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF) {
+        text.assign(reinterpret_cast<const char *>(raw.data() + 3), rd - 3);
+    } else {
+        text.assign(reinterpret_cast<const char *>(raw.data()), rd);
+    }
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t nl = text.find('\n', pos);
+        if (nl == std::string::npos) nl = text.size();
+        std::string ln = text.substr(pos, nl - pos);
+        if (!ln.empty() && ln.back() == '\r') ln.pop_back();
+        lines.push_back(ln);
+        pos = nl + 1;
+    }
+    return true;
+}
+
+static IniSection *find_or_add_section(ParsedSkin &out, const std::string &name) {
+    std::string ln = lower_s(name);
+    for (auto &s : out.sections) {
+        if (lower_s(s.name) == ln) return &s;
+    }
+    IniSection sec;
+    sec.name = name;
+    out.sections.push_back(sec);
+    return &out.sections.back();
+}
+
+static void parse_ini_file_recursive(const std::string &path, ParsedSkin &out,
+                                     std::vector<std::string> &visited, int depth) {
+    if (depth > 6 || path.empty()) return;
+    std::string lp = lower_s(path);
+    for (const auto &v : visited) if (v == lp) return;
+    visited.push_back(lp);
+
+    std::vector<std::string> lines;
+    if (!read_ini_lines_utf8(path, lines)) return;
+
+    IniSection *cur = nullptr;
+    std::string cur_name;
+    for (const auto &raw_ln : lines) {
+        std::string s = trim(raw_ln);
         if (s.empty() || s[0] == ';') continue;
         if (s.front() == '[' && s.back() == ']') {
-            in_vars = (lower_s(trim(s.substr(1, s.size() - 2))) == "variables");
+            cur_name = trim(s.substr(1, s.size() - 2));
+            cur = find_or_add_section(out, cur_name);
             continue;
         }
-        if (!in_vars) continue;
         size_t eq = s.find('=');
         if (eq == std::string::npos) continue;
-        vars[lower_s(trim(s.substr(0, eq)))] = trim(s.substr(eq + 1));
+        std::string k = lower_s(trim(s.substr(0, eq)));
+        std::string v = trim(s.substr(eq + 1));
+        if (k.rfind("@include", 0) == 0) {
+            /* Expand IN-PLACE so Z-order matches Rainmeter exactly (e.g. MeterSettingsMenu.inc
+             * background panel draws BEHIND subsequent settings controls!). */
+            std::string ip = out.subst(v);
+            if (!ip.empty()) {
+                for (char &c : ip) if (c == '/') c = '\\';
+                if (ip.find(':') == std::string::npos && ip[0] != '\\') {
+                    ip = dir_of(path) + "\\" + ip;
+                }
+                parse_ini_file_recursive(ip, out, visited, depth + 1);
+                cur = cur_name.empty() ? nullptr : find_or_add_section(out, cur_name);
+            }
+            continue;
+        }
+        if (!cur) continue;
+        cur->kv[k] = v;
+        std::string cn = lower_s(cur->name);
+        if (cn == "variables") {
+            out.vars[k] = v;
+        } else if (cn == "rainmeter" && k == "update") {
+            out.update_ms = std::max(250, atoi(v.c_str()));
+        }
     }
-    fclose(f);
+}
+
+static void apply_meter_styles(ParsedSkin &out) {
+    /* Merge MeterStyle=StyleA | StyleB keys into each meter (meter's own keys win!). */
+    for (auto &sec : out.sections) {
+        std::string ms = out.subst(sec.get("MeterStyle"));
+        if (ms.empty()) continue;
+        size_t pos = 0;
+        while (pos < ms.size()) {
+            size_t bar = ms.find('|', pos);
+            std::string sname = lower_s(trim(bar == std::string::npos ? ms.substr(pos) : ms.substr(pos, bar - pos)));
+            pos = (bar == std::string::npos) ? ms.size() : bar + 1;
+            if (sname.empty()) continue;
+            for (const auto &cand : out.sections) {
+                if (lower_s(cand.name) != sname) continue;
+                for (const auto &kv : cand.kv) {
+                    if (sec.kv.find(kv.first) == sec.kv.end())
+                        sec.kv[kv.first] = kv.second;
+                }
+                break;
+            }
+        }
+    }
 }
 
 static bool load_ini_skin(const char *path, ParsedSkin &out) {
@@ -245,86 +511,43 @@ static bool load_ini_skin(const char *path, ParsedSkin &out) {
     out.res_dir = res_dir;
     out.ini_dir = dir_of(path);
     out.vars["@"] = res_dir;
-
-    FILE *f = _wfopen(u8w(path).c_str(), L"rb");
-    if (!f) return false;
-    char line[1024];
-    IniSection *cur = nullptr;
-    while (fgets(line, sizeof(line), f)) {
-        std::string s = trim(line);
-        if (s.empty() || s[0] == ';') continue;
-        if (s.front() == '[' && s.back() == ']') {
-            IniSection sec;
-            sec.name = trim(s.substr(1, s.size() - 2));
-            out.sections.push_back(sec);
-            cur = &out.sections.back();
-            continue;
-        }
-        if (!cur) continue;
-        size_t eq = s.find('=');
-        if (eq == std::string::npos) continue;
-        std::string k = lower_s(trim(s.substr(0, eq)));
-        std::string v = trim(s.substr(eq + 1));
-        cur->kv[k] = v;
-        if (lower_s(cur->name) == "variables") {
-            if (k.rfind("@include", 0) == 0) {
-                std::string ip = out.subst(v);
-                load_inc_vars(ip, out.vars);
-            } else {
-                out.vars[k] = v;
-            }
-        } else if (lower_s(cur->name) == "rainmeter" && k == "update") {
-            out.update_ms = std::max(250, atoi(v.c_str()));
-        }
+    out.vars["crlf"] = "\n";
+    out.vars["currentpath"] = out.ini_dir + "\\";
+    std::string root_cfg_path = (res_dir.size() > 11 && lower_s(res_dir.substr(res_dir.size() - 11)) == "@resources\\")
+        ? res_dir.substr(0, res_dir.size() - 11) : (out.ini_dir + "\\");
+    out.vars["rootconfigpath"] = root_cfg_path;
+    {
+        std::string rp = root_cfg_path;
+        while (!rp.empty() && (rp.back() == '\\' || rp.back() == '/')) rp.pop_back();
+        size_t sl = rp.find_last_of("\\/");
+        out.vars["rootconfig"] = (sl != std::string::npos) ? rp.substr(sl + 1) : rp;
     }
-    fclose(f);
+    char swb[32], shb[32];
+    snprintf(swb, sizeof(swb), "%d", GetSystemMetrics(SM_CXSCREEN));
+    snprintf(shb, sizeof(shb), "%d", GetSystemMetrics(SM_CYSCREEN));
+    out.vars["screenareawidth"] = swb;
+    out.vars["screenareaheight"] = shb;
+    out.vars["workareawidth"] = swb;
+    out.vars["workareaheight"] = shb;
 
-    /* Infer skin canvas size from Shape Rectangle or Meter bounds (handles X=r, Y=r, Center align, exprs!) */
-    float mw = 160.0f, mh = 60.0f;
-    float prev_x = 0.0f, prev_y = 0.0f;
-    bool has_shape = false;
-    for (const auto &sec : out.sections) {
-        std::string meter = lower_s(sec.get("Meter"));
-        if (meter.empty()) continue;
-        if (atoi(out.subst(sec.get("Hidden", "0")).c_str()) != 0) continue;
-        if (meter == "shape") {
-            std::string sh = out.subst(sec.get("Shape"));
-            size_t rp = lower_s(sh).find("rectangle ");
-            if (rp != std::string::npos) {
-                float rx = 0, ry = 0, rw = 0, rh = 0, rr = 0;
-                if (sscanf(sh.c_str() + rp + 10, "%f,%f,%f,%f,%f", &rx, &ry, &rw, &rh, &rr) >= 4) {
-                    mw = std::max(mw, rx + rw);
-                    mh = std::max(mh, ry + rh);
-                    has_shape = true;
-                }
-            }
-        } else {
-            std::string xs = lower_s(trim(out.subst(sec.get("X", "0"))));
-            std::string ys = lower_s(trim(out.subst(sec.get("Y", "0"))));
-            float x = (xs == "r") ? prev_x : (float)eval_expr(xs, 0.0);
-            float y = (ys == "r") ? prev_y : (float)eval_expr(ys, 0.0);
-            prev_x = x; prev_y = y;
-            float w = (float)eval_expr(out.subst(sec.get("W", "0")), 0.0);
-            float h = (float)eval_expr(out.subst(sec.get("H", "0")), 0.0);
-            float fsz = (float)eval_expr(out.subst(sec.get("FontSize", "12")), 12.0) * 1.25f;
-            if (!has_shape && meter == "string") {
-                std::string align = lower_s(sec.get("StringAlign"));
-                if (align == "center") mw = std::max(mw, x * 2.0f);
-                else mw = std::max(mw, x + std::max(w, 120.0f));
-                mh = std::max(mh, y + std::max(h, fsz * 1.8f));
-            } else {
-                mw = std::max(mw, x + w);
-                mh = std::max(mh, y + h);
-            }
-        }
-    }
-    out.w = std::max(120.0f, std::min(1000.0f, mw));
-    out.h = std::max(44.0f, std::min(700.0f, mh));
+    /* Set common Rainmeter fallback variables BEFORE expanding @include paths */
+    if (!out.vars.count("mpmode")) out.vars["mpmode"] = "NowPlaying";
+
+    std::vector<std::string> visited;
+    parse_ini_file_recursive(path, out, visited, 0);
+    apply_meter_styles(out);
+
+    /* Infer initial canvas size (compute_tight_bounds will refine with exact font/image metrics!) */
+    out.w = 260.0f;
+    out.h = 110.0f;
+
     /* Detect which live telemetry sources & interactive buttons this skin actually uses! */
     for (const auto &sec : out.sections) {
         std::string m = lower_s(sec.get("Measure"));
+        std::string pl = lower_s(sec.get("Plugin"));
         if (m == "netin" || m == "netout") out.uses_net = true;
-        else if (m == "plugin" && lower_s(sec.get("Plugin")) == "nowplaying") out.uses_media = true;
+        else if (m == "nowplaying" || (m == "plugin" && (pl == "nowplaying" || pl == "webnowplaying" || pl == "spotifyplugin" || pl == "gpmdpplugin"))) out.uses_media = true;
+        else if (m == "plugin" && pl == "audiolevel") out.uses_audio = true;
         else if (m == "cpu" || m == "physicalmemory" || m == "freediskspace" || m == "uptime" || m == "battery") out.uses_sys = true;
         else if (m == "time") {
             out.uses_time = true;
@@ -332,10 +555,33 @@ static bool load_ini_skin(const char *path, ParsedSkin &out) {
             if (fmt.find("%S") != std::string::npos || fmt.find("%s") != std::string::npos) out.uses_sec = true;
         }
         std::string act = lower_s(sec.get("LeftMouseUpAction"));
-        if (act.find("previous") != std::string::npos || act.find("playpause") != std::string::npos ||
-            act.find("next") != std::string::npos || act.find("\"play\"") != std::string::npos ||
-            act.find("\"pause\"") != std::string::npos || act.find("setposition") != std::string::npos) {
+        std::string act_dn = lower_s(sec.get("LeftMouseDownAction"));
+        std::string act_ov = lower_s(sec.get("MouseOverAction"));
+        std::string act_lv = lower_s(sec.get("MouseLeaveAction"));
+        std::string act_su = lower_s(sec.get("MouseScrollUpAction"));
+        std::string act_sd = lower_s(sec.get("MouseScrollDownAction"));
+        if (!act.empty() || !act_dn.empty() || !act_ov.empty() || !act_lv.empty() || !act_su.empty() || !act_sd.empty()) {
             out.has_buttons = true;
+        }
+        if (m == "plugin" || !m.empty()) {
+            std::string dis = trim(out.subst(sec.get("Disabled", "0")));
+            if (!dis.empty() && dis != "0") out.disabled_measures[lower_s(sec.name)] = true;
+        }
+        if (lower_s(sec.name) == "rainmeter") {
+            out.on_refresh_action = sec.get("OnRefreshAction");
+            out.skin_scroll_up = sec.get("MouseScrollUpAction");
+            out.skin_scroll_down = sec.get("MouseScrollDownAction");
+            if (!out.skin_scroll_up.empty() || !out.skin_scroll_down.empty()) out.has_buttons = true;
+            for (int ci = 1; ci <= 8; ci++) {
+                std::string tk = (ci == 1) ? "ContextTitle" : ("ContextTitle" + std::to_string(ci));
+                std::string ak = (ci == 1) ? "ContextAction" : ("ContextAction" + std::to_string(ci));
+                std::string tv = trim(strip_outer_quotes(out.subst(sec.get(tk.c_str()))));
+                std::string av = trim(sec.get(ak.c_str()));
+                if (!tv.empty() && !av.empty()) out.context_items.push_back({ tv, av });
+            }
+        }
+        if (lower_s(sec.get("Measure")) == "script") {
+            out.uses_sys = true;
         }
     }
     return !out.sections.empty();
@@ -567,7 +813,7 @@ struct SysMetrics {
     void sample() { sample(true, true, false); }
 };
 
-struct MVal { double num = 0.0; double pct = 0.0; std::string text; };
+/* (MVal defined above ParsedSkin) */
 
 static std::string fmt_rate(double bps) {
     char b[64];
@@ -595,7 +841,9 @@ static std::string apply_substitute(std::string val, const std::string &sub_spec
         size_t q4 = sub_spec.find('"', q3 + 1); if (q4 == std::string::npos) break;
         std::string from = sub_spec.substr(q1 + 1, q2 - q1 - 1);
         std::string to   = sub_spec.substr(q3 + 1, q4 - q3 - 1);
-        if (!from.empty()) {
+        if (from.empty()) {
+            if (val.empty()) return to;
+        } else {
             size_t fp = 0;
             while ((fp = val.find(from, fp)) != std::string::npos) {
                 val.replace(fp, from.size(), to);
@@ -637,24 +885,42 @@ static MVal eval_measure(const IniSection &sec, const ParsedSkin &skin, const Sy
     } else if (m == "netout") {
         v.num = sys.net_out_bps; v.pct = std::min(1.0, sys.net_out_bps / (10.0 * 1024.0 * 1024.0));
         v.text = fmt_rate(sys.net_out_bps);
-    } else if (m == "plugin") {
+    } else if (m == "plugin" || m == "nowplaying") {
+        std::string pl = lower_s(sec.get("Plugin"));
         std::string pt = lower_s(sec.get("PlayerType"));
-        if (pt == "title") v.text = sys.media_title;
-        else if (pt == "artist") v.text = sys.media_artist;
-        else if (pt == "album") v.text = sys.media_album;
-        else if (pt == "state" || pt == "status") {
-            char b[16]; snprintf(b, sizeof(b), "%d", sys.media_state);
-            v.num = (double)sys.media_state; v.text = b;
-        } else if (pt == "progress") {
-            v.num = sys.media_pct; v.pct = sys.media_pct / 100.0;
-        } else if (pt == "position") {
-            v.num = sys.media_pos_sec; v.text = fmt_mmss(sys.media_pos_sec);
-        } else if (pt == "duration") {
-            v.num = sys.media_dur_sec; v.text = fmt_mmss(sys.media_dur_sec);
+        std::string ty = lower_s(sec.get("Type"));
+        if (pl == "audiolevel" && ty == "devicename") {
+            v.text = "Default Output Device";
+        } else {
+            std::string key = !pt.empty() ? pt : ty;
+            if (key == "title" || key == "trackname") v.text = sys.media_title;
+            else if (key == "artist" || key == "artistname") v.text = sys.media_artist;
+            else if (key == "album" || key == "albumname") v.text = sys.media_album;
+            else if (key == "state" || key == "status" || key == "playing") {
+                char b[16]; snprintf(b, sizeof(b), "%d", sys.media_state);
+                v.num = (double)sys.media_state; v.text = b;
+            } else if (key == "progress") {
+                v.num = sys.media_pct; v.pct = sys.media_pct / 100.0;
+            } else if (key == "position") {
+                v.num = sys.media_pos_sec; v.text = fmt_mmss(sys.media_pos_sec);
+            } else if (key == "duration" || key == "length") {
+                v.num = sys.media_dur_sec; v.text = fmt_mmss(sys.media_dur_sec);
+            }
         }
+    } else if (m == "string") {
+        v.text = strip_outer_quotes(skin.subst(sec.get("String")));
+    } else if (m == "calc") {
+        std::string fm = skin.subst(sec.get("Formula"));
+        if (!fm.empty()) v.num = eval_expr(fm, 0.0);
+        std::string mn_s = skin.subst(sec.get("MinValue"));
+        std::string mx_s = skin.subst(sec.get("MaxValue"));
+        double mn_v = mn_s.empty() ? 0.0 : eval_expr(mn_s, 0.0);
+        double mx_v = mx_s.empty() ? 100.0 : eval_expr(mx_s, 100.0);
+        if (mx_v > mn_v) v.pct = clamp_v((v.num - mn_v) / (mx_v - mn_v), 0.0, 1.0);
+        else v.pct = clamp_v(v.num / 100.0, 0.0, 1.0);
     }
     std::string sub = skin.subst(sec.get("Substitute"));
-    if (!sub.empty() && !v.text.empty()) v.text = apply_substitute(v.text, sub);
+    if (!sub.empty()) v.text = apply_substitute(v.text, sub);
     return v;
 }
 
@@ -796,6 +1062,11 @@ struct InlineOpts {
     D2D1_COLOR_F color = { 1, 1, 1, 1 };
     float size_pt = 0.0f;
     int weight = 0;
+    std::string text_case;
+    std::string face;
+    bool has_shadow = false;
+    float shadow_dx = 0.0f, shadow_dy = 0.0f;
+    D2D1_COLOR_F shadow_color = { 0, 0, 0, 0.45f };
 };
 
 static InlineOpts parse_inline_opts(const IniSection &sec, const ParsedSkin &skin) {
@@ -822,6 +1093,26 @@ static InlineOpts parse_inline_opts(const IniSection &sec, const ParsedSkin &ski
             o.size_pt = (float)eval_expr(arg, 0.0);
         } else if (lv.rfind("weight", 0) == 0 && !arg.empty()) {
             o.weight = atoi(arg.c_str());
+        } else if (lv.rfind("case", 0) == 0 && !arg.empty()) {
+            o.text_case = lower_s(arg);
+        } else if (lv.rfind("face", 0) == 0 && !arg.empty()) {
+            o.face = arg;
+        } else if (lv.rfind("shadow", 0) == 0 && bar != std::string::npos) {
+            /* Format: Shadow | dx | dy | blur | r,g,b,a */
+            std::vector<std::string> parts;
+            size_t pos = bar + 1;
+            while (pos <= val.size()) {
+                size_t nb = val.find('|', pos);
+                parts.push_back(trim(nb == std::string::npos ? val.substr(pos) : val.substr(pos, nb - pos)));
+                if (nb == std::string::npos) break;
+                pos = nb + 1;
+            }
+            if (parts.size() >= 2) {
+                o.has_shadow = true;
+                o.shadow_dx = (float)eval_expr(parts[0], 2.0);
+                o.shadow_dy = (float)eval_expr(parts[1], 2.0);
+                if (parts.size() >= 4) o.shadow_color = parse_rgba(parts[3], o.shadow_color);
+            }
         }
     }
     return o;
@@ -851,7 +1142,7 @@ static std::string format_string_meter(const IniSection &sec, const ParsedSkin &
         return b;
     };
     std::string mname = lower_s(sec.get("MeasureName"));
-    std::string txt = skin.subst(sec.get("Text"));
+    std::string txt = strip_outer_quotes(skin.subst(sec.get("Text")));
     if (txt.empty() && !mname.empty()) {
         txt = fmt_mval(mname);
     } else if (!txt.empty()) {
@@ -862,11 +1153,18 @@ static std::string format_string_meter(const IniSection &sec, const ParsedSkin &
         p = 0;
         while ((p = txt.find("%2", p)) != std::string::npos) { txt.replace(p, 2, m2); p += m2.size(); }
     }
-    txt = skin.subst(sec.get("Prefix")) + txt + skin.subst(sec.get("Postfix"));
+    txt = strip_outer_quotes(skin.subst(sec.get("Prefix"))) + txt + strip_outer_quotes(skin.subst(sec.get("Postfix")));
     std::string scase = lower_s(sec.get("StringCase"));
+    InlineOpts ino = parse_inline_opts(sec, skin);
+    if (scase.empty() && !ino.text_case.empty()) scase = ino.text_case;
     if (scase == "upper") txt = upper_s(txt);
     else if (scase == "lower") txt = lower_s(txt);
     else if (scase == "proper") txt = proper_case_s(txt);
+    /* Decode common Rainmeter Unicode escapes like [\x00B0] -> degree symbol */
+    size_t bp = 0;
+    while ((bp = txt.find("[\\x00B0]", bp)) != std::string::npos) {
+        txt.replace(bp, 8, "\xC2\xB0"); bp += 2;
+    }
     return txt;
 }
 
@@ -882,14 +1180,35 @@ static IDWriteTextLayout *build_meter_layout(ParsedSkin &skin, const IniSection 
     bool bold = (style.find("bold") != std::string::npos) || (ino.weight >= 600);
     bool italic = (style.find("italic") != std::string::npos);
     std::string face = skin.subst(sec.get("FontFace"));
+    if (face.empty() && !ino.face.empty()) face = ino.face;
     IDWriteTextFormat *fmt = create_skin_text_format(skin, face, px_sz, bold, italic);
     if (!fmt) return nullptr;
-    fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+
+    float box_w = (float)eval_expr(skin.subst(sec.get("W", "0")), 0.0);
+    float box_h = (float)eval_expr(skin.subst(sec.get("H", "0")), 0.0);
+    float clip_w = (float)eval_expr(skin.subst(sec.get("ClipStringW", "0")), 0.0);
+    int clip = atoi(skin.subst(sec.get("ClipString", "0")).c_str());
+    float max_w = 2400.0f;
+    float max_h = 800.0f;
+    if (clip == 2 && (box_w > 4.0f || clip_w > 4.0f)) {
+        fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        max_w = box_w > 4.0f ? box_w : clip_w;
+        if (box_h > 4.0f) max_h = box_h;
+    } else if (clip == 1 && (box_w > 4.0f || clip_w > 4.0f)) {
+        fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        max_w = box_w > 4.0f ? box_w : clip_w;
+        DWRITE_TRIMMING tr = { DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
+        IDWriteInlineObject *ell = nullptr;
+        g_wdw->CreateEllipsisTrimmingSign(fmt, &ell);
+        fmt->SetTrimming(&tr, ell);
+        if (ell) ell->Release();
+    } else {
+        fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    }
 
     std::wstring wt = u8w(txt);
     IDWriteTextLayout *layout = nullptr;
-    float max_w = 2400.0f;
-    if (SUCCEEDED(g_wdw->CreateTextLayout(wt.c_str(), (UINT32)wt.size(), fmt, max_w, 800.0f, &layout)) && layout) {
+    if (SUCCEEDED(g_wdw->CreateTextLayout(wt.c_str(), (UINT32)wt.size(), fmt, max_w, max_h, &layout)) && layout) {
         DWRITE_TEXT_RANGE full = { 0, (UINT32)wt.size() };
         if (ino.underline) layout->SetUnderline(TRUE, full);
         if (ino.weight > 0) layout->SetFontWeight((DWRITE_FONT_WEIGHT)ino.weight, full);
@@ -911,18 +1230,50 @@ static IDWriteTextLayout *build_meter_layout(ParsedSkin &skin, const IniSection 
     return layout;
 }
 
-static std::string subst_measures(std::string s, const std::map<std::string, MVal> &vals) {
+/* (MeterRect defined above ParsedSkin) */
+
+static std::string subst_measures(std::string s, const std::map<std::string, MVal> &vals,
+                                  const std::map<std::string, MeterRect> *rects = nullptr) {
     size_t p = 0;
     while ((p = s.find('[', p)) != std::string::npos) {
         size_t q = s.find(']', p + 1);
         if (q == std::string::npos) break;
         std::string key = lower_s(trim(s.substr(p + 1, q - p - 1)));
+        size_t col = key.find(':');
+        if (col != std::string::npos) {
+            std::string mname = trim(key.substr(0, col));
+            std::string prop = trim(key.substr(col + 1));
+            if (prop == "%") {
+                auto vit = vals.find(mname);
+                if (vit != vals.end()) {
+                    char b[48]; snprintf(b, sizeof(b), "%.4f", vit->second.pct * 100.0);
+                    s.replace(p, q - p + 1, b);
+                    p += strlen(b);
+                    continue;
+                }
+            } else if (rects) {
+                auto rit = rects->find(mname);
+                if (rit != rects->end()) {
+                    float rv = 0.0f;
+                    if (prop == "x") rv = rit->second.x;
+                    else if (prop == "y") rv = rit->second.y;
+                    else if (prop == "w") rv = rit->second.w;
+                    else if (prop == "h") rv = rit->second.h;
+                    else if (prop == "xw") rv = rit->second.x + rit->second.w;
+                    else if (prop == "yh") rv = rit->second.y + rit->second.h;
+                    char b[48]; snprintf(b, sizeof(b), "%.2f", rv);
+                    s.replace(p, q - p + 1, b);
+                    p += strlen(b);
+                    continue;
+                }
+            }
+        }
         auto it = vals.find(key);
         if (it != vals.end()) {
             std::string rep;
-            if (!it->second.text.empty() && (it->second.text.find('.') != std::string::npos || !isdigit((unsigned char)it->second.text[0])))
+            if (!it->second.text.empty()) {
                 rep = it->second.text;
-            else {
+            } else {
                 char b[48]; snprintf(b, sizeof(b), "%.4f", it->second.num);
                 rep = b;
             }
@@ -935,14 +1286,26 @@ static std::string subst_measures(std::string s, const std::map<std::string, MVa
     return s;
 }
 
-static float resolve_xy(const std::string &raw, float prev_v, const ParsedSkin &skin, const std::map<std::string, MVal> &vals) {
-    std::string s = trim(subst_measures(skin.subst(raw), vals));
+static bool meter_is_hidden(const IniSection &sec, const ParsedSkin &skin,
+                            const std::map<std::string, MVal> &vals) {
+    std::string raw = trim(subst_measures(skin.subst(sec.get("Hidden", "0")), vals));
+    if (raw.empty()) return false;
+    return eval_expr(raw, 0.0) != 0.0;
+}
+
+static float resolve_xy(const std::string &raw, float prev_v, float prev_sz,
+                        const ParsedSkin &skin, const std::map<std::string, MVal> &vals,
+                        const std::map<std::string, MeterRect> *rects = nullptr) {
+    std::string s = trim(subst_measures(skin.subst(raw), vals, rects));
     if (s.empty()) return 0.0f;
-    std::string ls = lower_s(s);
-    if (ls == "r") return prev_v;
-    if (ls.back() == 'r' || ls.back() == 'R') {
+    /* Exact Rainmeter semantics:
+     *   lowercase 'r' -> relative to previous meter TOP-LEFT (prev_v)
+     *   UPPERCASE 'R' -> relative to previous meter RIGHT/BOTTOM edge (prev_v + prev_sz) */
+    char back = s.back();
+    if (back == 'r' || back == 'R') {
+        float base = (back == 'R') ? (prev_v + prev_sz) : prev_v;
         std::string expr = trim(s.substr(0, s.size() - 1));
-        return prev_v + (float)eval_expr(expr, 0.0);
+        return base + (expr.empty() ? 0.0f : (float)eval_expr(expr, 0.0));
     }
     return (float)eval_expr(s, 0.0);
 }
@@ -952,14 +1315,65 @@ static D2D1_COLOR_F parse_color_expanded(const std::string &raw, D2D1_COLOR_F fb
     return parse_rgba(trim(raw), fb);
 }
 
+static ID2D1LinearGradientBrush *create_shape_linear_grad(ID2D1RenderTarget *rt,
+                                                          const std::string &spec,
+                                                          const D2D1_RECT_F &rect,
+                                                          float opacity) {
+    if (!rt || spec.empty()) return nullptr;
+    /* Format: "angle | r,g,b,a ; stop | r,g,b,a ; stop ..." */
+    std::vector<std::string> parts;
+    size_t pos = 0;
+    while (pos < spec.size()) {
+        size_t bar = spec.find('|', pos);
+        parts.push_back(trim(bar == std::string::npos ? spec.substr(pos) : spec.substr(pos, bar - pos)));
+        if (bar == std::string::npos) break;
+        pos = bar + 1;
+    }
+    if (parts.size() < 3) return nullptr;
+    float angle_deg = (float)eval_expr(parts[0], 90.0);
+    std::vector<D2D1_GRADIENT_STOP> stops;
+    for (size_t i = 1; i < parts.size(); i++) {
+        size_t semi = parts[i].find(';');
+        if (semi == std::string::npos) continue;
+        D2D1_COLOR_F c = parse_rgba(trim(parts[i].substr(0, semi)), D2D1::ColorF(0.2f, 0.25f, 0.3f, 1.0f));
+        c.a *= opacity;
+        float st = clamp_v((float)eval_expr(trim(parts[i].substr(semi + 1)), 0.0), 0.0f, 1.0f);
+        stops.push_back(D2D1::GradientStop(st, c));
+    }
+    if (stops.size() < 2) return nullptr;
+    ID2D1GradientStopCollection *col = nullptr;
+    if (FAILED(rt->CreateGradientStopCollection(stops.data(), (UINT32)stops.size(), &col)) || !col) return nullptr;
+    float cx = (rect.left + rect.right) * 0.5f, cy = (rect.top + rect.bottom) * 0.5f;
+    float hw = (rect.right - rect.left) * 0.5f, hh = (rect.bottom - rect.top) * 0.5f;
+    float rad = angle_deg * 3.14159265f / 180.0f;
+    float dx = cosf(rad), dy = sinf(rad);
+    float len = fabsf(dx) * hw + fabsf(dy) * hh;
+    ID2D1LinearGradientBrush *lg = nullptr;
+    rt->CreateLinearGradientBrush(
+        D2D1::LinearGradientBrushProperties(D2D1::Point2F(cx - dx * len, cy - dy * len),
+                                            D2D1::Point2F(cx + dx * len, cy + dy * len)),
+        col, &lg);
+    col->Release();
+    return lg;
+}
+
 static void draw_single_shape(ID2D1RenderTarget *rt, ID2D1SolidColorBrush *br,
                               float off_x, float off_y, const std::string &sh_raw,
+                              const IniSection *sec,
                               const ParsedSkin &skin, const std::map<std::string, MVal> &vals,
                               float opacity, bool draw, float &min_x, float &min_y, float &max_x, float &max_y, bool &any) {
     std::string sh = subst_measures(skin.subst(sh_raw), vals);
     std::string lsh = lower_s(sh);
-    D2D1_COLOR_F fc = D2D1::ColorF(0.06f, 0.06f, 0.08f, 0.52f);
+    /* Rainmeter default shape fill is opaque white (255,255,255,255), NOT dark gray! */
+    D2D1_COLOR_F fc = D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f);
     bool has_fill = true;
+    std::string grad_spec;
+    size_t gp = lsh.find("fill lineargradient ");
+    if (gp != std::string::npos && sec) {
+        std::string gname = trim(sh.substr(gp + 20));
+        size_t bar = gname.find('|'); if (bar != std::string::npos) gname = trim(gname.substr(0, bar));
+        grad_spec = skin.subst(sec->get(gname.c_str()));
+    }
     size_t fp = lsh.find("fill color ");
     if (fp != std::string::npos) fc = parse_color_expanded(sh.substr(fp + 11), fc);
     fc.a *= opacity;
@@ -988,8 +1402,13 @@ static void draw_single_shape(ID2D1RenderTarget *rt, ID2D1SolidColorBrush *br,
         if (ni >= 4) {
             float rx = off_x + nums[0], ry = off_y + nums[1], rw = std::max(0.0f, nums[2]), rh = std::max(0.0f, nums[3]), rr = nums[4];
             if (draw && rw > 0.05f && rh > 0.05f) {
-                D2D1_ROUNDED_RECT rc = D2D1::RoundedRect(D2D1::RectF(rx, ry, rx + rw, ry + rh), rr, rr);
-                if (has_fill && fc.a > 0.004f) { br->SetColor(fc); rt->FillRoundedRectangle(rc, br); }
+                D2D1_RECT_F rcf = D2D1::RectF(rx, ry, rx + rw, ry + rh);
+                D2D1_ROUNDED_RECT rc = D2D1::RoundedRect(rcf, rr, rr);
+                if (!grad_spec.empty()) {
+                    ID2D1LinearGradientBrush *lg = create_shape_linear_grad(rt, grad_spec, rcf, opacity);
+                    if (lg) { rt->FillRoundedRectangle(rc, lg); lg->Release(); }
+                    else if (has_fill && fc.a > 0.004f) { br->SetColor(fc); rt->FillRoundedRectangle(rc, br); }
+                } else if (has_fill && fc.a > 0.004f) { br->SetColor(fc); rt->FillRoundedRectangle(rc, br); }
                 if (has_stroke && sc.a > 0.004f) { br->SetColor(sc); rt->DrawRoundedRectangle(rc, br, sw); }
             }
             min_x = std::min(min_x, rx); min_y = std::min(min_y, ry);
@@ -1060,49 +1479,110 @@ static void compute_tight_bounds(ParsedSkin &skin, const SysMetrics &sys) {
     for (const auto &sec : skin.sections) {
         if (!sec.get("Measure").empty()) vals[lower_s(sec.name)] = eval_measure(sec, skin, sys);
     }
+    std::map<std::string, MeterRect> rects;
     float min_x = 1e9f, min_y = 1e9f, max_x = -1e9f, max_y = -1e9f;
-    float prev_x = 0.0f, prev_y = 0.0f;
+    float prev_x = 0.0f, prev_y = 0.0f, prev_w = 0.0f, prev_h = 0.0f;
     bool any = false, is_card = false;
+    int audio_bar_idx = 0;
+    int shadow_bar_idx = 0;
+    float bar_w_var = (float)eval_expr(skin.subst(skin.vars.count("barwidth") ? skin.vars["barwidth"] : "0"), 0.0);
+    float bar_h_var = (float)eval_expr(skin.subst(skin.vars.count("barheight") ? skin.vars["barheight"] : "0"), 0.0);
+    float bar_gap_var = (float)eval_expr(skin.subst(skin.vars.count("bargap") ? skin.vars["bargap"] : "0"), 0.0);
+    int bar_cnt_i = clamp_v((int)eval_expr(skin.subst(skin.vars.count("barcount") ? skin.vars["barcount"] : "63"), 63.0), 1, 100);
+    float scale_vis = (float)eval_expr(skin.subst(skin.vars.count("scalevisualizer") ? skin.vars["scalevisualizer"] : "1"), 1.0);
+    if (scale_vis <= 0.05f) scale_vis = 1.0f;
+    bool drop_shadow = skin.vars.count("enabledropshadow") && eval_expr(skin.subst(skin.vars["enabledropshadow"]), 0.0) > 0.5;
+    if (skin.uses_audio && bar_w_var > 0.5f && bar_h_var > 0.5f) {
+        float dyn_sw = (bar_w_var + bar_gap_var) * (float)bar_cnt_i * scale_vis - bar_gap_var * scale_vis;
+        if (dyn_sw > 10.0f) {
+            char swb[32]; snprintf(swb, sizeof(swb), "%.1f", dyn_sw);
+            skin.vars["skinwidth"] = swb;
+        }
+    }
+
     for (const auto &sec : skin.sections) {
         std::string meter = lower_s(sec.get("Meter"));
         if (meter.empty()) continue;
-        if (atoi(skin.subst(sec.get("Hidden", "0")).c_str()) != 0) continue;
-        float x = resolve_xy(sec.get("X", "0"), prev_x, skin, vals);
-        float y = resolve_xy(sec.get("Y", "0"), prev_y, skin, vals);
-        prev_x = x; prev_y = y;
-        float w = (float)eval_expr(subst_measures(skin.subst(sec.get("W", "0")), vals), 0.0);
-        float h = (float)eval_expr(subst_measures(skin.subst(sec.get("H", "0")), vals), 0.0);
+        bool hidden = meter_is_hidden(sec, skin, vals);
+        std::string sec_l = lower_s(sec.name);
+        float x = resolve_xy(sec.get("X", "0"), prev_x, prev_w, skin, vals, &rects);
+        float y = resolve_xy(sec.get("Y", "0"), prev_y, prev_h, skin, vals, &rects);
+        float w = (float)eval_expr(subst_measures(skin.subst(sec.get("W", "0")), vals, &rects), 0.0);
+        float h = (float)eval_expr(subst_measures(skin.subst(sec.get("H", "0")), vals, &rects), 0.0);
+        if (hidden) {
+            /* Hidden meters still anchor subsequent relative X=r/R, Y=r/R meters in Rainmeter! */
+            prev_x = x; prev_y = y; prev_w = w; prev_h = h;
+            rects[sec_l] = { x, y, w, h };
+            continue;
+        }
+        if (meter == "bar" && w <= 0.5f && h <= 0.5f && bar_w_var > 0.5f && bar_h_var > 0.5f) {
+            bool is_shadow = (sec_l.find("shadow") != std::string::npos);
+            int idx_now = is_shadow ? shadow_bar_idx : audio_bar_idx;
+            if (idx_now >= bar_cnt_i) continue;
+            if (is_shadow && !drop_shadow) continue;
+            w = bar_w_var * scale_vis;
+            h = bar_h_var * scale_vis;
+            x = (float)idx_now * (w + bar_gap_var * scale_vis) + (is_shadow ? 4.0f * scale_vis : 0.0f);
+            y = is_shadow ? 4.0f * scale_vis : 0.0f;
+            if (is_shadow) shadow_bar_idx++;
+            else audio_bar_idx++;
+        } else if (sec_l == "meterprogressbar") {
+            float dyn_sw = (bar_w_var + bar_gap_var) * (float)bar_cnt_i * scale_vis - bar_gap_var * scale_vis;
+            x = 0.0f;
+            y = bar_h_var * scale_vis + 8.0f * scale_vis;
+            w = std::max(w, dyn_sw + 4.0f * scale_vis);
+            h = std::max(4.0f, 8.0f * scale_vis);
+        }
+        float rw = w, rh = h, rx = x, ry = y;
         if (meter == "shape") {
-            /* Treat large full-width background card shapes (like MinimalClock/SystemStats) as card skins */
+            float smin_x = 1e9f, smin_y = 1e9f, smax_x = -1e9f, smax_y = -1e9f; bool sany = false;
             for (const auto &kv : sec.kv) {
                 if (kv.first == "shape" || (kv.first.rfind("shape", 0) == 0 && kv.first.size() > 5 && isdigit((unsigned char)kv.first[5]))) {
-                    float smin_x = 1e9f, smin_y = 1e9f, smax_x = -1e9f, smax_y = -1e9f; bool sany = false;
-                    draw_single_shape(nullptr, nullptr, x, y, kv.second, skin, vals, 1.0f, false, smin_x, smin_y, smax_x, smax_y, sany);
-                    if (sany) {
-                        min_x = std::min(min_x, smin_x); min_y = std::min(min_y, smin_y);
-                        max_x = std::max(max_x, smax_x); max_y = std::max(max_y, smax_y);
-                        any = true;
-                        if (kv.first == "shape" && x == 0 && y == 0 && (smax_x - smin_x) >= 180 && (smax_y - smin_y) >= 70)
+                    float t0=1e9f, t1=1e9f, t2=-1e9f, t3=-1e9f; bool ta=false;
+                    draw_single_shape(nullptr, nullptr, x, y, kv.second, &sec, skin, vals, 1.0f, false, t0, t1, t2, t3, ta);
+                    if (ta) {
+                        smin_x = std::min(smin_x, t0); smin_y = std::min(smin_y, t1);
+                        smax_x = std::max(smax_x, t2); smax_y = std::max(smax_y, t3);
+                        sany = true;
+                        if (kv.first == "shape" && x == 0 && y == 0 && (t2 - t0) >= 180 && (t3 - t1) >= 70)
                             is_card = true;
                     }
                 }
             }
-            continue;
-        }
-        if (meter == "image") {
+            if (sany) {
+                rx = smin_x; ry = smin_y; rw = smax_x - smin_x; rh = smax_y - smin_y;
+                min_x = std::min(min_x, smin_x); min_y = std::min(min_y, smin_y);
+                max_x = std::max(max_x, smax_x); max_y = std::max(max_y, smax_y);
+                any = true;
+            }
+        } else if (meter == "image") {
+            {
+                std::string ov = sec.get("MouseOverAction"), lv = sec.get("MouseLeaveAction");
+                if ((!ov.empty() || !lv.empty()) && w > 0.5f && h > 0.5f) {
+                    HoverZone hz;
+                    hz.x = x - skin.origin_x;
+                    hz.y = y - skin.origin_y;
+                    hz.w = w; hz.h = h;
+                    hz.id = sec_l;
+                    hz.over_action = ov;
+                    hz.leave_action = lv;
+                    skin.hover_zones.push_back(hz);
+                }
+            }
             std::string ip = resolve_image_path(sec, skin, vals);
             float nw = 0, nh = 0;
-            if (get_image_natural_size(ip, nw, nh)) {
+            if (!ip.empty() && get_image_natural_size(ip, nw, nh)) {
                 if (w > 0 && h <= 0) h = w * (nh / nw);
                 else if (h > 0 && w <= 0) w = h * (nw / nh);
                 else if (w <= 0 && h <= 0) { w = nw; h = nh; }
             }
-            min_x = std::min(min_x, x); min_y = std::min(min_y, y);
-            max_x = std::max(max_x, x + w); max_y = std::max(max_y, y + h);
-            any = true;
-            continue;
-        }
-        if (meter == "string") {
+            rw = w; rh = h;
+            if (w > 0 || h > 0) {
+                min_x = std::min(min_x, x); min_y = std::min(min_y, y);
+                max_x = std::max(max_x, x + w); max_y = std::max(max_y, y + h);
+                any = true;
+            }
+        } else if (meter == "string") {
             std::string txt = format_string_meter(sec, skin, vals);
             InlineOpts ino = parse_inline_opts(sec, skin);
             float tw = 0, th = 0;
@@ -1120,27 +1600,36 @@ static void compute_tight_bounds(ParsedSkin &skin, const SysMetrics &sys) {
                     dx -= tw;
                 }
                 if (align.find("bottom") != std::string::npos) dy -= th;
+                rx = dx; ry = dy; rw = (w > 4.0f) ? w : tw; rh = (h > 4.0f) ? h : th;
                 min_x = std::min(min_x, dx); min_y = std::min(min_y, dy);
                 max_x = std::max(max_x, dx + tw); max_y = std::max(max_y, dy + th);
                 any = true;
             }
         } else {
-            min_x = std::min(min_x, x); min_y = std::min(min_y, y);
-            max_x = std::max(max_x, x + w); max_y = std::max(max_y, y + h);
-            any = true;
+            rw = w; rh = h;
+            if (w > 0 || h > 0) {
+                min_x = std::min(min_x, x); min_y = std::min(min_y, y);
+                max_x = std::max(max_x, x + w); max_y = std::max(max_y, y + h);
+                any = true;
+            }
         }
+        /* Rainmeter EXACT relative-anchor semantics:
+         * r/R reference the previous meter's DECLARED anchor (x, y) BEFORE StringAlign shift!
+         * That keeps center-aligned stacks (like Mond Clock FRIDAY / Date / - Time -) dead-center! */
+        prev_x = x; prev_y = y; prev_w = rw; prev_h = rh;
+        rects[sec_l] = { rx, ry, rw, rh };
     }
     if (any) {
         if (is_card) {
             skin.origin_x = 0.0f;
             skin.origin_y = 0.0f;
-            skin.w = clamp_v(max_x, 100.0f, 1000.0f);
-            skin.h = clamp_v(max_y, 40.0f, 700.0f);
+            skin.w = clamp_v(max_x, 100.0f, 1920.0f);
+            skin.h = clamp_v(max_y, 40.0f, 1080.0f);
         } else {
-            skin.origin_x = min_x - 8.0f;
+            skin.origin_x = min_x - 10.0f;
             skin.origin_y = min_y - 6.0f;
-            skin.w = clamp_v((max_x - min_x) + 16.0f, 100.0f, 1000.0f);
-            skin.h = clamp_v((max_y - min_y) + 12.0f, 40.0f, 700.0f);
+            skin.w = clamp_v((max_x - min_x) + 28.0f, 100.0f, 1920.0f);
+            skin.h = clamp_v((max_y - min_y) + 14.0f, 40.0f, 1080.0f);
         }
         skin.has_shape = is_card;
     }
@@ -1159,10 +1648,161 @@ static int parse_media_click_action(const std::string &raw) {
     return 0;
 }
 
+/* ---------------- Real-time WASAPI Loopback Audio FFT (0% CPU when unused!) ---------------- */
+static volatile LONG g_wasapi_running = 0;
+static volatile LONG g_wasapi_stop = 0;
+static HANDLE g_wasapi_thread = nullptr;
+static float g_wasapi_bands[64] = { 0 };
+static float g_wasapi_rms = 0.0f;
+static bool g_audio_preview_mode = false;
+
+static void fft_radix2(float *re, float *im, int n) {
+    for (int i = 1, j = 0; i < n; i++) {
+        int bit = n >> 1;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) { std::swap(re[i], re[j]); std::swap(im[i], im[j]); }
+    }
+    for (int len = 2; len <= n; len <<= 1) {
+        float ang = -6.28318530718f / (float)len;
+        float wlen_r = cosf(ang), wlen_i = sinf(ang);
+        for (int i = 0; i < n; i += len) {
+            float wr = 1.0f, wi = 0.0f;
+            for (int j = 0; j < len / 2; j++) {
+                float ur = re[i + j], ui = im[i + j];
+                float vr = re[i + j + len / 2] * wr - im[i + j + len / 2] * wi;
+                float vi = re[i + j + len / 2] * wi + im[i + j + len / 2] * wr;
+                re[i + j] = ur + vr; im[i + j] = ui + vi;
+                re[i + j + len / 2] = ur - vr; im[i + j + len / 2] = ui - vi;
+                float nwr = wr * wlen_r - wi * wlen_i;
+                wi = wr * wlen_i + wi * wlen_r;
+                wr = nwr;
+            }
+        }
+    }
+}
+
+static DWORD WINAPI wasapi_loopback_thread(LPVOID) {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const int FFT_N = 1024;
+    std::vector<float> ring(FFT_N, 0.0f);
+    std::vector<float> re(FFT_N, 0.0f), im(FFT_N, 0.0f), hann(FFT_N, 0.0f);
+    for (int i = 0; i < FFT_N; i++) hann[i] = 0.5f * (1.0f - cosf(6.28318530718f * (float)i / (float)(FFT_N - 1)));
+    int ring_pos = 0;
+
+    IMMDeviceEnumerator *en = nullptr;
+    IMMDevice *dev = nullptr;
+    IAudioClient *ac = nullptr;
+    IAudioCaptureClient *cap = nullptr;
+    WAVEFORMATEX *fmt = nullptr;
+    if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en))) && en &&
+        SUCCEEDED(en->GetDefaultAudioEndpoint(eRender, eConsole, &dev)) && dev &&
+        SUCCEEDED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void **)&ac)) && ac &&
+        SUCCEEDED(ac->GetMixFormat(&fmt)) && fmt &&
+        SUCCEEDED(ac->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 500000, 0, fmt, nullptr)) &&
+        SUCCEEDED(ac->GetService(IID_PPV_ARGS(&cap))) && cap &&
+        SUCCEEDED(ac->Start())) {
+        bool is_float = false;
+        if (fmt->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) is_float = true;
+        else if (fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE && fmt->cbSize >= 22) {
+            const WAVEFORMATEXTENSIBLE *ex = reinterpret_cast<const WAVEFORMATEXTENSIBLE *>(fmt);
+            static const GUID kSubFloat = { 0x00000003, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+            is_float = (memcmp(&ex->SubFormat, &kSubFloat, sizeof(GUID)) == 0);
+        }
+        int ch = std::max(1, (int)fmt->nChannels);
+        int sr = std::max(8000, (int)fmt->nSamplesPerSec);
+        int bps = std::max(1, (int)fmt->wBitsPerSample / 8);
+
+        while (!g_wasapi_stop) {
+            UINT32 pkt = 0;
+            if (FAILED(cap->GetNextPacketSize(&pkt))) break;
+            bool got = false;
+            while (pkt > 0 && !g_wasapi_stop) {
+                BYTE *data = nullptr; UINT32 frames = 0; DWORD flg = 0;
+                if (FAILED(cap->GetBuffer(&data, &frames, &flg, nullptr, nullptr))) break;
+                got = true;
+                for (UINT32 f = 0; f < frames; f++) {
+                    float mono = 0.0f;
+                    if (!(flg & AUDCLNT_BUFFERFLAGS_SILENT) && data) {
+                        for (int c = 0; c < ch; c++) {
+                            const BYTE *sp = data + ((size_t)f * ch + c) * bps;
+                            if (is_float && bps == 4) mono += *reinterpret_cast<const float *>(sp);
+                            else if (bps == 2) mono += (float)(*reinterpret_cast<const int16_t *>(sp)) / 32768.0f;
+                        }
+                        mono /= (float)ch;
+                    }
+                    ring[ring_pos] = mono;
+                    ring_pos = (ring_pos + 1) & (FFT_N - 1);
+                }
+                cap->ReleaseBuffer(frames);
+                if (FAILED(cap->GetNextPacketSize(&pkt))) break;
+            }
+            if (!got) {
+                for (int b = 0; b < 64; b++) g_wasapi_bands[b] *= 0.86f;
+                g_wasapi_rms *= 0.85f;
+                Sleep(16);
+                continue;
+            }
+            float sum_sq = 0.0f;
+            for (int i = 0; i < FFT_N; i++) {
+                float s = ring[(ring_pos + i) & (FFT_N - 1)];
+                sum_sq += s * s;
+                re[i] = s * hann[i];
+                im[i] = 0.0f;
+            }
+            g_wasapi_rms = sqrtf(sum_sq / (float)FFT_N);
+            fft_radix2(re.data(), im.data(), FFT_N);
+            float fmin = 35.0f, fmax = std::min(16000.0f, (float)sr * 0.45f);
+            float log_ratio = logf(fmax / fmin);
+            for (int b = 0; b < 64; b++) {
+                float f0 = fmin * expf(log_ratio * ((float)b / 64.0f));
+                float f1 = fmin * expf(log_ratio * ((float)(b + 1) / 64.0f));
+                int k0 = clamp_v((int)floorf(f0 * FFT_N / (float)sr), 1, FFT_N / 2 - 1);
+                int k1 = clamp_v((int)ceilf(f1 * FFT_N / (float)sr), k0, FFT_N / 2 - 1);
+                float mag = 0.0f;
+                for (int k = k0; k <= k1; k++) {
+                    float m = sqrtf(re[k] * re[k] + im[k] * im[k]);
+                    if (m > mag) mag = m;
+                }
+                /* Per-band dB scale tuned to match Monstercat Visualizer sensitivity=35 */
+                float norm = (mag / (float)(FFT_N * 0.12f));
+                float boost = 0.65f + ((float)b / 64.0f) * 1.6f;
+                float val = clamp_v(log10f(1.0f + norm * boost * 14.0f) * 0.92f, 0.0f, 1.0f);
+                /* Fast attack, silky decay */
+                if (val > g_wasapi_bands[b]) g_wasapi_bands[b] = g_wasapi_bands[b] * 0.25f + val * 0.75f;
+                else g_wasapi_bands[b] = g_wasapi_bands[b] * 0.78f + val * 0.22f;
+            }
+            Sleep(16);
+        }
+        ac->Stop();
+    }
+    if (fmt) CoTaskMemFree(fmt);
+    SafeRel(&cap); SafeRel(&ac); SafeRel(&dev); SafeRel(&en);
+    InterlockedExchange(&g_wasapi_running, 0);
+    CoUninitialize();
+    return 0;
+}
+
+static void sync_wasapi_loopback(bool need_audio) {
+    if (need_audio && !g_wasapi_thread) {
+        InterlockedExchange(&g_wasapi_stop, 0);
+        InterlockedExchange(&g_wasapi_running, 1);
+        g_wasapi_thread = CreateThread(nullptr, 0, wasapi_loopback_thread, nullptr, 0, nullptr);
+    } else if (!need_audio && g_wasapi_thread) {
+        InterlockedExchange(&g_wasapi_stop, 1);
+        WaitForSingleObject(g_wasapi_thread, 800);
+        CloseHandle(g_wasapi_thread);
+        g_wasapi_thread = nullptr;
+        memset(g_wasapi_bands, 0, sizeof(g_wasapi_bands));
+        g_wasapi_rms = 0.0f;
+    }
+}
+
 static void render_skin_d2d(ID2D1RenderTarget *rt, ID2D1SolidColorBrush *br,
                             ParsedSkin &skin, const SysMetrics &sys, float opacity) {
     if (!skin.bounds_computed) compute_tight_bounds(skin, sys);
     skin.click_zones.clear();
+    skin.hover_zones.clear();
     std::map<std::string, MVal> vals;
     for (const auto &sec : skin.sections) {
         if (!sec.get("Measure").empty()) {
@@ -1178,19 +1818,87 @@ static void render_skin_d2d(ID2D1RenderTarget *rt, ID2D1SolidColorBrush *br,
     rt->GetTransform(&saved_xf);
     rt->SetTransform(D2D1::Matrix3x2F::Translation(-skin.origin_x, -skin.origin_y) * saved_xf);
 
-    float prev_x = 0.0f, prev_y = 0.0f;
+    std::map<std::string, MeterRect> rects;
+    float prev_x = 0.0f, prev_y = 0.0f, prev_w = 0.0f, prev_h = 0.0f;
+    int audio_bar_idx = 0;
+    int shadow_bar_idx = 0;
+    float bar_w_var = (float)eval_expr(skin.subst(skin.vars.count("barwidth") ? skin.vars["barwidth"] : "0"), 0.0);
+    float bar_h_var = (float)eval_expr(skin.subst(skin.vars.count("barheight") ? skin.vars["barheight"] : "0"), 0.0);
+    float bar_gap_var = (float)eval_expr(skin.subst(skin.vars.count("bargap") ? skin.vars["bargap"] : "0"), 0.0);
+    int bar_cnt_i = clamp_v((int)eval_expr(skin.subst(skin.vars.count("barcount") ? skin.vars["barcount"] : "63"), 63.0), 1, 100);
+    float bar_cnt_var = (float)bar_cnt_i;
+    float scale_vis = (float)eval_expr(skin.subst(skin.vars.count("scalevisualizer") ? skin.vars["scalevisualizer"] : "1"), 1.0);
+    if (scale_vis <= 0.05f) scale_vis = 1.0f;
+    bool invert_vis = skin.vars.count("invertvisualizer") && eval_expr(skin.subst(skin.vars["invertvisualizer"]), 0.0) > 0.5;
+    bool drop_shadow = skin.vars.count("enabledropshadow") && eval_expr(skin.subst(skin.vars["enabledropshadow"]), 0.0) > 0.5;
+    float sens_var = (float)eval_expr(skin.subst(skin.vars.count("sensitivity") ? skin.vars["sensitivity"] : "35"), 35.0);
+    float mult_var = (float)eval_expr(skin.subst(skin.vars.count("multiplier") ? skin.vars["multiplier"] : "40"), 40.0);
+    float vis_gain = clamp_v((sens_var / 35.0f) * (mult_var / 40.0f), 0.15f, 3.0f);
+    float vis_angle = skin.vars.count("angle") ? (float)eval_expr(skin.subst(skin.vars["angle"]), 0.0) : 0.0f;
+    if (skin.uses_audio && bar_w_var > 0.5f && bar_h_var > 0.5f) {
+        float dyn_sw = (bar_w_var + bar_gap_var) * (float)bar_cnt_i * scale_vis - bar_gap_var * scale_vis;
+        if (dyn_sw > 10.0f) {
+            char swb[32]; snprintf(swb, sizeof(swb), "%.1f", dyn_sw);
+            skin.vars["skinwidth"] = swb;
+        }
+        if (fabsf(vis_angle) > 0.5f) {
+            float cx = dyn_sw * 0.5f, cy = (bar_h_var * scale_vis) * 0.5f;
+            rt->SetTransform(D2D1::Matrix3x2F::Rotation(vis_angle, D2D1::Point2F(cx, cy)) *
+                             D2D1::Matrix3x2F::Translation(-skin.origin_x, -skin.origin_y) * saved_xf);
+        }
+    }
+
     for (const auto &sec : skin.sections) {
         std::string meter = lower_s(sec.get("Meter"));
         if (meter.empty()) continue;
-        if (atoi(skin.subst(sec.get("Hidden", "0")).c_str()) != 0) continue;
-        float x = resolve_xy(sec.get("X", "0"), prev_x, skin, vals);
-        float y = resolve_xy(sec.get("Y", "0"), prev_y, skin, vals);
-        prev_x = x; prev_y = y;
-        float w = (float)eval_expr(subst_measures(skin.subst(sec.get("W", "0")), vals), 0.0);
-        float h = (float)eval_expr(subst_measures(skin.subst(sec.get("H", "0")), vals), 0.0);
+        bool hidden = meter_is_hidden(sec, skin, vals);
+        std::string sec_l = lower_s(sec.name);
+        float x = resolve_xy(sec.get("X", "0"), prev_x, prev_w, skin, vals, &rects);
+        float y = resolve_xy(sec.get("Y", "0"), prev_y, prev_h, skin, vals, &rects);
+        float w = (float)eval_expr(subst_measures(skin.subst(sec.get("W", "0")), vals, &rects), 0.0);
+        float h = (float)eval_expr(subst_measures(skin.subst(sec.get("H", "0")), vals, &rects), 0.0);
+        if (hidden) {
+            prev_x = x; prev_y = y; prev_w = w; prev_h = h;
+            rects[sec_l] = { x, y, w, h };
+            continue;
+        }
+        float rx = x, ry = y, rw = w, rh = h;
         std::string mname = lower_s(sec.get("MeasureName"));
         MVal mv;
         if (!mname.empty() && vals.count(mname)) mv = vals[mname];
+        bool is_auto_audio_bar = false;
+        if (meter == "bar" && w <= 0.5f && h <= 0.5f && bar_w_var > 0.5f && bar_h_var > 0.5f) {
+            bool is_shadow = (sec_l.find("shadow") != std::string::npos);
+            int idx_now = is_shadow ? shadow_bar_idx : audio_bar_idx;
+            if (idx_now >= bar_cnt_i) continue;
+            if (is_shadow && !drop_shadow) continue;
+            w = bar_w_var * scale_vis;
+            h = bar_h_var * scale_vis;
+            x = (float)idx_now * (w + bar_gap_var * scale_vis) + (is_shadow ? 4.0f * scale_vis : 0.0f);
+            y = is_shadow ? 4.0f * scale_vis : 0.0f;
+            rx = x; ry = y; rw = w; rh = h;
+            is_auto_audio_bar = true;
+            int raw_bi = invert_vis ? (bar_cnt_i - 1 - idx_now) : idx_now;
+            if (!g_audio_preview_mode) {
+                int bi = clamp_v(bar_cnt_i > 1 ? (raw_bi * 63) / (bar_cnt_i - 1) : 0, 0, 63);
+                float min_b = (float)eval_expr(skin.subst(skin.vars.count("minbarvalue") ? skin.vars["minbarvalue"] : "0.015"), 0.015);
+                mv.pct = clamp_v((double)(g_wasapi_bands[bi] * vis_gain), (double)min_b, 1.0);
+            } else {
+                float t = (bar_cnt_var > 1.0f) ? ((float)raw_bi / (bar_cnt_var - 1.0f)) : 0.5f;
+                mv.pct = clamp_v((0.18 + 0.68 * sinf(t * 3.14159f) * (0.55f + 0.45f * sinf(t * 17.0f + 0.6f) * sinf(t * 17.0f + 0.6f))) * vis_gain, 0.06, 0.98);
+            }
+            if (is_shadow) shadow_bar_idx++;
+            else audio_bar_idx++;
+        } else if (sec_l == "meterprogressbar") {
+            /* Keep progress bar cleanly below visualizer bars even when BarHeight or ScaleVisualizer changes! */
+            float dyn_sw = (bar_w_var + bar_gap_var) * (float)bar_cnt_i * scale_vis - bar_gap_var * scale_vis;
+            x = 0.0f;
+            y = bar_h_var * scale_vis + 8.0f * scale_vis;
+            w = std::max(w, dyn_sw + 4.0f * scale_vis);
+            h = std::max(4.0f, 8.0f * scale_vis);
+            rx = x; ry = y; rw = w; rh = h;
+            if (g_audio_preview_mode && mv.pct <= 0.001) mv.pct = 0.42;
+        }
 
         if (meter == "shape") {
             /* Render Shape, Shape2, Shape3, Shape4... in numeric order! */
@@ -1201,36 +1909,86 @@ static void render_skin_d2d(ID2D1RenderTarget *rt, ID2D1SolidColorBrush *br,
                     shapes.push_back({ atoi(kv.first.c_str() + 5), kv.second });
             }
             std::sort(shapes.begin(), shapes.end(), [](const std::pair<int, std::string> &a, const std::pair<int, std::string> &b){ return a.first < b.first; });
-            float d0=0,d1=0,d2=0,d3=0; bool da=false;
             float smin_x=1e9f, smin_y=1e9f, smax_x=-1e9f, smax_y=-1e9f; bool sany=false;
             for (const auto &sp : shapes) {
-                draw_single_shape(rt, br, x, y, sp.second, skin, vals, opacity, true, d0, d1, d2, d3, da);
+                float d0=1e9f, d1=1e9f, d2=-1e9f, d3=-1e9f; bool da=false;
+                draw_single_shape(rt, br, x, y, sp.second, &sec, skin, vals, opacity, true, d0, d1, d2, d3, da);
                 if (da) { smin_x = std::min(smin_x, d0); smin_y = std::min(smin_y, d1); smax_x = std::max(smax_x, d2); smax_y = std::max(smax_y, d3); sany = true; }
             }
-            int sact = parse_media_click_action(sec.get("LeftMouseUpAction"));
-            if (sact == 6 && sany && smax_x > smin_x) {
-                /* Generous 24px-tall seekbar hitbox so hovering & clicking the thin bar feels effortless! */
-                float cy = (smin_y + smax_y) * 0.5f;
-                float hh = std::max(12.0f, (smax_y - smin_y) * 0.5f + 6.0f);
+            if (sany) { rx = smin_x; ry = smin_y; rw = smax_x - smin_x; rh = smax_y - smin_y; }
+            std::string raw_dn = sec.get("LeftMouseDownAction");
+            std::string raw_up = sec.get("LeftMouseUpAction");
+            std::string raw_dr = sec.get("LeftMouseDragAction");
+            std::string raw_su = sec.get("MouseScrollUpAction");
+            std::string raw_sd = sec.get("MouseScrollDownAction");
+            std::string raw_act = !raw_up.empty() ? raw_up : raw_dn;
+            int sact = parse_media_click_action(raw_act);
+            if ((!raw_act.empty() || !raw_dr.empty() || !raw_su.empty() || !raw_sd.empty()) && sany && smax_x > smin_x) {
                 ClickZone cz;
-                cz.x = smin_x - skin.origin_x;
-                cz.y = (cy - hh) - skin.origin_y;
-                cz.w = (smax_x - smin_x);
-                cz.h = hh * 2.0f;
-                cz.action = 6;
+                cz.meter_name = sec_l;
+                if (sact == 6 || (smax_y - smin_y) < 18.0f) {
+                    /* Generous 24px-tall seekbar / slider hitbox! */
+                    float cy = (smin_y + smax_y) * 0.5f;
+                    float hh = std::max(12.0f, (smax_y - smin_y) * 0.5f + 6.0f);
+                    cz.x = smin_x - skin.origin_x;
+                    cz.y = (cy - hh) - skin.origin_y;
+                    cz.w = (smax_x - smin_x);
+                    cz.h = hh * 2.0f;
+                    cz.action = (sact == 6) ? 6 : 7;
+                } else {
+                    cz.x = smin_x - skin.origin_x;
+                    cz.y = smin_y - skin.origin_y;
+                    cz.w = smax_x - smin_x;
+                    cz.h = smax_y - smin_y;
+                    cz.action = (sact > 0) ? sact : 7;
+                }
+                cz.raw_action = raw_act;
+                cz.down_action = raw_dn;
+                cz.up_action = raw_up;
+                cz.drag_action = raw_dr;
+                cz.scroll_up = raw_su;
+                cz.scroll_down = raw_sd;
                 skin.click_zones.push_back(cz);
             }
+            {
+                std::string ov = sec.get("MouseOverAction"), lv = sec.get("MouseLeaveAction");
+                if ((!ov.empty() || !lv.empty()) && sany && smax_x > smin_x) {
+                    float cy = (smin_y + smax_y) * 0.5f;
+                    float hh = std::max(12.0f, (smax_y - smin_y) * 0.5f + 6.0f);
+                    HoverZone hz;
+                    hz.x = smin_x - skin.origin_x;
+                    hz.y = ((smax_y - smin_y) < 18.0f ? (cy - hh) : smin_y) - skin.origin_y;
+                    hz.w = smax_x - smin_x;
+                    hz.h = (smax_y - smin_y) < 18.0f ? hh * 2.0f : (smax_y - smin_y);
+                    hz.id = sec_l;
+                    hz.over_action = ov;
+                    hz.leave_action = lv;
+                    skin.hover_zones.push_back(hz);
+                }
+            }
         } else if (meter == "bar") {
-            D2D1_COLOR_F bg = parse_rgba(skin.subst(sec.get("SolidColor")), D2D1::ColorF(1, 1, 1, 0.14f));
+            std::string ori = lower_s(sec.get("BarOrientation"));
+            bool vertical = (ori == "vertical") || is_auto_audio_bar;
+            D2D1_COLOR_F bg = parse_rgba(skin.subst(sec.get("SolidColor")), is_auto_audio_bar ? D2D1::ColorF(0, 0, 0, 0) : D2D1::ColorF(1, 1, 1, 0.14f));
             D2D1_COLOR_F fg = parse_rgba(skin.subst(sec.get("BarColor")), D2D1::ColorF(0.48f, 0.72f, 1.0f, 0.94f));
-            float rad = (float)atof(skin.subst(sec.get("CornerRadius", "3")).c_str());
+            float rad = (float)atof(skin.subst(sec.get("CornerRadius", vertical ? "0" : "3")).c_str());
             bg.a *= opacity; fg.a *= opacity;
-            br->SetColor(bg);
-            rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x, y, x + w, y + h), rad, rad), br);
-            float fw = std::max(0.0f, std::min(w, w * (float)mv.pct));
-            if (fw > 0.5f) {
-                br->SetColor(fg);
-                rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x, y, x + fw, y + h), rad, rad), br);
+            if (bg.a > 0.004f && w > 0.5f && h > 0.5f) {
+                br->SetColor(bg);
+                rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x, y, x + w, y + h), rad, rad), br);
+            }
+            if (vertical) {
+                float fh = std::max(0.0f, std::min(h, h * (float)mv.pct));
+                if (fh > 0.5f && w > 0.5f) {
+                    br->SetColor(fg);
+                    rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x, y + h - fh, x + w, y + h), rad, rad), br);
+                }
+            } else {
+                float fw = std::max(0.0f, std::min(w, w * (float)mv.pct));
+                if (fw > 0.5f && h > 0.5f) {
+                    br->SetColor(fg);
+                    rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x, y, x + fw, y + h), rad, rad), br);
+                }
             }
         } else if (meter == "roundline") {
             float rad = (float)atof(skin.subst(sec.get("LineLength", "28")).c_str());
@@ -1280,6 +2038,43 @@ static void render_skin_d2d(ID2D1RenderTarget *rt, ID2D1SolidColorBrush *br,
                 }
             }
         } else if (meter == "image") {
+            std::string raw_img_act = !sec.get("LeftMouseUpAction").empty()
+                                    ? sec.get("LeftMouseUpAction") : sec.get("LeftMouseDownAction");
+            std::string scs = skin.subst(sec.get("SolidColor"));
+            if (!scs.empty() && w > 0.5f && h > 0.5f) {
+                D2D1_COLOR_F sc = parse_rgba(scs, D2D1::ColorF(0, 0, 0, 0));
+                if (sc.a > 0.004f) {
+                    sc.a *= opacity;
+                    br->SetColor(sc);
+                    rt->FillRectangle(D2D1::RectF(x, y, x + w, y + h), br);
+                }
+                if (!raw_img_act.empty() && sec.get("ImageName").empty()) {
+                    int cact = parse_media_click_action(raw_img_act);
+                    ClickZone cz;
+                    cz.meter_name = sec_l;
+                    cz.x = x - skin.origin_x;
+                    cz.y = y - skin.origin_y;
+                    cz.w = w; cz.h = h;
+                    cz.action = (cact > 0) ? cact : 7;
+                    cz.raw_action = raw_img_act;
+                    cz.down_action = sec.get("LeftMouseDownAction");
+                    cz.up_action = sec.get("LeftMouseUpAction");
+                    skin.click_zones.push_back(cz);
+                }
+            }
+            {
+                std::string ov = sec.get("MouseOverAction"), lv = sec.get("MouseLeaveAction");
+                if ((!ov.empty() || !lv.empty()) && w > 0.5f && h > 0.5f) {
+                    HoverZone hz;
+                    hz.x = x - skin.origin_x;
+                    hz.y = y - skin.origin_y;
+                    hz.w = w; hz.h = h;
+                    hz.id = sec_l;
+                    hz.over_action = ov;
+                    hz.leave_action = lv;
+                    skin.hover_zones.push_back(hz);
+                }
+            }
             std::string ip = resolve_image_path(sec, skin, vals);
             if (!ip.empty() && g_wwic) {
                 IWICBitmapDecoder *dec = nullptr;
@@ -1321,15 +2116,22 @@ static void render_skin_d2d(ID2D1RenderTarget *rt, ID2D1SolidColorBrush *br,
                             else if (dh > 0.5f && dw <= 0.5f) dw = dh * (iw / ih);
                             else if (dw <= 0.5f && dh <= 0.5f) { dw = iw; dh = ih; }
                             rt->DrawBitmap(bmp, D2D1::RectF(x, y, x + dw, y + dh), opacity);
-                            int cact = parse_media_click_action(sec.get("LeftMouseUpAction"));
-                            if (cact > 0) {
-                                /* Generous +12px padding around Prev/Play/Next buttons so clicking & hover cursor feel instant! */
+                            rw = dw; rh = dh;
+                            std::string raw_ia = !sec.get("LeftMouseUpAction").empty()
+                                               ? sec.get("LeftMouseUpAction") : sec.get("LeftMouseDownAction");
+                            int cact = parse_media_click_action(raw_ia);
+                            if (!raw_ia.empty()) {
+                                /* Generous +12px padding around buttons so clicking & hover cursor feel instant! */
                                 ClickZone cz;
+                                cz.meter_name = sec_l;
                                 cz.x = x - skin.origin_x - 12.0f;
                                 cz.y = y - skin.origin_y - 12.0f;
                                 cz.w = dw + 24.0f;
                                 cz.h = dh + 24.0f;
-                                cz.action = cact;
+                                cz.action = (cact > 0) ? cact : 7;
+                                cz.raw_action = raw_ia;
+                                cz.down_action = sec.get("LeftMouseDownAction");
+                                cz.up_action = sec.get("LeftMouseUpAction");
                                 skin.click_zones.push_back(cz);
                             }
                             bmp->Release();
@@ -1357,6 +2159,12 @@ static void render_skin_d2d(ID2D1RenderTarget *rt, ID2D1SolidColorBrush *br,
             }
             if (align.find("bottom") != std::string::npos) dy -= th;
 
+            float pad_l = 0, pad_t = 0, pad_r = 0, pad_b = 0;
+            {
+                std::string pd = skin.subst(sec.get("Padding"));
+                if (!pd.empty()) sscanf(pd.c_str(), "%f,%f,%f,%f", &pad_l, &pad_t, &pad_r, &pad_b);
+            }
+            float bx = dx, by = dy, bw_s = tw + pad_l + pad_r, bh_s = th + pad_t + pad_b;
             std::string scs = skin.subst(sec.get("SolidColor"));
             if (!scs.empty()) {
                 D2D1_COLOR_F sc = parse_rgba(scs, D2D1::ColorF(0, 0, 0, 0));
@@ -1364,25 +2172,117 @@ static void render_skin_d2d(ID2D1RenderTarget *rt, ID2D1SolidColorBrush *br,
                     sc.a *= opacity;
                     float cr = (float)atof(skin.subst(sec.get("CornerRadius", "0")).c_str());
                     br->SetColor(sc);
-                    rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(dx, dy, dx + tw, dy + th), cr, cr), br);
+                    rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(bx, by, bx + bw_s, by + bh_s), cr, cr), br);
                 }
             }
-            std::string ecs = skin.subst(sec.get("FontEffectColor"));
-            if (!ecs.empty()) {
-                D2D1_COLOR_F ec = parse_rgba(ecs, D2D1::ColorF(0, 0, 0, 0.5f));
+            std::string seff = lower_s(skin.subst(sec.get("StringEffect")));
+            if (seff == "border") {
+                D2D1_COLOR_F ec = parse_rgba(skin.subst(sec.get("FontEffectColor")), D2D1::ColorF(0, 0, 0, 0.95f));
                 ec.a *= opacity;
                 br->SetColor(ec);
-                rt->DrawTextLayout(D2D1::Point2F(dx + 1.0f, dy + 1.5f), lay, br);
+                static const float kOff[4][2] = { {-1.5f,0}, {1.5f,0}, {0,-1.5f}, {0,1.5f} };
+                for (int oi = 0; oi < 4; oi++)
+                    rt->DrawTextLayout(D2D1::Point2F(dx + pad_l + kOff[oi][0], dy + pad_t + kOff[oi][1]), lay, br);
+            } else if (seff == "shadow") {
+                D2D1_COLOR_F ec = parse_rgba(skin.subst(sec.get("FontEffectColor")), D2D1::ColorF(0, 0, 0, 0.55f));
+                ec.a *= opacity;
+                br->SetColor(ec);
+                rt->DrawTextLayout(D2D1::Point2F(dx + pad_l + 2.0f, dy + pad_t + 2.0f), lay, br);
+            } else if (ino.has_shadow) {
+                D2D1_COLOR_F ec = ino.shadow_color;
+                ec.a *= opacity;
+                br->SetColor(ec);
+                rt->DrawTextLayout(D2D1::Point2F(dx + pad_l + ino.shadow_dx, dy + pad_t + ino.shadow_dy), lay, br);
+            } else {
+                std::string ecs = skin.subst(sec.get("FontEffectColor"));
+                if (!ecs.empty()) {
+                    D2D1_COLOR_F ec = parse_rgba(ecs, D2D1::ColorF(0, 0, 0, 0.5f));
+                    ec.a *= opacity;
+                    br->SetColor(ec);
+                    rt->DrawTextLayout(D2D1::Point2F(dx + pad_l + 1.0f, dy + pad_t + 1.5f), lay, br);
+                }
             }
             D2D1_COLOR_F fc = ino.has_color ? ino.color
                 : parse_rgba(skin.subst(sec.get("FontColor")), D2D1::ColorF(0.93f, 0.93f, 0.95f, 0.95f));
             fc.a *= opacity;
             br->SetColor(fc);
-            rt->DrawTextLayout(D2D1::Point2F(dx, dy), lay, br);
+            rt->DrawTextLayout(D2D1::Point2F(dx + pad_l, dy + pad_t), lay, br);
             lay->Release();
+            rx = bx; ry = by; rw = (w > 4.0f) ? w : bw_s; rh = (h > 4.0f) ? h : bh_s;
+            std::string raw_sa = !sec.get("LeftMouseUpAction").empty()
+                               ? sec.get("LeftMouseUpAction") : sec.get("LeftMouseDownAction");
+            if (!raw_sa.empty()) {
+                int cact = parse_media_click_action(raw_sa);
+                ClickZone cz;
+                cz.meter_name = sec_l;
+                cz.x = rx - skin.origin_x - 4.0f;
+                cz.y = ry - skin.origin_y - 2.0f;
+                cz.w = rw + 8.0f;
+                cz.h = rh + 4.0f;
+                cz.action = (cact > 0) ? cact : 7;
+                cz.raw_action = raw_sa;
+                cz.down_action = sec.get("LeftMouseDownAction");
+                cz.up_action = sec.get("LeftMouseUpAction");
+                skin.click_zones.push_back(cz);
+            }
+            {
+                std::string ov = sec.get("MouseOverAction"), lv = sec.get("MouseLeaveAction");
+                if (!ov.empty() || !lv.empty()) {
+                    HoverZone hz;
+                    hz.x = rx - skin.origin_x - 4.0f;
+                    hz.y = ry - skin.origin_y - 2.0f;
+                    hz.w = rw + 8.0f;
+                    hz.h = rh + 4.0f;
+                    hz.id = sec_l;
+                    hz.over_action = ov;
+                    hz.leave_action = lv;
+                    skin.hover_zones.push_back(hz);
+                }
+            }
+        }
+        /* Rainmeter EXACT relative-anchor semantics: keep declared (x, y) before StringAlign! */
+        prev_x = x; prev_y = y; prev_w = rw; prev_h = rh;
+        rects[sec_l] = { rx, ry, rw, rh };
+    }
+    skin.last_rects = rects;
+    skin.last_vals = vals;
+    rt->SetTransform(saved_xf);
+}
+
+static void apply_static_preview_bangs(ParsedSkin &skin, const std::string &raw_act,
+                                       const std::map<std::string, MVal> &vals) {
+    if (raw_act.empty()) return;
+    std::string act = trim(subst_measures(skin.subst(raw_act), vals));
+    size_t p = 0;
+    while (p < act.size()) {
+        size_t ob = act.find('[', p); if (ob == std::string::npos) break;
+        int depth = 1; size_t cb = ob + 1;
+        while (cb < act.size() && depth > 0) { if (act[cb] == '[') depth++; else if (act[cb] == ']') depth--; cb++; }
+        if (depth != 0) break;
+        std::string inner = trim(act.substr(ob + 1, (cb - 1) - (ob + 1)));
+        p = cb;
+        if (inner.empty() || inner[0] != '!') continue;
+        std::vector<std::string> a;
+        for (size_t i = 0; i < inner.size(); ) {
+            while (i < inner.size() && (inner[i] == ' ' || inner[i] == '\t')) i++;
+            if (i >= inner.size()) break;
+            if (inner[i] == '"') { i++; size_t st = i; while (i < inner.size() && inner[i] != '"') i++; a.push_back(inner.substr(st, i - st)); if (i < inner.size()) i++; }
+            else { size_t st = i; while (i < inner.size() && inner[i] != ' ' && inner[i] != '\t') i++; a.push_back(inner.substr(st, i - st)); }
+        }
+        if (a.empty()) continue;
+        std::string op = lower_s(a[0]);
+        if (op == "!showmeter" && a.size() >= 2) {
+            for (auto &s : skin.sections) if (_stricmp(s.name.c_str(), a[1].c_str()) == 0) s.kv["hidden"] = "0";
+        } else if (op == "!hidemeter" && a.size() >= 2) {
+            for (auto &s : skin.sections) if (_stricmp(s.name.c_str(), a[1].c_str()) == 0) s.kv["hidden"] = "1";
+        } else if (op == "!setoption" && a.size() >= 4) {
+            std::string k = lower_s(a[2]);
+            for (auto &s : skin.sections) if (_stricmp(s.name.c_str(), a[1].c_str()) == 0) s.kv[k] = a[3];
+        } else if (op == "!setvariable" && a.size() >= 3) {
+            if (!(a[2].size() >= 2 && a[2].front() == '[' && a[2].back() == ']'))
+                skin.vars[lower_s(a[1])] = a[2];
         }
     }
-    rt->SetTransform(saved_xf);
 }
 
 extern "C" bool purr_win_widgets_render_preview(const char *ini_path, const char *png_out) {
@@ -1413,6 +2313,32 @@ extern "C" bool purr_win_widgets_render_preview(const char *ini_path, const char
     sys.media_pos_sec = 74.0;
     sys.media_dur_sec = 212.0;
     sys.media_pct = 35.0;
+    /* Apply OnRefreshAction + initial measure IfCondition/IfEqual/IfBelow states so previews match live 1:1! */
+    std::map<std::string, MVal> pvals;
+    for (const auto &sec : skin.sections)
+        if (!sec.get("Measure").empty()) pvals[lower_s(sec.name)] = eval_measure(sec, skin, sys);
+    if (!skin.on_refresh_action.empty()) apply_static_preview_bangs(skin, skin.on_refresh_action, pvals);
+    for (const auto &sec : skin.sections) {
+        if (sec.get("Measure").empty()) continue;
+        std::string sn_l = lower_s(sec.name);
+        if (skin.disabled_measures.count(sn_l) && skin.disabled_measures[sn_l]) continue;
+        for (int ci = 1; ci <= 8; ci++) {
+            std::string ck = (ci == 1) ? "IfCondition" : ("IfCondition" + std::to_string(ci));
+            std::string cond = sec.get(ck.c_str());
+            if (cond.empty()) continue;
+            bool truth = eval_expr(subst_measures(skin.subst(cond), pvals), 0.0) != 0.0;
+            std::string tk = (ci == 1) ? "IfTrueAction" : ("IfTrueAction" + std::to_string(ci));
+            std::string fk = (ci == 1) ? "IfFalseAction" : ("IfFalseAction" + std::to_string(ci));
+            std::string act = truth ? sec.get(tk.c_str()) : sec.get(fk.c_str());
+            if (!act.empty()) apply_static_preview_bangs(skin, act, pvals);
+        }
+        std::string eq_s = sec.get("IfEqualValue");
+        if (!eq_s.empty() && fabs(pvals[sn_l].num - eval_expr(skin.subst(eq_s), 0.0)) < 1e-6)
+            apply_static_preview_bangs(skin, sec.get("IfEqualAction"), pvals);
+        std::string bl_s = sec.get("IfBelowValue");
+        if (!bl_s.empty() && pvals[sn_l].num < eval_expr(skin.subst(bl_s), 0.0))
+            apply_static_preview_bangs(skin, sec.get("IfBelowAction"), pvals);
+    }
     compute_tight_bounds(skin, sys);
     float pad = skin.has_shape ? 4.0f : 12.0f;
     int pw = (int)std::ceil(skin.w + pad * 2.0f), ph = (int)std::ceil(skin.h + pad * 2.0f);
@@ -1432,7 +2358,9 @@ extern "C" bool purr_win_widgets_render_preview(const char *ini_path, const char
             rt->BeginDraw();
             rt->Clear(D2D1::ColorF(0.08f, 0.08f, 0.095f, 1.0f));
             rt->SetTransform(D2D1::Matrix3x2F::Translation(pad, pad));
+            g_audio_preview_mode = true;
             render_skin_d2d(rt, br, skin, sys, 1.0f);
+            g_audio_preview_mode = false;
             rt->EndDraw();
             IWICStream *st = nullptr; IWICBitmapEncoder *enc = nullptr; IWICBitmapFrameEncode *fr = nullptr;
             std::wstring wp = u8w(png_out);
@@ -1464,30 +2392,574 @@ extern "C" bool purr_win_widgets_render_preview(const char *ini_path, const char
 #define EDIT_PAD_R 14
 #define EDIT_PAD_B 14
 
+static SysMetrics g_ww_sys;
 struct WinWidget {
     std::string id, title, skin_path, anchor;
     bool enabled = false, click_through = true;
     int x = 28, y = 28, opacity_pct = 100, sx_pct = 100, sy_pct = 100, refresh_ms = 1000;
     ParsedSkin skin;
+    RmSkin *rm_skin = nullptr; /* Shared C11 Rainmeter + sandboxed Lua 5.4.7 script host */
+    bool has_lua_script = false;
     HWND hwnd = nullptr;
     POINT drag_off = {};
     POINT resize_start = {};
     int resize_start_sx = 100, resize_start_sy = 100;
     int drag_mode = -1; /* -1=none, 0=move, 1=corner uniform, 2=right width, 3=bottom height */
+    bool tracking_leave = false;
+    std::map<std::string, std::string> active_hovers;
+    std::string active_mouse_measure;
+    std::string active_drag_action;
+    std::string active_drag_up_action;
+    bool mouse_captured_slider = false;
+    float mouse_x = 0.0f, mouse_y = 0.0f;
+    bool cond_running = false;
     int last_min = -1;
     int last_edit = -1;
     int last_sx = -1, last_sy = -1;
 };
 
+static std::string subst_mouse_and_meters(WinWidget *w, std::string s) {
+    if (!w) return s;
+    s = w->skin.subst(s);
+    char mx_b[32], my_b[32], mxp_b[32], myp_b[32];
+    snprintf(mx_b, sizeof(mx_b), "%.2f", w->mouse_x);
+    snprintf(my_b, sizeof(my_b), "%.2f", w->mouse_y);
+    float pw = std::max(1.0f, w->skin.w), ph = std::max(1.0f, w->skin.h);
+    snprintf(mxp_b, sizeof(mxp_b), "%.2f", clamp_v(w->mouse_x / pw * 100.0f, 0.0f, 100.0f));
+    snprintf(myp_b, sizeof(myp_b), "%.2f", clamp_v(w->mouse_y / ph * 100.0f, 0.0f, 100.0f));
+    auto rep_all = [&](const char *tok, const char *val) {
+        size_t p = 0, tl = strlen(tok), vl = strlen(val);
+        while ((p = s.find(tok, p)) != std::string::npos) { s.replace(p, tl, val); p += vl; }
+    };
+    rep_all("$MouseX:%$", mxp_b); rep_all("$mousex:%$", mxp_b);
+    rep_all("$MouseY:%$", myp_b); rep_all("$mousey:%$", myp_b);
+    rep_all("$MouseX$", mx_b);    rep_all("$mousex$", mx_b);
+    rep_all("$MouseY$", my_b);    rep_all("$mousey$", my_b);
+    s = subst_measures(s, w->skin.last_vals, &w->skin.last_rects);
+    return s;
+}
+
+static std::string eval_bang_value(WinWidget *w, const std::string &raw) {
+    std::string s = trim(subst_mouse_and_meters(w, raw));
+    if (s.size() >= 2 && s.front() == '(' && s.back() == ')') {
+        double v = eval_expr(s, 0.0);
+        char b[64];
+        if (fabs(v - floor(v + 0.5)) < 1e-6) snprintf(b, sizeof(b), "%.0f", v);
+        else {
+            snprintf(b, sizeof(b), "%.4f", v);
+            size_t len = strlen(b);
+            while (len > 0 && b[len - 1] == '0') b[--len] = '\0';
+            if (len > 0 && b[len - 1] == '.') b[--len] = '\0';
+        }
+        return b;
+    }
+    return s;
+}
+
+static void refresh_skin_vals(WinWidget *w) {
+    if (!w) return;
+    w->skin.last_vals.clear();
+    for (const auto &sec : w->skin.sections) {
+        if (!sec.get("Measure").empty())
+            w->skin.last_vals[lower_s(sec.name)] = eval_measure(sec, w->skin, g_ww_sys);
+    }
+}
+
+static void exec_rm_bang_chain(WinWidget *w, const std::string &raw_action);
+static void run_measure_conditions(WinWidget *w, const std::string &only_name = "", bool allow_activate = false);
+
+static void show_inline_input_box(WinWidget *w, const IniSection &sec) {
+    if (!w || !w->hwnd) return;
+    std::string cmd1 = sec.get("Command1");
+    if (cmd1.empty()) return;
+    float sx = std::max(0.4f, w->sx_pct / 100.0f);
+    float sy = std::max(0.4f, w->sy_pct / 100.0f);
+    int ix = (int)lroundf(((float)eval_expr(subst_mouse_and_meters(w, sec.get("X", "0")), 0.0) - w->skin.origin_x) * sx);
+    int iy = (int)lroundf(((float)eval_expr(subst_mouse_and_meters(w, sec.get("Y", "0")), 0.0) - w->skin.origin_y) * sy);
+    int iw = std::max(48, (int)lroundf((float)eval_expr(subst_mouse_and_meters(w, sec.get("W", "64")), 64.0) * sx));
+    int ih = std::max(22, (int)lroundf((float)eval_expr(subst_mouse_and_meters(w, sec.get("H", "22")), 22.0) * sy));
+    std::string defv = w->skin.subst(sec.get("DefaultValue"));
+    HWND edit = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"EDIT", u8w(defv).c_str(),
+                                WS_POPUP | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL | ES_RIGHT,
+                                0, 0, iw, ih, w->hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!edit) return;
+    RECT wr = {}; GetWindowRect(w->hwnd, &wr);
+    SetWindowPos(edit, HWND_TOPMOST, wr.left + ix, wr.top + iy, iw, ih, SWP_SHOWWINDOW);
+    SetForegroundWindow(edit); SetFocus(edit);
+    SendMessageW(edit, EM_SETSEL, 0, -1);
+    HFONT hf = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                           OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    if (hf) SendMessageW(edit, WM_SETFONT, (WPARAM)hf, TRUE);
+    bool commit = false;
+    MSG m;
+    while (IsWindow(edit)) {
+        if (!GetMessageW(&m, nullptr, 0, 0)) break;
+        if (m.hwnd == edit && m.message == WM_KEYDOWN) {
+            if (m.wParam == VK_RETURN) { commit = true; break; }
+            if (m.wParam == VK_ESCAPE) { commit = false; break; }
+        }
+        if (m.hwnd == edit && m.message == WM_KILLFOCUS) { commit = false; break; }
+        TranslateMessage(&m); DispatchMessageW(&m);
+    }
+    if (commit) {
+        wchar_t buf[256] = L"";
+        GetWindowTextW(edit, buf, ARRAYSIZE(buf));
+        std::string uval = wu8(buf);
+        size_t p = 0;
+        while ((p = cmd1.find("$UserInput$", p)) != std::string::npos) { cmd1.replace(p, 11, uval); p += uval.size(); }
+        exec_rm_bang_chain(w, cmd1);
+    }
+    if (IsWindow(edit)) DestroyWindow(edit);
+    if (hf) DeleteObject(hf);
+}
+
+static void exec_rm_bang_chain(WinWidget *w, const std::string &raw_action);
+static void on_rm_lua_bang(void *ud, const char *bang_cmd) {
+    WinWidget *w = (WinWidget *)ud;
+    if (w && bang_cmd && bang_cmd[0]) exec_rm_bang_chain(w, bang_cmd);
+}
+static void destroy_widget_lua(WinWidget *w) {
+    if (!w || !w->rm_skin) return;
+    for (int i = 0; i < w->rm_skin->num_measures; i++) {
+        if (w->rm_skin->measures[i].lua_ctx) {
+            rm_lua_destroy((RmLuaCtx *)w->rm_skin->measures[i].lua_ctx);
+            w->rm_skin->measures[i].lua_ctx = nullptr;
+        }
+    }
+    free(w->rm_skin);
+    w->rm_skin = nullptr;
+    w->has_lua_script = false;
+}
+static void fill_rm_metrics_from_win(const SysMetrics &sys, RmMetrics &m) {
+    memset(&m, 0, sizeof(m));
+    m.cpu_total = sys.cpu_pct;
+    MEMORYSTATUSEX ms = { sizeof(ms) };
+    if (GlobalMemoryStatusEx(&ms)) {
+        m.ram_total_bytes = (double)ms.ullTotalPhys;
+        m.ram_used_bytes = (double)(ms.ullTotalPhys - ms.ullAvailPhys);
+        m.swap_total_bytes = (double)ms.ullTotalPageFile;
+        m.swap_used_bytes = (double)(ms.ullTotalPageFile - ms.ullAvailPageFile);
+    }
+    m.uptime_sec = sys.uptime_sec;
+    m.net_in_bps = sys.net_in_bps;
+    m.net_out_bps = sys.net_out_bps;
+    m.battery_present = 1;
+    m.battery_pct = sys.bat_pct;
+    SYSTEM_POWER_STATUS sps = {};
+    if (GetSystemPowerStatus(&sps)) {
+        m.ac_online = (sps.ACLineStatus == 1) ? 1 : 0;
+        if (sps.BatteryFlag == 128) m.battery_present = 0;
+    }
+    m.has_media = (sys.media_state > 0 || !sys.media_title.empty()) ? 1 : 0;
+    strncpy(m.media_title, sys.media_title.c_str(), sizeof(m.media_title) - 1);
+    strncpy(m.media_artist, sys.media_artist.c_str(), sizeof(m.media_artist) - 1);
+    strncpy(m.media_album, sys.media_album.c_str(), sizeof(m.media_album) - 1);
+    strncpy(m.media_status, sys.media_state == 1 ? "Playing" : (sys.media_state == 2 ? "Paused" : "Stopped"), sizeof(m.media_status) - 1);
+    m.media_pos_sec = sys.media_pos_sec;
+    m.media_len_sec = sys.media_dur_sec;
+    m.media_progress = clamp_v(sys.media_pct / 100.0, 0.0, 1.0);
+    m.audio_active = g_wasapi_running ? 1 : 0;
+    m.audio_rms = (double)g_wasapi_rms;
+    for (int i = 0; i < 64; i++) m.audio_bands[i] = (double)g_wasapi_bands[i];
+}
+static void init_widget_rm_and_lua(WinWidget *w) {
+    if (!w) return;
+    destroy_widget_lua(w);
+    w->rm_skin = (RmSkin *)calloc(1, sizeof(RmSkin));
+    if (!w->rm_skin) return;
+    int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+    if (rm_load_skin(w->skin_path.c_str(), sw, sh, w->rm_skin) != 0) {
+        free(w->rm_skin); w->rm_skin = nullptr; return;
+    }
+    for (int i = 0; i < w->rm_skin->num_measures; i++) {
+        RmMeasure *ms = &w->rm_skin->measures[i];
+        if (ms->kind == RM_M_SCRIPT && ms->script_path[0]) {
+            RmLuaCtx *ctx = rm_lua_create(ms->script_path, w->rm_skin, on_rm_lua_bang, w);
+            if (ctx) { ms->lua_ctx = ctx; rm_lua_call_init(ctx); w->has_lua_script = true; }
+        }
+    }
+}
+static void sync_widget_rm_and_lua(WinWidget *w) {
+    if (!w || !w->rm_skin) return;
+    RmMetrics rm;
+    fill_rm_metrics_from_win(g_ww_sys, rm);
+    int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+    rm_update_skin(w->rm_skin, &rm, sw, sh);
+    if (!w->has_lua_script) return;
+    for (int i = 0; i < w->rm_skin->num_measures; i++) {
+        RmMeasure *ms = &w->rm_skin->measures[i];
+        if (ms->kind == RM_M_SCRIPT && ms->lua_ctx) {
+            double nv = 0.0; char sv[RM_MAX_STR] = "";
+            if (rm_lua_call_update((RmLuaCtx *)ms->lua_ctx, &nv, sv, sizeof(sv))) {
+                ms->num_val = nv;
+                strncpy(ms->text_val, sv, sizeof(ms->text_val) - 1);
+                ms->text_val[sizeof(ms->text_val) - 1] = '\0';
+            }
+        }
+    }
+    for (int i = 0; i < w->rm_skin->num_meters; i++) {
+        const RmMeter *rmt = &w->rm_skin->meters[i];
+        for (auto &sec : w->skin.sections) {
+            if (_stricmp(sec.name.c_str(), rmt->name) != 0) continue;
+            sec.kv["hidden"] = rmt->hidden ? "1" : "0";
+            if (rmt->kind == RM_T_STRING && rmt->text[0]) sec.kv["text"] = rmt->text;
+            break;
+        }
+    }
+}
+static std::vector<std::string> tokenize_bang_args(const std::string &cmd) {
+    std::vector<std::string> out;
+    size_t i = 0, n = cmd.size();
+    while (i < n) {
+        while (i < n && (cmd[i] == ' ' || cmd[i] == '\t')) i++;
+        if (i >= n) break;
+        if (cmd[i] == '"') {
+            i++; std::string tok;
+            while (i < n && cmd[i] != '"') tok.push_back(cmd[i++]);
+            if (i < n && cmd[i] == '"') i++;
+            out.push_back(tok);
+        } else {
+            size_t st = i;
+            while (i < n && cmd[i] != ' ' && cmd[i] != '\t') i++;
+            out.push_back(cmd.substr(st, i - st));
+        }
+    }
+    return out;
+}
+static void exec_single_rm_bang(WinWidget *w, const std::string &raw_cmd);
+static void paint_widget_layered(WinWidget *w);
+static std::wstring get_widgets_cfg_path(void);
+static volatile LONG g_ww_reload = 0;
+static DWORD g_ww_tid = 0;
 static std::vector<WinWidget *> g_ww;
+static WinWidget *g_ww_selected = nullptr;
+static volatile LONG g_ww_edit = 0;
+static void exec_rm_bang_chain_ex(WinWidget *w, const std::string &raw_action, bool skip_activate) {
+    if (!w || raw_action.empty()) return;
+    std::string act = trim(subst_mouse_and_meters(w, raw_action));
+    if (act.empty()) return;
+    if (lower_s(act).rfind("http://", 0) == 0 || lower_s(act).rfind("https://", 0) == 0) {
+        ShellExecuteW(nullptr, L"open", u8w(act).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        return;
+    }
+    size_t p = 0; bool ran_any = false;
+    while (p < act.size()) {
+        size_t ob = act.find('[', p);
+        if (ob == std::string::npos) break;
+        int depth = 1; size_t cb = ob + 1;
+        while (cb < act.size() && depth > 0) {
+            if (act[cb] == '[') depth++; else if (act[cb] == ']') depth--; cb++;
+        }
+        if (depth == 0) {
+            std::string inner = trim(act.substr(ob + 1, (cb - 1) - (ob + 1)));
+            if (!inner.empty() && inner[0] == '!') {
+                std::string li = lower_s(inner);
+                if (skip_activate && (li.rfind("!activateconfig", 0) == 0 || li.rfind("!deactivateconfig", 0) == 0)) {
+                    p = cb; continue;
+                }
+                exec_single_rm_bang(w, inner);
+                ran_any = true;
+            }
+            p = cb;
+        } else break;
+    }
+    if (ran_any) {
+        refresh_skin_vals(w);
+        if (!g_ww_reload && !w->cond_running) {
+            w->skin.bounds_computed = false;
+            paint_widget_layered(w);
+        }
+    }
+}
+static void exec_rm_bang_chain(WinWidget *w, const std::string &raw_action) {
+    exec_rm_bang_chain_ex(w, raw_action, false);
+}
+static void run_measure_conditions(WinWidget *w, const std::string &only_name, bool allow_activate) {
+    if (!w || w->cond_running) return;
+    w->cond_running = true;
+    refresh_skin_vals(w);
+    std::string only_l = lower_s(only_name);
+    for (const auto &sec : w->skin.sections) {
+        if (sec.get("Measure").empty()) continue;
+        std::string sn_l = lower_s(sec.name);
+        if (!only_l.empty() && sn_l != only_l) continue;
+        if (w->skin.disabled_measures.count(sn_l) && w->skin.disabled_measures[sn_l]) continue;
+        const MVal &mv = w->skin.last_vals[sn_l];
+        /* IfCondition / IfCondition2..8 */
+        for (int ci = 1; ci <= 8; ci++) {
+            std::string ck = (ci == 1) ? "IfCondition" : ("IfCondition" + std::to_string(ci));
+            std::string cond = sec.get(ck.c_str());
+            if (cond.empty()) continue;
+            std::string ev_c = subst_mouse_and_meters(w, cond);
+            bool truth = eval_expr(ev_c, 0.0) != 0.0;
+            std::string tk = (ci == 1) ? "IfTrueAction" : ("IfTrueAction" + std::to_string(ci));
+            std::string fk = (ci == 1) ? "IfFalseAction" : ("IfFalseAction" + std::to_string(ci));
+            std::string act = truth ? sec.get(tk.c_str()) : sec.get(fk.c_str());
+            if (!act.empty()) exec_rm_bang_chain_ex(w, act, !allow_activate);
+        }
+        /* IfEqualValue / IfAboveValue / IfBelowValue */
+        std::string eq_s = sec.get("IfEqualValue");
+        if (!eq_s.empty()) {
+            double eq_v = eval_expr(subst_mouse_and_meters(w, eq_s), 0.0);
+            if (fabs(mv.num - eq_v) < 1e-6 && !sec.get("IfEqualAction").empty())
+                exec_rm_bang_chain_ex(w, sec.get("IfEqualAction"), !allow_activate);
+        }
+        std::string ab_s = sec.get("IfAboveValue");
+        if (!ab_s.empty()) {
+            double ab_v = eval_expr(subst_mouse_and_meters(w, ab_s), 0.0);
+            if (mv.num > ab_v && !sec.get("IfAboveAction").empty())
+                exec_rm_bang_chain_ex(w, sec.get("IfAboveAction"), !allow_activate);
+        }
+        std::string bl_s = sec.get("IfBelowValue");
+        if (!bl_s.empty()) {
+            double bl_v = eval_expr(subst_mouse_and_meters(w, bl_s), 0.0);
+            if (mv.num < bl_v && !sec.get("IfBelowAction").empty())
+                exec_rm_bang_chain_ex(w, sec.get("IfBelowAction"), !allow_activate);
+        }
+    }
+    w->cond_running = false;
+}
+static void propagate_var_to_siblings(WinWidget *w, const std::string &target_ini,
+                                      const std::string &key, const std::string &val);
+static void exec_single_rm_bang(WinWidget *w, const std::string &raw_cmd) {
+    auto args = tokenize_bang_args(raw_cmd);
+    if (args.empty()) return;
+    std::string op = lower_s(args[0]);
+    if (op == "!setvariable" && args.size() >= 3) {
+        std::string ev = eval_bang_value(w, args[2]);
+        if (!(ev.size() >= 2 && ev.front() == '[' && ev.back() == ']')) {
+            w->skin.vars[lower_s(args[1])] = ev;
+            if (w->rm_skin) rm_set_var(w->rm_skin, args[1].c_str(), ev.c_str());
+        }
+    } else if (op == "!writekeyvalue" && args.size() >= 4) {
+        std::string ev = eval_bang_value(w, args[3]);
+        std::string target = (args.size() >= 5) ? w->skin.subst(args[4]) : w->skin_path;
+        for (char &c : target) if (c == '/') c = '\\';
+        if (target.find(':') == std::string::npos && !target.empty() && target[0] != '\\')
+            target = w->skin.ini_dir + "\\" + target;
+        WritePrivateProfileStringW(u8w(args[1]).c_str(), u8w(args[2]).c_str(),
+                                   u8w(ev).c_str(), u8w(target).c_str());
+        if (lower_s(args[1]) == "variables") {
+            w->skin.vars[lower_s(args[2])] = ev;
+            if (w->rm_skin) rm_set_var(w->rm_skin, args[2].c_str(), ev.c_str());
+            propagate_var_to_siblings(w, target, args[2], ev);
+        }
+    } else if (op == "!enablemeasure" && args.size() >= 2) {
+        std::string ml = lower_s(args[1]);
+        w->skin.disabled_measures[ml] = false;
+        for (const auto &sec : w->skin.sections) {
+            if (lower_s(sec.name) == ml && lower_s(sec.get("Plugin")) == "mouse") {
+                w->active_mouse_measure = ml;
+                break;
+            }
+        }
+    } else if (op == "!disablemeasure" && args.size() >= 2) {
+        std::string ml = lower_s(args[1]);
+        w->skin.disabled_measures[ml] = true;
+        if (w->active_mouse_measure == ml) w->active_mouse_measure.clear();
+    } else if (op == "!togglemeasure" && args.size() >= 2) {
+        std::string ml = lower_s(args[1]);
+        w->skin.disabled_measures[ml] = !w->skin.disabled_measures[ml];
+    } else if ((op == "!disablemeasuregroup" || op == "!enablemeasuregroup") && args.size() >= 2) {
+        bool dis = (op == "!disablemeasuregroup");
+        std::string grp = lower_s(args[1]);
+        for (const auto &sec : w->skin.sections) {
+            if (!sec.get("Measure").empty() && lower_s(sec.get("Group")).find(grp) != std::string::npos) {
+                std::string ml = lower_s(sec.name);
+                w->skin.disabled_measures[ml] = dis;
+                if (dis && w->active_mouse_measure == ml) w->active_mouse_measure.clear();
+            }
+        }
+    } else if (op == "!updatemeasure" && args.size() >= 2) {
+        run_measure_conditions(w, args[1], false);
+    } else if (op == "!update" || op == "!updatemeter" || op == "!redraw") {
+        refresh_skin_vals(w);
+    } else if (op == "!showmeter" && args.size() >= 2) {
+        for (auto &sec : w->skin.sections) if (_stricmp(sec.name.c_str(), args[1].c_str()) == 0) sec.kv["hidden"] = "0";
+        if (w->rm_skin) rm_set_meter_hidden(w->rm_skin, args[1].c_str(), 0);
+    } else if (op == "!hidemeter" && args.size() >= 2) {
+        for (auto &sec : w->skin.sections) if (_stricmp(sec.name.c_str(), args[1].c_str()) == 0) sec.kv["hidden"] = "1";
+        if (w->rm_skin) rm_set_meter_hidden(w->rm_skin, args[1].c_str(), 1);
+    } else if (op == "!togglemeter" && args.size() >= 2) {
+        for (auto &sec : w->skin.sections)
+            if (_stricmp(sec.name.c_str(), args[1].c_str()) == 0)
+                sec.kv["hidden"] = (eval_expr(sec.get("Hidden", "0"), 0.0) != 0.0) ? "0" : "1";
+        if (w->rm_skin) rm_set_meter_hidden(w->rm_skin, args[1].c_str(), -1);
+    } else if ((op == "!showmetergroup" || op == "!hidemetergroup" || op == "!togglemetergroup") && args.size() >= 2) {
+        int hmode = (op == "!showmetergroup") ? 0 : ((op == "!hidemetergroup") ? 1 : -1);
+        std::string grp = lower_s(args[1]);
+        for (auto &sec : w->skin.sections) {
+            if (lower_s(sec.get("Group")).find(grp) != std::string::npos) {
+                if (hmode < 0) sec.kv["hidden"] = (eval_expr(sec.get("Hidden", "0"), 0.0) != 0.0) ? "0" : "1";
+                else sec.kv["hidden"] = hmode ? "1" : "0";
+            }
+        }
+        if (w->rm_skin) rm_set_group_hidden(w->rm_skin, args[1].c_str(), hmode);
+    } else if (op == "!setoption" && args.size() >= 4) {
+        std::string ok = lower_s(args[2]);
+        for (auto &sec : w->skin.sections)
+            if (_stricmp(sec.name.c_str(), args[1].c_str()) == 0) sec.kv[ok] = args[3];
+    } else if (op == "!setoptiongroup" && args.size() >= 4) {
+        std::string grp = lower_s(args[1]), ok = lower_s(args[2]);
+        for (auto &sec : w->skin.sections)
+            if (lower_s(sec.get("Group")).find(grp) != std::string::npos) sec.kv[ok] = args[3];
+    } else if (op == "!commandmeasure" && args.size() >= 2) {
+        std::string mname = args[1], marg;
+        if (args.size() >= 3) {
+            marg = args[2];
+        } else {
+            size_t sp = args[1].find(' ');
+            if (sp != std::string::npos) {
+                mname = trim(args[1].substr(0, sp));
+                marg = trim(args[1].substr(sp + 1));
+            }
+        }
+        /* Handle Plugin=InputText inline prompt */
+        for (const auto &sec : w->skin.sections) {
+            if (_stricmp(sec.name.c_str(), mname.c_str()) == 0 &&
+                lower_s(sec.get("Plugin")) == "inputtext") {
+                show_inline_input_box(w, sec);
+                return;
+            }
+        }
+        if (w->rm_skin && !marg.empty()) {
+            const RmMeasure *ms = rm_find_measure(w->rm_skin, mname.c_str());
+            if (ms && ms->kind == RM_M_SCRIPT && ms->lua_ctx) {
+                rm_lua_call_func((RmLuaCtx *)ms->lua_ctx, marg.c_str());
+                return;
+            }
+        }
+        int ma = parse_media_click_action(marg.empty() ? mname : marg);
+        if (ma >= 1 && ma <= 5) { g_ww_sys.invoke_media_action(ma); Sleep(60); g_ww_sys.sample_media(); }
+    } else if (op == "!deactivateconfig") {
+        std::wstring cfg = get_widgets_cfg_path();
+        WritePrivateProfileStringW(u8w(w->id).c_str(), L"enabled", L"0", cfg.c_str());
+        InterlockedExchange(&g_ww_reload, 1);
+        if (g_ww_tid) PostThreadMessageW(g_ww_tid, WM_NULL, 0, 0);
+    } else if ((op == "!activateconfig" || op == "!toggleconfig") && args.size() >= 3) {
+        /* Resolve target .ini path against #ROOTCONFIGPATH# (exact 1:1 Rainmeter behavior!) */
+        std::string root = w->skin.vars.count("rootconfigpath") ? w->skin.vars["rootconfigpath"] : (w->skin.ini_dir + "\\");
+        while (!root.empty() && (root.back() == '\\' || root.back() == '/')) root.pop_back();
+        std::string cfg_rel = w->skin.subst(args[1]);
+        for (char &c : cfg_rel) if (c == '/') c = '\\';
+        while (!cfg_rel.empty() && cfg_rel.front() == '\\') cfg_rel.erase(cfg_rel.begin());
+        std::string root_name = w->skin.vars.count("rootconfig") ? w->skin.vars["rootconfig"] : "";
+        std::string sub;
+        if (!root_name.empty() && lower_s(cfg_rel) == lower_s(root_name)) {
+            sub.clear();
+        } else if (!root_name.empty() && lower_s(cfg_rel).rfind(lower_s(root_name) + "\\", 0) == 0) {
+            sub = cfg_rel.substr(root_name.size() + 1);
+        } else {
+            size_t sl = cfg_rel.find('\\');
+            sub = (sl != std::string::npos) ? cfg_rel.substr(sl + 1) : cfg_rel;
+        }
+        std::string next_ini = root + (sub.empty() ? "" : ("\\" + sub)) + "\\" + w->skin.subst(args[2]);
+        for (char &c : next_ini) if (c == '/') c = '\\';
+        if (GetFileAttributesW(u8w(next_ini).c_str()) != INVALID_FILE_ATTRIBUTES) {
+            std::wstring cfg = get_widgets_cfg_path();
+            /* Switching between Settings\*.ini tabs replaces the current tab cleanly in place! */
+            std::string cur_l = lower_s(w->skin_path), nxt_l = lower_s(next_ini);
+            bool tab_switch = (cur_l != nxt_l && cur_l.find("\\settings\\") != std::string::npos &&
+                               nxt_l.find("\\settings\\") != std::string::npos &&
+                               cur_l.find("\\misc\\") == std::string::npos);
+            /* Find existing section matching next_ini (preserves user's saved position/scale!) */
+            wchar_t secs[16384] = L"";
+            GetPrivateProfileSectionNamesW(secs, ARRAYSIZE(secs), cfg.c_str());
+            std::wstring match_sec;
+            for (wchar_t *p = secs; *p; p += wcslen(p) + 1) {
+                if (!wcscmp(p, L"__meta")) continue;
+                wchar_t sp[1024] = L"";
+                GetPrivateProfileStringW(p, L"skin_path", L"", sp, ARRAYSIZE(sp), cfg.c_str());
+                if (sp[0] && _wcsicmp(sp, u8w(next_ini).c_str()) == 0) {
+                    match_sec = p;
+                    break;
+                }
+            }
+            if (match_sec.empty()) {
+                /* Create a clean dedicated section so multi-skin Set-up opens ALL skins simultaneously! */
+                std::string sec_id = "Active/" + (root_name.empty() ? "Skin" : root_name) + "/" +
+                                     (sub.empty() ? "" : (sub + "/")) + args[2];
+                for (char &c : sec_id) if (c == '\\') c = '/';
+                match_sec = u8w(sec_id);
+                static int s_spawn_idx = 0;
+                int sx_pos = tab_switch ? w->x : (60 + (s_spawn_idx % 4) * 56);
+                int sy_pos = tab_switch ? w->y : (60 + (s_spawn_idx % 4) * 44);
+                if (!tab_switch) s_spawn_idx++;
+                wchar_t xb[32], yb[32];
+                _snwprintf_s(xb, ARRAYSIZE(xb), _TRUNCATE, L"%d", sx_pos);
+                _snwprintf_s(yb, ARRAYSIZE(yb), _TRUNCATE, L"%d", sy_pos);
+                WritePrivateProfileStringW(match_sec.c_str(), L"skin_path", u8w(next_ini).c_str(), cfg.c_str());
+                WritePrivateProfileStringW(match_sec.c_str(), L"title", u8w(args[2]).c_str(), cfg.c_str());
+                WritePrivateProfileStringW(match_sec.c_str(), L"group", u8w(root_name.empty() ? "User" : root_name).c_str(), cfg.c_str());
+                WritePrivateProfileStringW(match_sec.c_str(), L"anchor", L"top_left", cfg.c_str());
+                WritePrivateProfileStringW(match_sec.c_str(), L"x", xb, cfg.c_str());
+                WritePrivateProfileStringW(match_sec.c_str(), L"y", yb, cfg.c_str());
+                WritePrivateProfileStringW(match_sec.c_str(), L"opacity", L"100", cfg.c_str());
+                WritePrivateProfileStringW(match_sec.c_str(), L"scale", L"100", cfg.c_str());
+                WritePrivateProfileStringW(match_sec.c_str(), L"scale_x", L"100", cfg.c_str());
+                WritePrivateProfileStringW(match_sec.c_str(), L"scale_y", L"100", cfg.c_str());
+                WritePrivateProfileStringW(match_sec.c_str(), L"click_through", L"1", cfg.c_str());
+            } else if (tab_switch) {
+                wchar_t xb[32], yb[32];
+                _snwprintf_s(xb, ARRAYSIZE(xb), _TRUNCATE, L"%d", w->x);
+                _snwprintf_s(yb, ARRAYSIZE(yb), _TRUNCATE, L"%d", w->y);
+                WritePrivateProfileStringW(match_sec.c_str(), L"x", xb, cfg.c_str());
+                WritePrivateProfileStringW(match_sec.c_str(), L"y", yb, cfg.c_str());
+            }
+            if (tab_switch) {
+                WritePrivateProfileStringW(u8w(w->id).c_str(), L"enabled", L"0", cfg.c_str());
+            }
+            int new_en = 1;
+            if (op == "!toggleconfig") {
+                new_en = GetPrivateProfileIntW(match_sec.c_str(), L"enabled", 0, cfg.c_str()) ? 0 : 1;
+            }
+            WritePrivateProfileStringW(match_sec.c_str(), L"enabled", new_en ? L"1" : L"0", cfg.c_str());
+            InterlockedExchange(&g_ww_reload, 1);
+            if (g_ww_tid) PostThreadMessageW(g_ww_tid, WM_NULL, 0, 0);
+        }
+    } else if (op == "!refresh" || op == "!refreshgroup") {
+        /* Zero-flicker in-place refresh: repaint matching skins without destroying/recreating HWNDs! */
+        std::string grp = (op == "!refreshgroup" && args.size() >= 2) ? lower_s(args[1]) : "";
+        bool did_inplace = false;
+        if (!grp.empty()) {
+            for (WinWidget *sib : g_ww) {
+                if (!sib) continue;
+                bool match = false;
+                for (const auto &sec : sib->skin.sections) {
+                    if (lower_s(sec.name) == "rainmeter" &&
+                        lower_s(sec.get("Group")).find(grp) != std::string::npos) {
+                        match = true; break;
+                    }
+                }
+                if (match) {
+                    sib->skin.bounds_computed = false;
+                    run_measure_conditions(sib, "", false);
+                    paint_widget_layered(sib);
+                    did_inplace = true;
+                }
+            }
+        }
+        if (!did_inplace && op == "!refresh") {
+            w->skin.bounds_computed = false;
+            run_measure_conditions(w, "", false);
+            paint_widget_layered(w);
+        }
+    }
+}
+
 static CRITICAL_SECTION g_ww_lock;
 static bool g_ww_lock_init = false;
 static HANDLE g_ww_thread = nullptr;
 static volatile LONG g_ww_stop = 0;
-static volatile LONG g_ww_reload = 0;
-static volatile LONG g_ww_edit = 0;
-static DWORD g_ww_tid = 0;
-static SysMetrics g_ww_sys;
+
+static void delete_selected_widget(void) {
+    if (!g_ww_selected) return;
+    std::wstring cfg = get_widgets_cfg_path();
+    WritePrivateProfileStringW(u8w(g_ww_selected->id).c_str(), L"enabled", L"0", cfg.c_str());
+    g_ww_selected = nullptr;
+    InterlockedExchange(&g_ww_reload, 1);
+    if (g_ww_tid) PostThreadMessageW(g_ww_tid, WM_NULL, 0, 0);
+}
 
 static std::wstring get_widgets_cfg_path(void) {
     wchar_t ad[MAX_PATH] = L"";
@@ -1544,19 +3016,124 @@ static void set_anchor_from_topleft(WinWidget *w, int tlx, int tly, int bw, int 
 
 static inline int snap16(int v) { return (int)lroundf((float)v / 16.0f) * 16; }
 
-static int hit_click_zone(const WinWidget *w, int lx, int ly, double *out_seek_pct = nullptr) {
+static void propagate_var_to_siblings(WinWidget *w, const std::string &target_ini,
+                                      const std::string &key, const std::string &val) {
+    if (!w) return;
+    std::string kl = lower_s(key);
+    std::string res_l = lower_s(w->skin.res_dir);
+    std::string tgt_l = lower_s(target_ini);
+    for (WinWidget *sib : g_ww) {
+        if (!sib || sib == w) continue;
+        if (lower_s(sib->skin.res_dir) == res_l || (!tgt_l.empty() && lower_s(sib->skin_path) == tgt_l)) {
+            sib->skin.vars[kl] = val;
+            if (sib->rm_skin) rm_set_var(sib->rm_skin, key.c_str(), val.c_str());
+            sib->skin.bounds_computed = false;
+            run_measure_conditions(sib, "", false);
+            paint_widget_layered(sib);
+        }
+    }
+}
+
+static int hit_click_zone_ex(const WinWidget *w, int lx, int ly, double *out_seek_pct,
+                             std::string *out_raw_action, ClickZone *out_cz = nullptr) {
     if (!w || g_ww_edit || w->skin.click_zones.empty()) return 0;
     float sx = std::max(0.4f, w->sx_pct / 100.0f);
     float sy = std::max(0.4f, w->sy_pct / 100.0f);
     float fx = (float)lx / sx, fy = (float)ly / sy;
-    for (const auto &z : w->skin.click_zones) {
+    for (int i = (int)w->skin.click_zones.size() - 1; i >= 0; i--) {
+        const auto &z = w->skin.click_zones[i];
         if (fx >= z.x && fx <= z.x + z.w && fy >= z.y && fy <= z.y + z.h) {
             if (out_seek_pct && z.action == 6 && z.w > 1.0f)
                 *out_seek_pct = clamp_v((double)(fx - z.x) / (double)z.w, 0.0, 1.0);
+            if (out_raw_action) *out_raw_action = z.raw_action;
+            if (out_cz) *out_cz = z;
             return z.action;
         }
     }
     return 0;
+}
+
+static int hit_click_zone(const WinWidget *w, int lx, int ly, double *out_seek_pct = nullptr,
+                          std::string *out_raw_action = nullptr) {
+    return hit_click_zone_ex(w, lx, ly, out_seek_pct, out_raw_action, nullptr);
+}
+
+static bool hit_any_hover_zone(const WinWidget *w, int lx, int ly) {
+    if (!w || g_ww_edit || w->skin.hover_zones.empty()) return false;
+    float sx = std::max(0.4f, w->sx_pct / 100.0f);
+    float sy = std::max(0.4f, w->sy_pct / 100.0f);
+    float fx = (float)lx / sx, fy = (float)ly / sy;
+    for (const auto &hz : w->skin.hover_zones) {
+        if (fx >= hz.x && fx <= hz.x + hz.w && fy >= hz.y && fy <= hz.y + hz.h) return true;
+    }
+    return false;
+}
+
+static void update_widget_hover(WinWidget *w, int lx, int ly) {
+    if (!w || g_ww_edit) return;
+    float sx = std::max(0.4f, w->sx_pct / 100.0f);
+    float sy = std::max(0.4f, w->sy_pct / 100.0f);
+    float fx = (float)lx / sx, fy = (float)ly / sy;
+    std::map<std::string, std::pair<std::string, std::string>> now_in;
+    for (const auto &hz : w->skin.hover_zones) {
+        if (fx >= hz.x && fx <= hz.x + hz.w && fy >= hz.y && fy <= hz.y + hz.h)
+            now_in[hz.id] = { hz.over_action, hz.leave_action };
+    }
+    std::vector<std::string> to_run;
+    for (auto it = w->active_hovers.begin(); it != w->active_hovers.end(); ) {
+        if (now_in.find(it->first) == now_in.end()) {
+            if (!it->second.empty()) to_run.push_back(it->second);
+            it = w->active_hovers.erase(it);
+        } else ++it;
+    }
+    for (const auto &kv : now_in) {
+        if (w->active_hovers.find(kv.first) == w->active_hovers.end()) {
+            w->active_hovers[kv.first] = kv.second.second;
+            if (!kv.second.first.empty()) to_run.push_back(kv.second.first);
+        }
+    }
+    for (const auto &act : to_run) exec_rm_bang_chain(w, act);
+}
+
+static void show_widget_context_menu(WinWidget *w, HWND hwnd) {
+    if (!w) return;
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    const UINT CMD_CTX_BASE = 100;
+    const UINT CMD_EDIT = 200;
+    const UINT CMD_REMOVE = 201;
+    for (size_t i = 0; i < w->skin.context_items.size(); i++) {
+        AppendMenuW(menu, MF_STRING, CMD_CTX_BASE + (UINT)i, u8w(w->skin.context_items[i].title).c_str());
+    }
+    if (!w->skin.context_items.empty()) AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | (g_ww_edit ? MF_CHECKED : 0), CMD_EDIT, L"Edit widgets (drag / resize / DEL)");
+    AppendMenuW(menu, MF_STRING, CMD_REMOVE, L"Remove widget from desktop");
+    POINT pt; GetCursorPos(&pt);
+    SetForegroundWindow(hwnd);
+    UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr);
+    DestroyMenu(menu);
+    if (cmd >= CMD_CTX_BASE && cmd < CMD_CTX_BASE + w->skin.context_items.size()) {
+        std::string act = trim(w->skin.subst(w->skin.context_items[cmd - CMD_CTX_BASE].action));
+        if (act.size() >= 2 && act.front() == '[' && act.back() == ']' && act[1] == '"') {
+            std::string path = strip_outer_quotes(act.substr(1, act.size() - 2));
+            ShellExecuteW(nullptr, L"open", u8w(path).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        } else {
+            exec_rm_bang_chain(w, act);
+        }
+    } else if (cmd == CMD_EDIT) {
+        std::wstring cfg = get_widgets_cfg_path();
+        int next_e = g_ww_edit ? 0 : 1;
+        WritePrivateProfileStringW(L"__meta", L"edit_mode", next_e ? L"1" : L"0", cfg.c_str());
+        InterlockedExchange(&g_ww_edit, next_e);
+        InterlockedExchange(&g_ww_reload, 1);
+        if (g_ww_tid) PostThreadMessageW(g_ww_tid, WM_NULL, 0, 0);
+    } else if (cmd == CMD_REMOVE) {
+        std::wstring cfg = get_widgets_cfg_path();
+        WritePrivateProfileStringW(u8w(w->id).c_str(), L"enabled", L"0", cfg.c_str());
+        if (g_ww_selected == w) g_ww_selected = nullptr;
+        InterlockedExchange(&g_ww_reload, 1);
+        if (g_ww_tid) PostThreadMessageW(g_ww_tid, WM_NULL, 0, 0);
+    }
 }
 
 static LRESULT CALLBACK widget_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -1569,7 +3146,8 @@ static LRESULT CALLBACK widget_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         if (w && !g_ww_edit && w->skin.has_buttons) {
             POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
             ScreenToClient(hwnd, &pt);
-            return hit_click_zone(w, pt.x, pt.y) > 0 ? HTCLIENT : HTTRANSPARENT;
+            return (hit_click_zone(w, pt.x, pt.y) > 0 || hit_any_hover_zone(w, pt.x, pt.y))
+                ? HTCLIENT : HTTRANSPARENT;
         }
         break;
     case WM_SETCURSOR:
@@ -1591,8 +3169,23 @@ static LRESULT CALLBACK widget_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             }
         }
         break;
+    case WM_KEYDOWN:
+        if (w && g_ww_edit && wp == VK_DELETE && g_ww_selected) {
+            delete_selected_widget();
+            return 0;
+        }
+        break;
+    case WM_RBUTTONUP:
+        if (w && (g_ww_edit || w->skin.has_buttons)) {
+            show_widget_context_menu(w, hwnd);
+            return 0;
+        }
+        break;
     case WM_LBUTTONDOWN:
         if (w && g_ww_edit) {
+            WinWidget *prev_sel = g_ww_selected;
+            g_ww_selected = w;
+            if (prev_sel && prev_sel != w) paint_widget_layered(prev_sel);
             int z = hit_edit_zone(w, GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
             if (z < 0) z = 0; /* entire edit window drags smoothly */
             SetCapture(hwnd);
@@ -1610,13 +3203,62 @@ static LRESULT CALLBACK widget_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             paint_widget_layered(w);
             return 0;
         }
-        if (w && !g_ww_edit && hit_click_zone(w, GET_X_LPARAM(lp), GET_Y_LPARAM(lp)) > 0) {
-            return 0;
+        if (w && !g_ww_edit) {
+            float sx = std::max(0.4f, w->sx_pct / 100.0f);
+            float sy = std::max(0.4f, w->sy_pct / 100.0f);
+            w->mouse_x = GET_X_LPARAM(lp) / sx + w->skin.origin_x;
+            w->mouse_y = GET_Y_LPARAM(lp) / sy + w->skin.origin_y;
+            ClickZone cz;
+            int act = hit_click_zone_ex(w, GET_X_LPARAM(lp), GET_Y_LPARAM(lp), nullptr, nullptr, &cz);
+            if (act > 0) {
+                if (!cz.down_action.empty()) exec_rm_bang_chain(w, cz.down_action);
+                if (!w->active_mouse_measure.empty()) {
+                    for (const auto &sec : w->skin.sections) {
+                        if (lower_s(sec.name) == w->active_mouse_measure) {
+                            w->mouse_captured_slider = true;
+                            w->active_drag_action = sec.get("LeftMouseDragAction");
+                            w->active_drag_up_action = sec.get("LeftMouseUpAction");
+                            SetCapture(hwnd);
+                            if (!sec.get("LeftMouseDownAction").empty())
+                                exec_rm_bang_chain(w, sec.get("LeftMouseDownAction"));
+                            break;
+                        }
+                    }
+                } else if (!cz.drag_action.empty()) {
+                    w->mouse_captured_slider = true;
+                    w->active_drag_action = cz.drag_action;
+                    w->active_drag_up_action = cz.up_action;
+                    SetCapture(hwnd);
+                }
+                return 0;
+            }
         }
         break;
     case WM_MOUSEMOVE:
-        if (w && !g_ww_edit && w->skin.has_buttons && hit_click_zone(w, GET_X_LPARAM(lp), GET_Y_LPARAM(lp)) > 0) {
-            SetCursor(LoadCursorW(nullptr, IDC_HAND));
+        if (w && !g_ww_edit && w->mouse_captured_slider) {
+            float sx = std::max(0.4f, w->sx_pct / 100.0f);
+            float sy = std::max(0.4f, w->sy_pct / 100.0f);
+            w->mouse_x = GET_X_LPARAM(lp) / sx + w->skin.origin_x;
+            w->mouse_y = GET_Y_LPARAM(lp) / sy + w->skin.origin_y;
+            if (!w->active_drag_action.empty()) exec_rm_bang_chain(w, w->active_drag_action);
+            return 0;
+        }
+        if (w && !g_ww_edit && w->skin.has_buttons) {
+            if (!w->tracking_leave) {
+                TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hwnd, 0 };
+                TrackMouseEvent(&tme);
+                w->tracking_leave = true;
+            }
+            int mx = GET_X_LPARAM(lp), my = GET_Y_LPARAM(lp);
+            float sx = std::max(0.4f, w->sx_pct / 100.0f);
+            float sy = std::max(0.4f, w->sy_pct / 100.0f);
+            w->mouse_x = mx / sx + w->skin.origin_x;
+            w->mouse_y = my / sy + w->skin.origin_y;
+            if (!w->skin.hover_zones.empty()) update_widget_hover(w, mx, my);
+            if (hit_click_zone(w, mx, my) > 0) {
+                SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                return 0;
+            }
             return 0;
         }
         if (w && w->drag_mode >= 0) {
@@ -1656,7 +3298,30 @@ static LRESULT CALLBACK widget_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             return 0;
         }
         break;
+    case WM_MOUSELEAVE:
+        if (w) {
+            w->tracking_leave = false;
+            if (!w->active_hovers.empty()) {
+                std::vector<std::string> leave_acts;
+                for (const auto &kv : w->active_hovers)
+                    if (!kv.second.empty()) leave_acts.push_back(kv.second);
+                w->active_hovers.clear();
+                for (const auto &act : leave_acts) exec_rm_bang_chain(w, act);
+            }
+            return 0;
+        }
+        break;
     case WM_LBUTTONUP:
+        if (w && w->mouse_captured_slider) {
+            ReleaseCapture();
+            w->mouse_captured_slider = false;
+            std::string up = w->active_drag_up_action;
+            w->active_drag_action.clear();
+            w->active_drag_up_action.clear();
+            w->active_mouse_measure.clear();
+            if (!up.empty()) exec_rm_bang_chain(w, up);
+            return 0;
+        }
         if (w && w->drag_mode >= 0) {
             ReleaseCapture();
             w->drag_mode = -1;
@@ -1666,16 +3331,20 @@ static LRESULT CALLBACK widget_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         }
         if (w && !g_ww_edit) {
             double seek_pct = 0.0;
-            int act = hit_click_zone(w, GET_X_LPARAM(lp), GET_Y_LPARAM(lp), &seek_pct);
+            ClickZone cz;
+            int act = hit_click_zone_ex(w, GET_X_LPARAM(lp), GET_Y_LPARAM(lp), &seek_pct, nullptr, &cz);
             if (act == 6) {
                 g_ww_sys.invoke_media_seek(seek_pct);
                 paint_widget_layered(w);
                 return 0;
-            } else if (act > 0) {
+            } else if (act >= 1 && act <= 5) {
                 g_ww_sys.invoke_media_action(act);
                 Sleep(90);
                 g_ww_sys.sample_media();
                 paint_widget_layered(w);
+                return 0;
+            } else if (act == 7 && !cz.up_action.empty()) {
+                exec_rm_bang_chain(w, cz.up_action);
                 return 0;
             }
         }
@@ -1704,6 +3373,18 @@ static LRESULT CALLBACK widget_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             save_widget_state(w);
             paint_widget_layered(w);
             return 0;
+        }
+        if (w && !g_ww_edit && w->skin.has_buttons) {
+            POINT pt; GetCursorPos(&pt); ScreenToClient(hwnd, &pt);
+            ClickZone cz;
+            bool up_dir = GET_WHEEL_DELTA_WPARAM(wp) > 0;
+            int act = hit_click_zone_ex(w, pt.x, pt.y, nullptr, nullptr, &cz);
+            std::string sa = (act > 0) ? (up_dir ? cz.scroll_up : cz.scroll_down) : "";
+            if (sa.empty()) sa = up_dir ? w->skin.skin_scroll_up : w->skin.skin_scroll_down;
+            if (!sa.empty()) {
+                exec_rm_bang_chain(w, sa);
+                return 0;
+            }
         }
         break;
     default: break;
@@ -1765,39 +3446,42 @@ static void paint_widget_layered(WinWidget *w) {
                 if (g_ww_edit) {
                     /* Exact 1:1 Linux Edit Mode chrome: dashed blue border + top label pill + 3 resize grips! */
                     rt->SetTransform(D2D1::Matrix3x2F::Identity());
+                    bool sel = (w == g_ww_selected);
                     bool act = (w->drag_mode >= 0);
                     float bx = (float)pad_l, by = (float)pad_t;
                     float fbw = (float)bw, fbh = (float)bh;
 
                     /* 0. CRITICAL: hit-testable interior tint so UpdateLayeredWindow NEVER passes clicks
                      * through transparent gaps inside text-only widgets like Mond Clock! */
-                    br->SetColor(D2D1::ColorF(0.56f, 0.78f, 1.0f, act ? 0.14f : 0.08f));
+                    br->SetColor(sel ? D2D1::ColorF(0.32f, 0.72f, 1.0f, act ? 0.18f : 0.13f)
+                                     : D2D1::ColorF(0.56f, 0.78f, 1.0f, act ? 0.14f : 0.08f));
                     rt->FillRoundedRectangle(
                         D2D1::RoundedRect(D2D1::RectF(bx - 3, by - 3, bx + fbw + 3, by + fbh + 3), 10, 10),
                         br);
 
-                    /* 1. Dashed rounded selection border */
+                    /* 1. Dashed rounded selection border (brighter & solid-ish when selected for DEL) */
                     ID2D1StrokeStyle *dash = nullptr;
                     float dashes[] = { 5.0f, 4.0f };
                     D2D1_STROKE_STYLE_PROPERTIES sp = D2D1::StrokeStyleProperties(
                         D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT,
                         D2D1_LINE_JOIN_ROUND, 10.0f, D2D1_DASH_STYLE_CUSTOM, 0.0f);
                     g_wd2d->CreateStrokeStyle(&sp, dashes, 2, &dash);
-                    br->SetColor(D2D1::ColorF(0.56f, 0.78f, 1.0f, act ? 0.95f : 0.75f));
+                    br->SetColor(sel ? D2D1::ColorF(0.98f, 0.42f, 0.45f, 0.96f)
+                                     : D2D1::ColorF(0.56f, 0.78f, 1.0f, act ? 0.95f : 0.75f));
                     rt->DrawRoundedRectangle(
                         D2D1::RoundedRect(D2D1::RectF(bx - 3, by - 3, bx + fbw + 3, by + fbh + 3), 10, 10),
-                        br, act ? 2.0f : 1.25f, dash);
+                        br, (act || sel) ? 2.0f : 1.25f, sel ? nullptr : dash);
                     SafeRel(&dash);
 
-                    /* 2. Top label pill: "<Title> · 100%" or "<Title> · 120%×90%" */
-                    char lbl[180];
+                    /* 2. Top label pill: "<Title> · 100%" or "<Title> · 100% · DEL" when selected */
+                    char lbl[200];
                     const char *base = w->title.empty() ? w->id.c_str() : w->title.c_str();
-                    if (w->sx_pct == w->sy_pct) snprintf(lbl, sizeof(lbl), "%s \xC2\xB7 %d%%", base, w->sx_pct);
-                    else snprintf(lbl, sizeof(lbl), "%s \xC2\xB7 %d%%\xC3\x97%d%%", base, w->sx_pct, w->sy_pct);
+                    if (w->sx_pct == w->sy_pct) snprintf(lbl, sizeof(lbl), "%s \xC2\xB7 %d%%%s", base, w->sx_pct, sel ? " \xC2\xB7 DEL" : "");
+                    else snprintf(lbl, sizeof(lbl), "%s \xC2\xB7 %d%%\xC3\x97%d%%%s", base, w->sx_pct, w->sy_pct, sel ? " \xC2\xB7 DEL" : "");
                     std::wstring wlbl = u8w(lbl);
                     float pill_w = std::max(72.0f, (float)wlbl.size() * 6.4f + 16.0f);
                     D2D1_ROUNDED_RECT pr = D2D1::RoundedRect(D2D1::RectF(bx - 2, by - 23, bx - 2 + pill_w, by - 5), 5, 5);
-                    br->SetColor(D2D1::ColorF(0.08f, 0.09f, 0.12f, 0.90f));
+                    br->SetColor(sel ? D2D1::ColorF(0.24f, 0.08f, 0.10f, 0.94f) : D2D1::ColorF(0.08f, 0.09f, 0.12f, 0.90f));
                     rt->FillRoundedRectangle(pr, br);
                     IDWriteTextFormat *fmt = nullptr;
                     if (g_wdw && SUCCEEDED(g_wdw->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
@@ -1846,7 +3530,8 @@ static void paint_widget_layered(WinWidget *w) {
 }
 
 static void reload_widgets_from_cfg(void) {
-    for (WinWidget *w : g_ww) { if (w->hwnd) DestroyWindow(w->hwnd); delete w; }
+    g_ww_selected = nullptr;
+    for (WinWidget *w : g_ww) { destroy_widget_lua(w); if (w->hwnd) DestroyWindow(w->hwnd); delete w; }
     g_ww.clear();
     std::wstring cfg = get_widgets_cfg_path();
     g_ww_edit = GetPrivateProfileIntW(L"__meta", L"edit_mode", 0, cfg.c_str()) ? 1 : 0;
@@ -1885,6 +3570,11 @@ static void reload_widgets_from_cfg(void) {
         SetWindowLongPtrW(w->hwnd, GWLP_USERDATA, (LONG_PTR)w);
         SetWindowPos(w->hwnd, g_ww_edit ? HWND_TOPMOST : HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         g_ww.push_back(w);
+        init_widget_rm_and_lua(w);
+        sync_widget_rm_and_lua(w);
+        if (!w->skin.on_refresh_action.empty())
+            exec_rm_bang_chain_ex(w, w->skin.on_refresh_action, true);
+        run_measure_conditions(w, "", false);
         paint_widget_layered(w);
     }
 }
@@ -1902,21 +3592,53 @@ static DWORD WINAPI widgets_thread_fn(LPVOID) {
     g_ww_sys.sample(false, false);
     reload_widgets_from_cfg();
     ULONGLONG last_tick = GetTickCount64();
+    ULONGLONG last_audio_paint = 0;
+    bool prev_del_down = false;
     while (!g_ww_stop) {
         MSG m;
         while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); }
+        bool del_now = (g_ww_edit && g_ww_selected && (GetAsyncKeyState(VK_DELETE) & 0x8000) != 0);
+        if (del_now && !prev_del_down) delete_selected_widget();
+        prev_del_down = del_now;
         if (InterlockedExchange(&g_ww_reload, 0)) {
             reload_widgets_from_cfg();
             last_tick = 0;
         }
-        bool need_sys = false, need_net = false, need_sec = false, need_media = false;
+        if (!g_ww_edit) {
+            POINT cur_pt = {};
+            bool have_pt = false;
+            for (WinWidget *w : g_ww) {
+                if (w->active_hovers.empty() || w->drag_mode >= 0 || !w->hwnd) continue;
+                if (!have_pt) { GetCursorPos(&cur_pt); have_pt = true; }
+                RECT wr = {};
+                if (!GetWindowRect(w->hwnd, &wr) || !PtInRect(&wr, cur_pt)) {
+                    w->tracking_leave = false;
+                    std::vector<std::string> leave_acts;
+                    for (const auto &kv : w->active_hovers)
+                        if (!kv.second.empty()) leave_acts.push_back(kv.second);
+                    w->active_hovers.clear();
+                    for (const auto &act : leave_acts) exec_rm_bang_chain(w, act);
+                }
+            }
+        }
+        bool need_sys = false, need_net = false, need_sec = false, need_media = false, need_audio = false;
+        bool need_hover_poll = false;
         for (const WinWidget *w : g_ww) {
             if (w->skin.uses_sys) need_sys = true;
             if (w->skin.uses_net) need_net = true;
             if (w->skin.uses_sec) need_sec = true;
             if (w->skin.uses_media) need_media = true;
+            if (w->skin.uses_audio) need_audio = true;
+            if (!w->active_hovers.empty()) need_hover_poll = true;
         }
+        sync_wasapi_loopback(need_audio);
         ULONGLONG now = GetTickCount64();
+        if (need_audio && now - last_audio_paint >= 32) {
+            last_audio_paint = now;
+            for (WinWidget *w : g_ww) {
+                if (w->drag_mode < 0 && w->skin.uses_audio) paint_widget_layered(w);
+            }
+        }
         if (!g_ww.empty() && (last_tick == 0 || now - last_tick >= 950)) {
             last_tick = now;
             if (need_sys || need_net || need_media) g_ww_sys.sample(need_sys, need_net, need_media);
@@ -1925,7 +3647,8 @@ static DWORD WINAPI widgets_thread_fn(LPVOID) {
             int edit_now = g_ww_edit ? 1 : 0;
             for (WinWidget *w : g_ww) {
                 if (w->drag_mode >= 0) continue;
-                bool dirty = (w->skin.uses_sys || w->skin.uses_net || w->skin.uses_sec || w->skin.uses_media ||
+                if (w->has_lua_script) sync_widget_rm_and_lua(w);
+                bool dirty = (w->has_lua_script || w->skin.uses_sys || w->skin.uses_net || w->skin.uses_sec || w->skin.uses_media ||
                               w->last_min != cur_min || w->last_edit != edit_now ||
                               w->last_sx != w->sx_pct || w->last_sy != w->sy_pct);
                 if (dirty) {
@@ -1935,10 +3658,11 @@ static DWORD WINAPI widgets_thread_fn(LPVOID) {
                 }
             }
         }
-        DWORD wait_ms = g_ww.empty() ? INFINITE : 250;
+        DWORD wait_ms = g_ww.empty() ? INFINITE : ((g_ww_edit || need_hover_poll) ? 50 : (need_audio ? 28 : 250));
         MsgWaitForMultipleObjects(0, nullptr, FALSE, wait_ms, QS_ALLINPUT);
     }
-    for (WinWidget *w : g_ww) { if (w->hwnd) DestroyWindow(w->hwnd); delete w; }
+    sync_wasapi_loopback(false);
+    for (WinWidget *w : g_ww) { destroy_widget_lua(w); if (w->hwnd) DestroyWindow(w->hwnd); delete w; }
     g_ww.clear();
     return 0;
 }

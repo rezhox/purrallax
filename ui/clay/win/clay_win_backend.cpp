@@ -921,9 +921,9 @@ static LRESULT CALLBACK clay_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         }
         return 0;
     case WM_KEYDOWN:
-        if (win && (wp == VK_BACK || wp == VK_RETURN)) {
+        if (win && (wp == VK_BACK || wp == VK_RETURN || wp == VK_DELETE)) {
             SDL_Event ev = {}; ev.type = SDL_EVENT_KEY_DOWN;
-            ev.key.key = (wp == VK_BACK) ? SDLK_BACKSPACE : SDLK_RETURN;
+            ev.key.key = (wp == VK_BACK) ? SDLK_BACKSPACE : ((wp == VK_DELETE) ? SDLK_DELETE : SDLK_RETURN);
             push_ev(win, ev);
         }
         return 0;
@@ -1218,21 +1218,48 @@ bool SDL_OpenURL(const char *url) {
     return (INT_PTR)ShellExecuteW(nullptr, L"open", wu.c_str(), nullptr, nullptr, SW_SHOWNORMAL) > 32;
 }
 
-void SDL_ShowOpenFileDialog(SDL_DialogFileCallback cb, void *ud, SDL_Window *win,
-                            const SDL_DialogFileFilter *filters, int nfilters,
-                            const char *default_loc, bool allow_many) {
-    (void)filters; (void)nfilters; (void)default_loc; (void)allow_many;
-    if (!cb) return;
+static volatile LONG g_file_dlg_open = 0;
+
+struct WinDialogReq {
+    SDL_DialogFileCallback cb;
+    void *ud;
+    HWND owner;
+    bool folder_mode;
+    std::string default_loc;
+};
+
+static DWORD WINAPI win_file_dlg_thread(LPVOID arg) {
+    WinDialogReq *req = (WinDialogReq *)arg;
+    /* CRITICAL: IFileOpenDialog::Show() MUST run on an STA thread and NEVER synchronously
+     * inside render_frame()/build_ui() while D2D BeginDraw() is active (which caused an
+     * immediate spinning cursor and "Not Responding" hang on Windows 11!). */
+    HRESULT co_hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    std::string picked;
     IFileOpenDialog *dlg = nullptr;
-    if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_ALL, IID_IFileOpenDialog, (void **)&dlg)) && dlg) {
-        if (SUCCEEDED(dlg->Show(win ? win->hwnd : nullptr))) {
+    if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+                                   IID_IFileOpenDialog, (void **)&dlg)) && dlg) {
+        DWORD opts = 0;
+        if (SUCCEEDED(dlg->GetOptions(&opts))) {
+            opts |= FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR;
+            if (req->folder_mode) opts |= FOS_PICKFOLDERS;
+            else opts |= FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST;
+            dlg->SetOptions(opts);
+        }
+        if (!req->default_loc.empty()) {
+            std::wstring wdir = utf8_to_wide(req->default_loc.c_str());
+            IShellItem *dir_item = nullptr;
+            if (SUCCEEDED(SHCreateItemFromParsingName(wdir.c_str(), nullptr, IID_IShellItem, (void **)&dir_item)) && dir_item) {
+                dlg->SetFolder(dir_item);
+                dir_item->Release();
+            }
+        }
+        HWND owner = (req->owner && IsWindow(req->owner)) ? req->owner : nullptr;
+        if (SUCCEEDED(dlg->Show(owner))) {
             IShellItem *item = nullptr;
             if (SUCCEEDED(dlg->GetResult(&item)) && item) {
                 PWSTR path = nullptr;
                 if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
-                    std::string u8 = wide_to_utf8(path);
-                    const char *list[2] = { u8.c_str(), nullptr };
-                    cb(ud, list, 0);
+                    picked = wide_to_utf8(path);
                     CoTaskMemFree(path);
                 }
                 item->Release();
@@ -1240,31 +1267,48 @@ void SDL_ShowOpenFileDialog(SDL_DialogFileCallback cb, void *ud, SDL_Window *win
         }
         dlg->Release();
     }
+    if (req->cb && !picked.empty()) {
+        const char *list[2] = { picked.c_str(), nullptr };
+        req->cb(req->ud, list, 0);
+    }
+    if (req->owner && IsWindow(req->owner)) {
+        PostMessageW(req->owner, WM_NULL, 0, 0);
+    }
+    if (SUCCEEDED(co_hr)) CoUninitialize();
+    InterlockedExchange(&g_file_dlg_open, 0);
+    delete req;
+    return 0;
+}
+
+static void launch_win_file_dlg(SDL_DialogFileCallback cb, void *ud, SDL_Window *win,
+                                const char *default_loc, bool folder_mode) {
+    if (!cb) return;
+    if (InterlockedCompareExchange(&g_file_dlg_open, 1, 0) != 0) return;
+    WinDialogReq *req = new WinDialogReq();
+    req->cb = cb;
+    req->ud = ud;
+    req->owner = win ? win->hwnd : nullptr;
+    req->folder_mode = folder_mode;
+    if (default_loc && default_loc[0]) req->default_loc = default_loc;
+    HANDLE t = CreateThread(nullptr, 0, win_file_dlg_thread, req, 0, nullptr);
+    if (t) CloseHandle(t);
+    else {
+        InterlockedExchange(&g_file_dlg_open, 0);
+        delete req;
+    }
+}
+
+void SDL_ShowOpenFileDialog(SDL_DialogFileCallback cb, void *ud, SDL_Window *win,
+                            const SDL_DialogFileFilter *filters, int nfilters,
+                            const char *default_loc, bool allow_many) {
+    (void)filters; (void)nfilters; (void)allow_many;
+    launch_win_file_dlg(cb, ud, win, default_loc, false);
 }
 
 void SDL_ShowOpenFolderDialog(SDL_DialogFileCallback cb, void *ud, SDL_Window *win,
                               const char *default_loc, bool allow_many) {
-    (void)default_loc; (void)allow_many;
-    if (!cb) return;
-    IFileOpenDialog *dlg = nullptr;
-    if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_ALL, IID_IFileOpenDialog, (void **)&dlg)) && dlg) {
-        DWORD opts = 0; dlg->GetOptions(&opts);
-        dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
-        if (SUCCEEDED(dlg->Show(win ? win->hwnd : nullptr))) {
-            IShellItem *item = nullptr;
-            if (SUCCEEDED(dlg->GetResult(&item)) && item) {
-                PWSTR path = nullptr;
-                if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
-                    std::string u8 = wide_to_utf8(path);
-                    const char *list[2] = { u8.c_str(), nullptr };
-                    cb(ud, list, 0);
-                    CoTaskMemFree(path);
-                }
-                item->Release();
-            }
-        }
-        dlg->Release();
-    }
+    (void)allow_many;
+    launch_win_file_dlg(cb, ud, win, default_loc, true);
 }
 
 /* ---------------- Media Foundation streaming preview (local OR https MP4!) ---------------- */

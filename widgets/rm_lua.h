@@ -20,6 +20,8 @@ void rm_lua_destroy(RmLuaCtx *ctx);
 int rm_lua_call_init(RmLuaCtx *ctx);
 // Runs Update(); populates out_num / out_str and returns 1 if valid.
 int rm_lua_call_update(RmLuaCtx *ctx, double *out_num, char *out_str, size_t out_str_sz);
+// Runs a Lua function call expression from [!CommandMeasure Script "Func(args)"].
+int rm_lua_call_func(RmLuaCtx *ctx, const char *call_expr);
 
 #ifdef __cplusplus
 }

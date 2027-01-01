@@ -1116,7 +1116,7 @@ static void widget_preview_cache_path(const char *ini_path, char *out, size_t sz
     g_mkdir_with_parents(pdir, 0755);
     unsigned h = 2166136261u;
     for (const char *p = ini_path; *p; p++) { h ^= (unsigned char)*p; h *= 16777619u; }
-    snprintf(out, sz, "%s\\w3_%08x.png", pdir, h);
+    snprintf(out, sz, "%s\\w6_%08x.png", pdir, h);
 }
 
 static int count_ini_meters(const char *path) {
@@ -1186,10 +1186,74 @@ static void add_skin_row(const char *base_root, const char *full_ini, const char
     g_ptr_array_add(out_rows, r);
 }
 
+static bool ini_has_any_meter(const char *path) {
+    wchar_t wp[1024]; u8_to_w(path, wp, ARRAYSIZE(wp));
+    FILE *f = _wfopen(wp, L"rb");
+    if (!f) return false;
+    char buf[8192];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    if (n >= 2 && (unsigned char)buf[0] == 0xFF && (unsigned char)buf[1] == 0xFE) {
+        size_t wlen = (n - 2) / 2;
+        char *u8 = (char *)malloc(wlen * 3 + 4);
+        if (u8) {
+            int o = WideCharToMultiByte(CP_UTF8, 0, (const wchar_t *)(buf + 2), (int)wlen, u8, (int)(wlen * 3 + 3), NULL, NULL);
+            u8[o > 0 ? o : 0] = '\0';
+            bool has = (purr_strcasestr(u8, "Meter=") != NULL || purr_strcasestr(u8, "Meter =") != NULL ||
+                        purr_strcasestr(u8, "@include") != NULL);
+            free(u8);
+            return has;
+        }
+    }
+    return (purr_strcasestr(buf, "Meter=") != NULL || purr_strcasestr(buf, "Meter =") != NULL ||
+            purr_strcasestr(buf, "@include") != NULL);
+}
+
+static bool try_add_rmskin_manager(const char *pack_dir, const wchar_t *cfg_w, GPtrArray *out_rows) {
+    char rmskin[1024];
+    snprintf(rmskin, sizeof(rmskin), "%s\\RMSKIN.ini", pack_dir);
+    wchar_t wrm[1024]; u8_to_w(rmskin, wrm, ARRAYSIZE(wrm));
+    if (GetFileAttributesW(wrm) == INVALID_FILE_ATTRIBUTES) return false;
+    wchar_t wload[512] = L"", wname[128] = L"", wauthor[96] = L"";
+    GetPrivateProfileStringW(L"rmskin", L"Load", L"", wload, ARRAYSIZE(wload), wrm);
+    if (!wload[0]) return false;
+    GetPrivateProfileStringW(L"rmskin", L"Name", L"", wname, ARRAYSIZE(wname), wrm);
+    GetPrivateProfileStringW(L"rmskin", L"Author", L"", wauthor, ARRAYSIZE(wauthor), wrm);
+    char load_u8[512]; w_to_u8(wload, load_u8, sizeof(load_u8));
+    for (char *p = load_u8; *p; p++) if (*p == '/') *p = '\\';
+    char entry[1024];
+    snprintf(entry, sizeof(entry), "%s\\Skins\\%s", pack_dir, load_u8);
+    if (!g_file_test(entry, G_FILE_TEST_IS_REGULAR)) {
+        snprintf(entry, sizeof(entry), "%s\\%s", pack_dir, load_u8);
+        if (!g_file_test(entry, G_FILE_TEST_IS_REGULAR)) return false;
+    }
+    char name_u8[128] = "", author_u8[96] = "";
+    w_to_u8(wname, name_u8, sizeof(name_u8));
+    w_to_u8(wauthor, author_u8, sizeof(author_u8));
+    char *bn = g_path_get_basename(pack_dir);
+    char group[96]; scopy(group, sizeof(group), name_u8[0] ? name_u8 : (bn ? bn : "User"));
+    g_free(bn);
+    guint before = out_rows->len;
+    add_skin_row(pack_dir, entry, group, group, true, cfg_w, out_rows);
+    if (out_rows->len > before) {
+        PurrWidgetRow *r = (PurrWidgetRow *)out_rows->pdata[out_rows->len - 1];
+        if (name_u8[0]) scopy(r->title, sizeof(r->title), name_u8);
+        if (author_u8[0]) scopy(r->author, sizeof(r->author), author_u8);
+        scopy(r->group, sizeof(r->group), "Imported");
+    }
+    return true;
+}
+
 static void scan_skins_dir_rec(const char *base_root, const char *cur_dir, const char *dir_name,
                                const char *default_group, bool is_user, int depth_rem,
                                const wchar_t *cfg_w, GPtrArray *out_rows) {
     if (depth_rem < 0 || !g_file_test(cur_dir, G_FILE_TEST_IS_DIR)) return;
+    /* Exact Rainmeter UX: when a pack folder provides RMSKIN.ini with Load=<manager.ini>,
+     * show its single manager/entry skin instead of flooding the grid with internal helper .inis! */
+    if (is_user && depth_rem < 5 && try_add_rmskin_manager(cur_dir, cfg_w, out_rows)) {
+        return;
+    }
     char pat[1024]; snprintf(pat, sizeof(pat), "%s\\*", cur_dir);
     wchar_t wpat[1024]; u8_to_w(pat, wpat, 1024);
     WIN32_FIND_DATAW fd;
@@ -1202,7 +1266,10 @@ static void scan_skins_dir_rec(const char *base_root, const char *cur_dir, const
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
             if (!g_ascii_strcasecmp(name, "@Resources") || !g_ascii_strcasecmp(name, "Addons")) continue;
             scan_skins_dir_rec(base_root, full, name, default_group, is_user, depth_rem - 1, cfg_w, out_rows);
-        } else if (g_str_has_suffix(name, ".ini") || g_str_has_suffix(name, ".INI")) {
+        } else if ((g_str_has_suffix(name, ".ini") || g_str_has_suffix(name, ".INI")) &&
+                   g_ascii_strcasecmp(name, "RMSKIN.ini") != 0 &&
+                   g_ascii_strcasecmp(name, "variables.ini") != 0 &&
+                   ini_has_any_meter(full)) {
             add_skin_row(base_root, full, dir_name, default_group, is_user, cfg_w, out_rows);
         }
     } while (FindNextFileW(hf, &fd));
