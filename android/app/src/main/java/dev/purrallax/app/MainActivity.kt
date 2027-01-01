@@ -18,10 +18,12 @@ import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.RenderEffect
 import android.graphics.Shader
+import android.graphics.SurfaceTexture
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.media.MediaMetadataRetriever
+import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -35,6 +37,8 @@ import android.text.TextWatcher
 import android.util.LruCache
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.Surface
+import android.view.TextureView
 import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewGroup
@@ -42,6 +46,7 @@ import android.view.ViewOutlineProvider
 import android.view.Window
 import android.view.WindowInsets
 import android.view.WindowInsetsController
+import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.PathInterpolator
 import android.widget.EditText
@@ -731,14 +736,146 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun showLocalPreviewSheet(file: File) {
-        val dlg = Dialog(this)
-        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE)
-        dlg.window?.apply {
-            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-            setGravity(Gravity.BOTTOM)
-            setDimAmount(0.68f)
+    private fun createBottomSheetDialog(): Dialog {
+        return Dialog(this, android.R.style.Theme_Translucent_NoTitleBar).apply {
+            requestWindowFeature(Window.FEATURE_NO_TITLE)
+            window?.apply {
+                setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+                setLayout(MATCH, MATCH)
+                @Suppress("DEPRECATION")
+                navigationBarColor = Color.TRANSPARENT
+                @Suppress("DEPRECATION")
+                statusBarColor = Color.TRANSPARENT
+                clearFlags(WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS)
+                addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+                addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+                setDimAmount(0.68f)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    setDecorFitsSystemWindows(false)
+                }
+            }
         }
+    }
+
+    private fun presentBottomSheet(dlg: Dialog, sheet: View) {
+        val wrapper = FrameLayout(this).apply {
+            setBackgroundColor(Color.TRANSPARENT)
+            setOnClickListener { dlg.dismiss() }
+        }
+        sheet.isClickable = true
+        wrapper.addView(sheet, FrameLayout.LayoutParams(MATCH, WRAP, Gravity.BOTTOM))
+        dlg.setContentView(wrapper, ViewGroup.LayoutParams(MATCH, MATCH))
+        dlg.window?.setLayout(MATCH, MATCH)
+        attachBottomSheetDrag(dlg, sheet)
+        dlg.show()
+    }
+
+    private fun attachTextureVideo(
+        frame: FrameLayout,
+        primaryUri: Uri,
+        fallbackUri: Uri?,
+        loader: LogoLoaderView?,
+        onDismissHook: (() -> Unit) -> Unit,
+    ) {
+        var player: MediaPlayer? = null
+        var activeSurface: Surface? = null
+        var triedFb = false
+        var released = false
+
+        fun releasePlayer() {
+            released = true
+            try { player?.stop() } catch (_: Exception) {}
+            try { player?.release() } catch (_: Exception) {}
+            player = null
+            try { activeSurface?.release() } catch (_: Exception) {}
+            activeSurface = null
+        }
+
+        val tv = TextureView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(MATCH, MATCH)
+            alpha = 0f
+        }
+        fun startWith(uri: Uri, st: SurfaceTexture) {
+            if (released) return
+            try {
+                player?.release()
+            } catch (_: Exception) {}
+            try {
+                val surf = Surface(st)
+                activeSurface?.release()
+                activeSurface = surf
+                val mp = MediaPlayer().apply {
+                    isLooping = true
+                    setVolume(0f, 0f)
+                    setSurface(surf)
+                    setDataSource(this@MainActivity, uri)
+                    setOnInfoListener { _, what, _ ->
+                        if (what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START && !released) {
+                            loader?.stop()
+                            loader?.visibility = View.GONE
+                            tv.animate().alpha(1f).setDuration(180L).start()
+                        }
+                        false
+                    }
+                    setOnPreparedListener {
+                        if (released) { release(); return@setOnPreparedListener }
+                        start()
+                        // Safety fade if device driver doesn't emit MEDIA_INFO_VIDEO_RENDERING_START
+                        ui.postDelayed({
+                            if (!released && tv.alpha < 0.5f) {
+                                loader?.stop()
+                                loader?.visibility = View.GONE
+                                tv.animate().alpha(1f).setDuration(180L).start()
+                            }
+                        }, 300L)
+                    }
+                    setOnErrorListener { _, _, _ ->
+                        if (!triedFb && fallbackUri != null && !released) {
+                            triedFb = true
+                            startWith(fallbackUri, st)
+                        } else {
+                            loader?.stop()
+                            loader?.visibility = View.GONE
+                            tv.visibility = View.GONE
+                        }
+                        true
+                    }
+                    prepareAsync()
+                }
+                player = mp
+            } catch (_: Exception) {
+                if (!triedFb && fallbackUri != null && !released) {
+                    triedFb = true
+                    startWith(fallbackUri, st)
+                } else {
+                    loader?.stop()
+                    loader?.visibility = View.GONE
+                }
+            }
+        }
+        tv.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+            override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                startWith(primaryUri, st)
+            }
+            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
+            override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                releasePlayer()
+                return true
+            }
+            override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
+                if (!released && tv.alpha < 0.5f) {
+                    loader?.stop()
+                    loader?.visibility = View.GONE
+                    tv.alpha = 1f
+                }
+            }
+        }
+        frame.addView(tv)
+        onDismissHook { releasePlayer() }
+    }
+
+    private fun showLocalPreviewSheet(file: File) {
+        val dlg = createBottomSheetDialog()
 
         val (vw, vh) = if (isImageFile(file)) {
             val b = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -765,7 +902,7 @@ class MainActivity : Activity() {
                     0f, 0f, 0f, 0f,
                 )
             }
-            setPadding(dp(18), dp(10), dp(18), dp(22) + bottomInsetPx)
+            setPadding(dp(18), dp(10), dp(18), dp(18) + bottomInsetPx)
             addView(View(this@MainActivity).apply {
                 background = rounded(Color.parseColor("#38FFFFFF"), 999)
                 layoutParams = LinearLayout.LayoutParams(dp(36), dp(4)).apply {
@@ -776,33 +913,19 @@ class MainActivity : Activity() {
         }
 
         val frame = FrameLayout(this).apply {
-            background = rounded(BG, 14)
             clipToOutline = true
             outlineProvider = roundRectProvider(14f)
         }
         val img = ImageView(this).apply {
-            scaleType = ImageView.ScaleType.FIT_CENTER
+            scaleType = ImageView.ScaleType.CENTER_CROP
             layoutParams = FrameLayout.LayoutParams(MATCH, MATCH)
         }
         frame.addView(img)
         loadLocalThumb(file, img)
 
         if (!isImageFile(file)) {
-            val v = VideoView(this).apply {
-                layoutParams = FrameLayout.LayoutParams(MATCH, MATCH, Gravity.CENTER)
-                alpha = 0f
-                setVideoURI(Uri.fromFile(file))
-                setOnPreparedListener { mp ->
-                    mp.isLooping = true
-                    mp.setVolume(0f, 0f)
-                    start()
-                    animate().alpha(1f).setDuration(180L).start()
-                }
-                setOnErrorListener { _, _, _ -> true }
-            }
-            frame.addView(v)
-            dlg.setOnDismissListener {
-                try { v.stopPlayback() } catch (_: Exception) {}
+            attachTextureVideo(frame, Uri.fromFile(file), null, null) { cleanup ->
+                dlg.setOnDismissListener { cleanup() }
             }
         }
 
@@ -849,10 +972,7 @@ class MainActivity : Activity() {
             Toast.makeText(this@MainActivity, "Removed", Toast.LENGTH_SHORT).show()
         })
 
-        dlg.setContentView(sheet, ViewGroup.LayoutParams(MATCH, WRAP))
-        dlg.window?.setLayout(MATCH, WRAP)
-        attachBottomSheetDrag(dlg, sheet)
-        dlg.show()
+        presentBottomSheet(dlg, sheet)
     }
 
     private fun prettyTitle(raw: String): String {
@@ -1324,13 +1444,7 @@ class MainActivity : Activity() {
     }
 
     private fun showCommunityPreviewDialog(item: CommunityWallpaper) {
-        val dlg = Dialog(this)
-        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE)
-        dlg.window?.apply {
-            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-            setGravity(Gravity.BOTTOM)
-            setDimAmount(0.68f)
-        }
+        val dlg = createBottomSheetDialog()
 
         val dm = resources.displayMetrics
         val iw = if (item.width > 0) item.width else 720
@@ -1354,7 +1468,7 @@ class MainActivity : Activity() {
                     0f, 0f, 0f, 0f,
                 )
             }
-            setPadding(dp(18), dp(10), dp(18), dp(22) + bottomInsetPx)
+            setPadding(dp(18), dp(10), dp(18), dp(18) + bottomInsetPx)
             addView(View(this@MainActivity).apply {
                 background = rounded(Color.parseColor("#38FFFFFF"), 999)
                 layoutParams = LinearLayout.LayoutParams(dp(36), dp(4)).apply {
@@ -1365,60 +1479,30 @@ class MainActivity : Activity() {
         }
 
         val frame = FrameLayout(this).apply {
-            background = rounded(BG, 14)
             clipToOutline = true
             outlineProvider = roundRectProvider(14f)
         }
         val img = ImageView(this).apply {
-            scaleType = ImageView.ScaleType.FIT_CENTER
+            scaleType = ImageView.ScaleType.CENTER_CROP
             layoutParams = FrameLayout.LayoutParams(MATCH, MATCH)
         }
         frame.addView(img)
         fetchBitmap(item.thumbUrl, img)
 
         val localFile = File(File(filesDir, "community"), item.mediaFilename)
-        var videoView: VideoView? = null
-        var triedFallback = false
 
         if (item.kind == "video") {
             val primaryUri = if (localFile.isFile) Uri.fromFile(localFile)
             else Uri.parse(item.previewVideoUrl ?: item.mediaUrl)
-            val loader = LogoLoaderView(this, dp(36), true).apply {
-                layoutParams = FrameLayout.LayoutParams(dp(36), dp(36), Gravity.CENTER)
+            val fbUri = if (localFile.isFile) null else item.previewFallbackUrl?.let { Uri.parse(it) }
+            val loader = LogoLoaderView(this, dp(34), true).apply {
+                layoutParams = FrameLayout.LayoutParams(dp(34), dp(34), Gravity.CENTER)
             }
             loader.start()
-            val v = VideoView(this).apply {
-                layoutParams = FrameLayout.LayoutParams(MATCH, MATCH, Gravity.CENTER)
-                alpha = 0f
-                setVideoURI(primaryUri)
-                setOnPreparedListener { mp ->
-                    mp.isLooping = true
-                    mp.setVolume(0f, 0f)
-                    loader.stop()
-                    loader.visibility = View.GONE
-                    start()
-                    animate().alpha(1f).setDuration(180L).start()
-                }
-                setOnErrorListener { _, _, _ ->
-                    val fb = item.previewFallbackUrl
-                    if (!triedFallback && !localFile.isFile && !fb.isNullOrBlank()) {
-                        triedFallback = true
-                        setVideoURI(Uri.parse(fb))
-                    } else {
-                        loader.stop()
-                        loader.visibility = View.GONE
-                        visibility = View.GONE
-                    }
-                    true
-                }
+            attachTextureVideo(frame, primaryUri, fbUri, loader) { cleanup ->
+                dlg.setOnDismissListener { cleanup() }
             }
-            videoView = v
-            frame.addView(v)
             frame.addView(loader)
-        }
-
-        dlg.setOnDismissListener {
-            try { videoView?.stopPlayback() } catch (_: Exception) {}
         }
 
         sheet.addView(frame, LinearLayout.LayoutParams(pw, ph).apply {
@@ -1469,10 +1553,7 @@ class MainActivity : Activity() {
             })
         }
 
-        dlg.setContentView(sheet, ViewGroup.LayoutParams(MATCH, WRAP))
-        dlg.window?.setLayout(MATCH, WRAP)
-        attachBottomSheetDrag(dlg, sheet)
-        dlg.show()
+        presentBottomSheet(dlg, sheet)
     }
 
     private fun downloadItem(item: CommunityWallpaper) {

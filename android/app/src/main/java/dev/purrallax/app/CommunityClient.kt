@@ -263,40 +263,46 @@ class CommunityClient {
     }
 
     private fun fetchMotionBgsMobile(query: String, page: Int): List<CommunityWallpaper> {
-        val q = query.trim()
-        val url = when {
-            q.isNotEmpty() -> "https://motionbgs.com/search?q=${URLEncoder.encode(q, "UTF-8")}"
-            page <= 1 -> "https://motionbgs.com/mobile/"
-            else -> "https://motionbgs.com/mobile/$page/"
+        val q = query.trim().lowercase()
+        if (q.isNotEmpty()) {
+            // MotionBGs /search returns desktop cards; scan mobile pages directly so search always returns portrait MP4s!
+            val matches = mutableListOf<CommunityWallpaper>()
+            val seen = mutableSetOf<String>()
+            for (p in 1..4) {
+                val url = if (p == 1) "https://motionbgs.com/mobile/" else "https://motionbgs.com/mobile/$p/"
+                val html = try { httpGetText(url, 14000) } catch (_: Exception) { continue }
+                for (it in parseMotionBgsMobile(html)) {
+                    if (seen.add(it.id) && (it.title.lowercase().contains(q) || it.sourcePage.lowercase().contains(q))) {
+                        matches.add(it)
+                    }
+                }
+            }
+            return matches
         }
+        val url = if (page <= 1) "https://motionbgs.com/mobile/" else "https://motionbgs.com/mobile/$page/"
         val html = httpGetText(url, 18000)
-        return parseMotionBgsMobile(html, q.isNotEmpty())
+        return parseMotionBgsMobile(html)
     }
 
-    private fun parseMotionBgsMobile(html: String, isSearch: Boolean): List<CommunityWallpaper> {
+    private fun parseMotionBgsMobile(html: String): List<CommunityWallpaper> {
         val out = mutableListOf<CommunityWallpaper>()
         val seen = mutableSetOf<String>()
-        val mediaRe = Regex("""/i/c/[^"' >]*media/(\d+)/([^/"' >.]+)(?:\.720x1280)?\.jpg""")
-        val parts = html.split(Regex("""<div class="tmb\b"""))
-        for (idx in 1 until parts.size) {
-            val blk = parts[idx].take(2000)
-            val m = mediaRe.find(blk) ?: continue
-            val id = m.groupValues[1]
-            val slug = m.groupValues[2]
-            if (!isSearch && !blk.contains("/mobile/")) continue
+        val cardRe = Regex("""<a\b[^>]*href=["']?/mobile/([a-z0-9-]+)["']?[^>]*>(.*?)</a>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+        val mediaRe = Regex("""/i/c/[^"' >]*media/(\d+)/([^/"' >.]+)(?:\.720x1280)?\.jpg""", RegexOption.IGNORE_CASE)
+        val thumbRe = Regex("""/i/c/235x418/media/\d+/[^"' >]+\.jpg""", RegexOption.IGNORE_CASE)
+        val titleRe = Regex("""<span\s+class=["']?ttl["']?[^>]*>([^<]+)</span>""", RegexOption.IGNORE_CASE)
+        for (cm in cardRe.findAll(html)) {
+            val slug = cm.groupValues[1]
+            val body = cm.groupValues[2]
+            val mm = mediaRe.find(body) ?: continue
+            val id = mm.groupValues[1]
             if (!seen.add(id)) continue
-            val isPortraitCard = blk.contains("mtmb") || blk.contains("720x1280") || blk.contains("235x418")
-            if (isSearch && !isPortraitCard) continue
-
-            val title = Regex("""<span class=ttl>([^<]+)</span>""")
-                .find(blk)?.groupValues?.get(1)?.trim()
-                ?.ifBlank { null }
+            val rawTitle = titleRe.find(body)?.groupValues?.get(1)?.trim()
+                ?.replace("&#39;", "'")?.replace("&amp;", "&")?.replace("&quot;", "\"")
+            val title = rawTitle?.ifBlank { null }
                 ?: slug.replace('-', ' ').split(' ').joinToString(" ") { w -> w.replaceFirstChar { it.uppercase() } }
-
-            val thumb = "https://motionbgs.com" + (
-                Regex("""/i/c/235x418/media/$id/[^"' >]+\.jpg""").find(blk)?.value
-                    ?: m.value
-                )
+            val thumbPath = thumbRe.find(body)?.value ?: mm.value
+            val thumb = "https://motionbgs.com$thumbPath"
             val dlUrl = "https://motionbgs.com/dl/mhd/$id"
             val prevUrl = "https://motionbgs.com/media/$id/$slug.720x1280.mp4"
             val prevFb = "https://motionbgs.com/media/$id/$slug.304x540.mp4"

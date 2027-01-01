@@ -90,13 +90,16 @@ if (-not $NoZip) {
 }
 
 if (-not $NoInstaller) {
-    $iscc = Get-Command "iscc.exe" -ErrorAction SilentlyContinue
-    if (-not $iscc -and (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
-        $iscc = Get-Item "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+    $isccCmd = Get-Command "iscc.exe" -ErrorAction SilentlyContinue
+    $isccPath = $null
+    if ($isccCmd -and $isccCmd.Source) {
+        $isccPath = $isccCmd.Source
+    } elseif (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") {
+        $isccPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
     }
-    if ($iscc) {
+    if ($isccPath) {
         $iss = Join-Path $root "packaging\windows\purrallax.iss"
-        & $iscc.FullName "/DAppVersion=$Version" "/DSourceDir=$outDir" "/DOutDir=$(Join-Path $root 'dist')" $iss
+        & $isccPath "/DAppVersion=$Version" "/DSourceDir=$outDir" "/DOutDir=$(Join-Path $root 'dist')" $iss
         if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed with exit code $LASTEXITCODE" }
     } else {
         Write-Host "Skipping installer (Inno Setup 6 not installed)."
