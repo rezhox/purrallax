@@ -18,6 +18,12 @@
 
 ![Purrallax](design/desktop.png)
 
+<p align="center">
+  <img src="design/community.png" alt="Community" width="32%" />
+  <img src="design/widgets.png" alt="Widgets" width="32%" />
+  <img src="design/settings.png" alt="Settings" width="32%" />
+</p>
+
 > **Status: Active Development (Pre-1.0) — Testers & Contributors Needed!**
 >
 > Purrallax is under active development and still being hardened across hardware and OS configurations. We would greatly appreciate bug reports, CPU/RAM/GPU benchmarks, and pull requests from different:
