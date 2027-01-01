@@ -5,7 +5,11 @@
 #ifndef PURR_CLAY_SYS_H
 #define PURR_CLAY_SYS_H
 
+#ifdef _WIN32
+#include "win/glib_mini.h"
+#else
 #include <glib.h>
+#endif
 #include <stdbool.h>
 #include <stddef.h>
 
@@ -174,6 +178,7 @@ bool purr_widgets_render_preview(const char *ini_path, const char *png_out);
 bool purr_widgets_import_rmskin(const char *rmskin_path);
 void purr_widgets_fetch_comm(GPtrArray *out_items, char *err, size_t err_sz);
 bool purr_widgets_install_comm(const PurrCommWidget *cw, char *err, size_t err_sz);
+bool purr_widgets_remove(const PurrWidgetRow *row);
 
 /* Cross-platform image decode/scale helper (stb_image — zero gdk-pixbuf/GTK/Glycin!) */
 /* Returns malloc'd RGBA8 buffer (caller frees with free()). */

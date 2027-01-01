@@ -31,7 +31,9 @@ Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription
 Source: "..\..\dist\windows-x86_64\purrallax-win.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\dist\windows-x86_64\purrallax-studio.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\dist\windows-x86_64\purrallax_core.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\dist\windows-x86_64\purrallax_tap.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete
 Source: "..\..\dist\windows-x86_64\purrallax_core.h"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\dist\windows-x86_64\skins\*"; DestDir: "{app}\skins"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\..\assets\icon.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion

@@ -1,0 +1,9 @@
+LIBRARY purrallax_tap
+EXPORTS
+    DllGetClassObject PRIVATE
+    DllCanUnloadNow PRIVATE
+    purr_tap_attach
+    purr_tap_set_mode
+    purr_tap_detach
+    purr_tap_is_attached
+    purr_tap_has_xaml_blur

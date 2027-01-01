@@ -16,6 +16,7 @@ Set-Location $root
 $outDir = Join-Path $root "dist\windows-x86_64"
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 $dll = Join-Path $outDir "purrallax_core.dll"
+$tapDll = Join-Path $outDir "purrallax_tap.dll"
 $lib = Join-Path $outDir "purrallax_core.lib"
 $hdr = Join-Path $outDir "purrallax_core.h"
 $exe = Join-Path $outDir "purrallax-win.exe"
@@ -47,6 +48,7 @@ Copy-Item "core\c\purrallax_core.h" -Destination $hdr -Force
 
 # 2) Build C11 core DLL + import lib using MSVC (zero Blood / LLVM needed!)
 $coreCmd = "cl /nologo /O2 /LD /std:c11 /W3 /utf-8 /DPURR_CORE_BUILD_DLL `"core\c\purrallax_core.c`" /Fe:`"$dll`" /link /IMPLIB:`"$lib`" /DEF:`"core\c\purrallax_core.def`""
+$tapCmd = "cl /nologo /O2 /LD /EHsc /W3 /utf-8 `"windows\purrallax_tap.cpp`" ole32.lib oleaut32.lib user32.lib runtimeobject.lib /Fe:`"$tapDll`" /link /DEF:`"windows\purrallax_tap.def`""
 
 # 3) Precompile HLSL shaders (eliminates d3dcompiler_47.dll at runtime).
 $fxcCmd = "fxc /nologo /O3 /T vs_4_0 /E main /Vn g_vs_bc /Fh windows\vs_bc.h windows\shaders\fullscreen.vs.hlsl && " +
@@ -55,31 +57,45 @@ $fxcCmd = "fxc /nologo /O3 /T vs_4_0 /E main /Vn g_vs_bc /Fh windows\vs_bc.h win
 
 # 4) Headless Win32/D3D11/MF host
 $vcvars = Find-Vcvars64
-$hostArgs = "/nologo /O2 /W3 /utf-8 `"windows\purrallax_win.c`" /I`"$outDir`" `"$lib`" " +
+$hostArgs = "/nologo /O2 /W3 /utf-8 /c `"windows\purrallax_win.c`" /I`"$outDir`""
+$hostWidgArgs = "/nologo /O2 /W3 /EHsc /utf-8 /DPURR_WIDGETS_HOST /c `"ui\clay\win\purr_widgets_win.cpp`""
+$hostLinkArgs = "/nologo purrallax_win.obj purr_widgets_win.obj `"$lib`" " +
             "d3d11.lib dxgi.lib dxguid.lib mfplat.lib mfreadwrite.lib mfuuid.lib " +
+            "d2d1.lib dwrite.lib windowscodecs.lib iphlpapi.lib ws2_32.lib " +
             "ole32.lib shell32.lib shlwapi.lib comdlg32.lib user32.lib dwmapi.lib " +
-            "wtsapi32.lib gdi32.lib advapi32.lib windowscodecs.lib " +
+            "wtsapi32.lib gdi32.lib advapi32.lib " +
             "/Fe:`"$exe`" /link /SUBSYSTEM:WINDOWS"
 
-# 5) Standalone Direct2D/DirectWrite Studio UI (exits to 0 MB when closed).
-$studioArgs = "/nologo /O2 /W3 /EHsc /utf-8 `"windows\studio_main.cpp`" `"windows\studio_d2d.cpp`" `"windows\studio_preview.cpp`" " +
-              "d2d1.lib dwrite.lib windowscodecs.lib urlmon.lib mfplat.lib mfreadwrite.lib mfuuid.lib " +
-              "ole32.lib shell32.lib shlwapi.lib comdlg32.lib user32.lib dwmapi.lib gdi32.lib advapi32.lib " +
-              "/Fe:`"$studioExe`" /link /SUBSYSTEM:WINDOWS"
+# 5) Unified pure C11 + Clay 0.14 Studio UI (shares ui/clay/purr_clay_studio.c with Linux!
+#    Rendered natively via Win32 + Direct2D + DirectWrite + WinHTTP — zero external DLLs!)
+$studioCArgs = "/nologo /O2 /W3 /wd4244 /wd4305 /utf-8 /c /I`"ui\clay`" /I`"ui\clay\win`" " +
+               "`"ui\clay\purr_clay_studio.c`" `"ui\clay\win\purr_sys_win.c`""
+$studioCppArgs = "/nologo /O2 /W3 /EHsc /utf-8 /c /I`"ui\clay`" /I`"ui\clay\win`" `"ui\clay\win\clay_win_backend.cpp`""
+$studioWidgArgs = "/nologo /O2 /W3 /EHsc /utf-8 /c /Fo:`"purr_widgets_prev.obj`" `"ui\clay\win\purr_widgets_win.cpp`""
+$studioLinkArgs = "/nologo purr_clay_studio.obj purr_sys_win.obj clay_win_backend.obj purr_widgets_prev.obj " +
+                  "d3d11.lib dxgi.lib d2d1.lib dwrite.lib windowscodecs.lib winhttp.lib bcrypt.lib iphlpapi.lib ws2_32.lib " +
+                  "mfplat.lib mfreadwrite.lib mfuuid.lib ole32.lib shell32.lib shlwapi.lib " +
+                  "comdlg32.lib user32.lib dwmapi.lib gdi32.lib advapi32.lib " +
+                  "/Fe:`"$studioExe`" /link /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup"
 
 if ($vcvars) {
     Write-Host "Using MSVC: $vcvars"
-    cmd /c "`"$vcvars`" && $coreCmd && $fxcCmd && cl $hostArgs && cl $studioArgs"
+    cmd /c "`"$vcvars`" && $coreCmd && $tapCmd && $fxcCmd && cl $hostArgs && cl $hostWidgArgs && cl $hostLinkArgs && cl $studioCArgs && cl $studioCppArgs && cl $studioWidgArgs && cl $studioLinkArgs"
 } else {
     Write-Host "Using MSVC already initialized in this shell."
-    cmd /c "$coreCmd && $fxcCmd && cl $hostArgs && cl $studioArgs"
+    cmd /c "$coreCmd && $tapCmd && $fxcCmd && cl $hostArgs && cl $hostWidgArgs && cl $hostLinkArgs && cl $studioCArgs && cl $studioCppArgs && cl $studioWidgArgs && cl $studioLinkArgs"
 }
 if ($LASTEXITCODE -ne 0) { throw "Build failed with exit code $LASTEXITCODE" }
-Remove-Item "purrallax_core.obj", "purrallax_win.obj", "studio_main.obj", "studio_d2d.obj", "studio_preview.obj" -ErrorAction SilentlyContinue
+Remove-Item "purrallax_core.obj", "purrallax_tap.obj", "purrallax_tap.exp", "purrallax_tap.lib", "purrallax_win.obj", "purr_widgets_win.obj", "purr_widgets_prev.obj", "purr_clay_studio.obj", "purr_sys_win.obj", "clay_win_backend.obj" -ErrorAction SilentlyContinue
 if (-not (Test-Path $exe)) { throw "Host executable $exe was not produced." }
 if (-not (Test-Path $studioExe)) { throw "Studio executable $studioExe was not produced." }
 
-# 6) Stage support files.
+# 6) Stage support files + built-in Rainmeter-compatible widget skins.
+$skinsDst = Join-Path $outDir "skins\Purrallax"
+if (Test-Path "widgets\skins\Purrallax") {
+    New-Item -ItemType Directory -Force -Path $skinsDst | Out-Null
+    Copy-Item "widgets\skins\Purrallax\*" -Destination $skinsDst -Recurse -Force
+}
 Copy-Item "windows\purrallax_win.c", "windows\ipc_proto.h", "windows\studio_d2d.h", "windows\studio_d2d.cpp", "windows\studio_preview.h", "windows\studio_preview.cpp", "windows\studio_main.cpp", "LICENSE", "README.md" -Destination $outDir -Force
 
 if (-not $NoZip) {
@@ -96,6 +112,8 @@ if (-not $NoInstaller) {
         $isccPath = $isccCmd.Source
     } elseif (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") {
         $isccPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+    } elseif (Test-Path "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe") {
+        $isccPath = "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
     }
     if ($isccPath) {
         $iss = Join-Path $root "packaging\windows\purrallax.iss"

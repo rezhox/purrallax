@@ -1716,6 +1716,27 @@ bool purr_widgets_install_comm(const PurrCommWidget *cw, char *err, size_t err_s
     return purr_widgets_import_rmskin(dst);
 }
 
+bool purr_widgets_remove(const PurrWidgetRow *row) {
+    if (!row || !row->is_user || !row->skin_path[0]) return false;
+    char ud[640]; w_user_dir(ud, sizeof(ud));
+    size_t ulen = strlen(ud);
+    if (strncmp(row->skin_path, ud, ulen) != 0) return false;
+    const char *rel = row->skin_path + ulen;
+    if (*rel == '/') rel++;
+    if (!*rel) return false;
+    const char *sl = strchr(rel, '/');
+    char target[1024];
+    if (sl) {
+        size_t dl = (size_t)(sl - rel);
+        snprintf(target, sizeof(target), "%s/%.*s", ud, (int)dl, rel);
+    } else {
+        snprintf(target, sizeof(target), "%s/%s", ud, rel);
+    }
+    char *av[] = { "rm", "-rf", target, NULL };
+    gint rc = -1;
+    return g_spawn_sync(NULL, av, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, NULL, &rc, NULL) && rc == 0;
+}
+
 /* ---------------- Local Evolving Taste Engine ---------------- */
 /* Learns locally from previews, searches, Try-on-Desktop, downloads, and applies,
  * weighted by time-of-day bucket with gentle daily exponential decay so rankings evolve. */

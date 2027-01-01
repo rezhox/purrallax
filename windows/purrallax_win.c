@@ -37,6 +37,11 @@
 #include <string.h>
 #include "../include/purrallax_core.h"
 #include "ipc_proto.h"
+
+extern void purr_win_widgets_start(void);
+extern void purr_win_widgets_reload(void);
+extern void purr_win_widgets_set_edit(int edit_mode);
+extern void purr_win_widgets_stop(void);
 #include "vs_bc.h"
 #include "ps_rgb_bc.h"
 #include "ps_nv12_bc.h"
@@ -45,10 +50,13 @@
 #define PURR_TRAY_MSG (WM_USER + 1)
 #define PURR_TRAY_ID 1
 #define PURR_MENU_STUDIO 100
-#define PURR_MENU_SELECT 101
-#define PURR_MENU_PAUSE  102
-#define PURR_MENU_RELOAD 103
-#define PURR_MENU_EXIT   104
+#define PURR_MENU_PAUSE  101
+#define PURR_MENU_EDIT   102
+#define PURR_MENU_QUIT   103
+#define PURR_TIMER_BAR   77
+#define PURR_TIMER_BAR2  78
+
+extern int purr_win_widgets_get_edit(void);
 #define PURR_CFG_SECTION L"Purrallax"
 #define WM_PURR_IPC_ACTION (WM_APP + 2)
 
@@ -976,18 +984,20 @@ static void apply_taskbar_accent_hwnd(HWND tray, int mode) {
     PurrWinCompAttrData data = { 19 /* WCA_ACCENT_POLICY */, &pol, (ULONG)sizeof(pol) };
 
     if (mode == 2) {
+        /* Crisp frosted glass matching GNOME Blur-my-Shell: low tint alpha so wallpaper colors glow cleanly */
         pol.AccentState = PURR_ACCENT_ENABLE_ACRYLICBLURBEHIND;
-        pol.AccentFlags = 2;
-        pol.GradientColor = 0x3D141210u; /* subtle matte dark acrylic */
+        pol.AccentFlags = 0;
+        pol.GradientColor = 0x1E16161Bu;
         if (!g_set_wca(tray, &data)) {
             pol.AccentState = PURR_ACCENT_ENABLE_BLURBEHIND;
-            pol.GradientColor = 0x33141210u;
+            pol.GradientColor = 0x1416161Bu;
             g_set_wca(tray, &data);
         }
     } else if (mode == 1) {
+        /* Crystal-clear translucent glass */
         pol.AccentState = PURR_ACCENT_ENABLE_TRANSPARENTGRADIENT;
-        pol.AccentFlags = 2;
-        pol.GradientColor = 0x33141210u;
+        pol.AccentFlags = 0;
+        pol.GradientColor = 0x08101014u;
         g_set_wca(tray, &data);
     } else {
         pol.AccentState = PURR_ACCENT_DISABLED;
@@ -996,57 +1006,116 @@ static void apply_taskbar_accent_hwnd(HWND tray, int mode) {
 }
 
 static HWINEVENTHOOK g_shell_hook = NULL;
+static HWINEVENTHOOK g_hide_hook = NULL;
+static HWINEVENTHOOK g_switch_hook = NULL;
 
 static int is_shell_flyout_window(HWND hwnd) {
     wchar_t cls[96];
     if (!hwnd || !GetClassNameW(hwnd, cls, ARRAYSIZE(cls))) return 0;
-    if (!wcscmp(cls, L"Shell_TrayWnd") || !wcscmp(cls, L"Shell_SecondaryTrayWnd") ||
-        !wcscmp(cls, L"#32768") || !wcscmp(cls, L"XamlExplorerHostIslandWindow")) {
-        return 1;
+    return (!wcscmp(cls, L"Shell_TrayWnd") || !wcscmp(cls, L"Shell_SecondaryTrayWnd")) ? 1 : 0;
+}
+
+static int is_shell_panel_process(HWND hwnd) {
+    if (!hwnd) return 0;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (!pid) return 0;
+    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!proc) return 0;
+    wchar_t exe[MAX_PATH]; DWORD sz = ARRAYSIZE(exe);
+    int match = 0;
+    if (QueryFullProcessImageNameW(proc, 0, exe, &sz)) {
+        const wchar_t *name = PathFindFileNameW(exe);
+        if (!_wcsicmp(name, L"ShellExperienceHost.exe") ||
+            !_wcsicmp(name, L"StartMenuExperienceHost.exe") ||
+            !_wcsicmp(name, L"SearchHost.exe") ||
+            !_wcsicmp(name, L"SearchApp.exe"))
+            match = 1;
     }
-    if (!wcscmp(cls, L"Windows.UI.Core.CoreWindow") || !wcscmp(cls, L"ApplicationFrameWindow")) {
-        DWORD pid = 0;
-        GetWindowThreadProcessId(hwnd, &pid);
-        if (!pid) return 0;
-        HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-        if (!proc) return 0;
-        wchar_t exe[MAX_PATH];
-        DWORD sz = ARRAYSIZE(exe);
-        int match = 0;
-        if (QueryFullProcessImageNameW(proc, 0, exe, &sz)) {
-            const wchar_t *name = PathFindFileNameW(exe);
-            if (!_wcsicmp(name, L"StartMenuExperienceHost.exe") ||
-                !_wcsicmp(name, L"SearchHost.exe") ||
-                !_wcsicmp(name, L"SearchApp.exe") ||
-                !_wcsicmp(name, L"ShellExperienceHost.exe")) {
-                match = 1;
-            }
-        }
-        CloseHandle(proc);
-        return match;
+    CloseHandle(proc);
+    return match;
+}
+
+static BOOL CALLBACK enum_tray_cb(HWND hwnd, LPARAM lp);
+static void reapply_taskbars_only(int mode) {
+    EnumWindows(enum_tray_cb, (LPARAM)mode);
+}
+
+typedef int (*PFN_purr_tap_attach)(int);
+typedef void (*PFN_purr_tap_set_mode)(int);
+typedef void (*PFN_purr_tap_detach)(void);
+typedef int (*PFN_purr_tap_is_attached)(void);
+typedef int (*PFN_purr_tap_has_xaml_blur)(void);
+static HMODULE g_tap_mod = NULL;
+static PFN_purr_tap_attach g_tap_attach = NULL;
+static PFN_purr_tap_set_mode g_tap_set_mode = NULL;
+static PFN_purr_tap_detach g_tap_detach = NULL;
+static PFN_purr_tap_is_attached g_tap_is_attached = NULL;
+static PFN_purr_tap_has_xaml_blur g_tap_has_xaml_blur = NULL;
+static int g_tap_active = 0;
+
+static void reapply_bars_soon(int mode) {
+    if (mode <= 0) return;
+    if (mode == 2 && g_tap_active && g_tap_has_xaml_blur && g_tap_has_xaml_blur()) {
+        /* XamlBlurBrush is active natively inside Explorer — never touch WCA! */
+        return;
     }
-    return 0;
+    reapply_taskbars_only(mode);
+    /* Re-apply once Explorer's focus/maximize/flyout transition finishes (zero idle polling!) */
+    if (g_ctrl) {
+        SetTimer(g_ctrl, PURR_TIMER_BAR, 160, NULL);
+        SetTimer(g_ctrl, PURR_TIMER_BAR2, 420, NULL);
+    }
 }
 
 static void CALLBACK shell_show_hook_cb(HWINEVENTHOOK hook, DWORD evt, HWND hwnd,
                                         LONG idObj, LONG idChild, DWORD th, DWORD ts) {
     (void)hook; (void)th; (void)ts;
-    if (evt != EVENT_OBJECT_SHOW || idObj != OBJID_WINDOW || idChild != 0 || !hwnd) return;
+    if (!g_translucent_bars && !g_dynamic_blur) return;
+    if (idObj != OBJID_WINDOW || idChild != CHILDID_SELF || !hwnd) return;
     int mode = purr_core_bar_accent_mode(g_translucent_bars, g_dynamic_blur);
-    if (mode > 0 && is_shell_flyout_window(hwnd)) {
-        apply_taskbar_accent_hwnd(hwnd, mode);
+    if (mode <= 0) return;
+    /* EVERY foreground switch, Alt+Tab, or minimize/maximize can cause Explorer to reset
+     * Shell_TrayWnd's WCA_ACCENT_POLICY — re-enforce immediately with zero polling! */
+    if (evt == EVENT_SYSTEM_FOREGROUND || evt == EVENT_SYSTEM_SWITCHEND ||
+        evt == EVENT_SYSTEM_MINIMIZESTART || evt == EVENT_SYSTEM_MINIMIZEEND) {
+        reapply_bars_soon(mode);
+        return;
+    }
+    if (evt == EVENT_OBJECT_SHOW || evt == EVENT_OBJECT_HIDE) {
+        wchar_t cls[96] = L"";
+        GetClassNameW(hwnd, cls, ARRAYSIZE(cls));
+        if (is_shell_flyout_window(hwnd) || is_shell_panel_process(hwnd) ||
+            !wcscmp(cls, L"ControlCenterWindow") ||
+            !wcscmp(cls, L"XamlExplorerHostIslandWindow") ||
+            !wcscmp(cls, L"Windows.UI.Core.CoreWindow") ||
+            !wcscmp(cls, L"TopLevelWindowForOverflowXamlIsland")) {
+            reapply_bars_soon(mode);
+        }
     }
 }
 
 static void sync_shell_event_hook(int enable) {
-    if (enable && !g_shell_hook) {
-        g_shell_hook = SetWinEventHook(
-            EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, NULL,
-            shell_show_hook_cb, 0, 0,
-            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-    } else if (!enable && g_shell_hook) {
-        UnhookWinEvent(g_shell_hook);
-        g_shell_hook = NULL;
+    if (enable) {
+        if (!g_shell_hook) {
+            g_shell_hook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE, NULL,
+                                           shell_show_hook_cb, 0, 0,
+                                           WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        }
+        if (!g_hide_hook) {
+            g_hide_hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, NULL,
+                                          shell_show_hook_cb, 0, 0,
+                                          WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        }
+        if (!g_switch_hook) {
+            g_switch_hook = SetWinEventHook(EVENT_SYSTEM_SWITCHEND, EVENT_SYSTEM_MINIMIZEEND, NULL,
+                                            shell_show_hook_cb, 0, 0,
+                                            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        }
+    } else {
+        if (g_shell_hook) { UnhookWinEvent(g_shell_hook); g_shell_hook = NULL; }
+        if (g_hide_hook) { UnhookWinEvent(g_hide_hook); g_hide_hook = NULL; }
+        if (g_switch_hook) { UnhookWinEvent(g_switch_hook); g_switch_hook = NULL; }
     }
 }
 
@@ -1058,55 +1127,119 @@ static BOOL CALLBACK enum_tray_cb(HWND hwnd, LPARAM lp) {
     return TRUE;
 }
 
+static void sync_win11_tap(int mode, int is_shutdown) {
+    if (mode > 0 && !g_tap_mod) {
+        wchar_t dll[MAX_PATH] = L"";
+        GetModuleFileNameW(NULL, dll, ARRAYSIZE(dll));
+        wchar_t *sl = wcsrchr(dll, L'\\');
+        if (sl) wcscpy_s(sl + 1, (size_t)(ARRAYSIZE(dll) - (sl + 1 - dll)), L"purrallax_tap.dll");
+        g_tap_mod = LoadLibraryW(dll);
+        if (g_tap_mod) {
+            g_tap_attach = (PFN_purr_tap_attach)GetProcAddress(g_tap_mod, "purr_tap_attach");
+            g_tap_set_mode = (PFN_purr_tap_set_mode)GetProcAddress(g_tap_mod, "purr_tap_set_mode");
+            g_tap_detach = (PFN_purr_tap_detach)GetProcAddress(g_tap_mod, "purr_tap_detach");
+            g_tap_is_attached = (PFN_purr_tap_is_attached)GetProcAddress(g_tap_mod, "purr_tap_is_attached");
+            g_tap_has_xaml_blur = (PFN_purr_tap_has_xaml_blur)GetProcAddress(g_tap_mod, "purr_tap_has_xaml_blur");
+        }
+    }
+    if (!g_tap_mod) return;
+    if (is_shutdown) {
+        if (g_tap_active && g_tap_detach) g_tap_detach();
+        g_tap_active = 0;
+        return;
+    }
+    if (mode > 0) {
+        if (!g_tap_active && g_tap_attach) { g_tap_attach(mode); g_tap_active = 1; }
+        else if (g_tap_set_mode) g_tap_set_mode(mode);
+    } else if (g_tap_active && g_tap_set_mode) {
+        g_tap_set_mode(0);
+    }
+}
+
 static void apply_taskbar_appearance(int force_disable) {
     int mode = force_disable ? 0 : purr_core_bar_accent_mode(g_translucent_bars, g_dynamic_blur);
-    sync_shell_event_hook(mode > 0);
-    EnumWindows(enum_tray_cb, (LPARAM)mode);
+    sync_win11_tap(mode, force_disable);
+    int native_blur = (mode == 2 && g_tap_active && g_tap_has_xaml_blur && g_tap_has_xaml_blur());
+    sync_shell_event_hook(mode > 0 && !native_blur);
+    /* When native XamlBlurBrush is active inside Explorer's visual tree, keep WCA disabled
+     * so DWM renders zero-flicker HostBackdrop+GaussianBlur directly (no Control Center / fullscreen drop!). */
+    EnumWindows(enum_tray_cb, (LPARAM)(native_blur ? 0 : mode));
 }
 
 static volatile LONG g_pending_bars = 0;
 
 /* ------------------------------------------------------------------ occlusion */
 typedef struct { RECT mon; int covered; int fullscreen; } CoverCtx;
-static BOOL CALLBACK cover_window_cb(HWND h, LPARAM lp) {
-    CoverCtx *ctx = (CoverCtx *)lp;
-    if ((ctx->covered && ctx->fullscreen) || !IsWindowVisible(h) || IsIconic(h)) return TRUE;
-    if (GetWindow(h, GW_OWNER) != NULL) return TRUE;
-    wchar_t cls[64]; if (!GetClassNameW(h, cls, ARRAYSIZE(cls))) return TRUE;
+static int is_ignorable_window(HWND h) {
+    if (!h || !IsWindowVisible(h) || IsIconic(h)) return 1;
+    wchar_t cls[96]; if (!GetClassNameW(h, cls, ARRAYSIZE(cls))) return 1;
     if (!wcscmp(cls, L"Progman") || !wcscmp(cls, L"WorkerW") || !wcscmp(cls, L"Shell_TrayWnd") ||
         !wcscmp(cls, L"Shell_SecondaryTrayWnd") || !wcscmp(cls, L"PurrallaxWinHost") ||
-        !wcscmp(cls, L"PurrallaxStudioD2D") || !wcscmp(cls, L"PurrallaxWinControl")) return TRUE;
+        !wcscmp(cls, L"PurrallaxStudioD2D") || !wcscmp(cls, L"PurrallaxClayStudio") ||
+        !wcscmp(cls, L"PurrallaxWidgetWnd") || !wcscmp(cls, L"PurrallaxWinControl")) return 1;
     DWORD cloaked = 0;
-    if (SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return TRUE;
-    RECT r;
-    if (FAILED(DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &r, sizeof(r))) && !GetWindowRect(h, &r)) return TRUE;
-    if (r.left <= ctx->mon.left + 2 && r.top <= ctx->mon.top + 2 &&
-        r.right >= ctx->mon.right - 2 && r.bottom >= ctx->mon.bottom - 2) {
+    if (SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return 1;
+    return 0;
+}
+
+static int rect_covers_mon(const RECT *r, const RECT *mon) {
+    return (r->left <= mon->left + 4 && r->top <= mon->top + 4 &&
+            r->right >= mon->right - 4 && r->bottom >= mon->bottom - 4);
+}
+
+static int window_covers_mon(HWND h, const RECT *mon) {
+    RECT r = {0}, wr = {0};
+    if (SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &r, sizeof(r))) && rect_covers_mon(&r, mon))
+        return 1;
+    if (GetWindowRect(h, &wr) && rect_covers_mon(&wr, mon))
+        return 1;
+    return 0;
+}
+
+static BOOL CALLBACK cover_window_cb(HWND h, LPARAM lp) {
+    CoverCtx *ctx = (CoverCtx *)lp;
+    if (ctx->covered && ctx->fullscreen) return FALSE;
+    if (is_ignorable_window(h)) return TRUE;
+    /* Ignore small owned tool windows/dialogs, but never skip fullscreen owned video players */
+    if (window_covers_mon(h, &ctx->mon)) {
         ctx->covered = 1;
         ctx->fullscreen = 1;
+        return FALSE;
     }
     return TRUE;
 }
 
-/* Single-pass EnumWindows check: updates per-monitor `covered` flags AND reports
-   whether all active monitors are covered and whether the primary monitor is
-   fullscreen — cuts DwmGetWindowAttribute calls by 3x vs separate passes! */
-static int update_occlusion_and_fs(int *out_prim_fs) {
-    if (out_prim_fs) *out_prim_fs = 0;
+/* Single-pass check: updates per-monitor `covered` flags AND detects fullscreen
+   windows on ANY monitor (browsers, YouTube, games, D3D exclusive, UWP apps) */
+static int update_occlusion_and_fs(int *out_fs) {
+    if (out_fs) *out_fs = 0;
     if (g_mon_count == 0) return 0;
-    int all = 1, prim_fs = 0;
+    int all = 1, any_fs = 0;
+
+    /* Fast path: check foreground window directly first */
+    HWND fg = GetForegroundWindow();
+    if (fg) fg = GetAncestor(fg, GA_ROOT);
+    if (fg && !is_ignorable_window(fg)) {
+        for (int i = 0; i < g_mon_count; i++) {
+            if (window_covers_mon(fg, &g_mons[i].rc_screen)) {
+                g_mons[i].covered = 1;
+                any_fs = 1;
+            }
+        }
+    }
+
     for (int i = 0; i < g_mon_count; i++) {
         CoverCtx ctx = { g_mons[i].rc_screen, 0, 0 };
         EnumWindows(cover_window_cb, (LPARAM)&ctx);
         g_mons[i].covered = ctx.covered;
         if (!ctx.covered) all = 0;
-        if ((g_mons[i].is_primary || g_mon_count == 1) && ctx.fullscreen) prim_fs = 1;
+        if (ctx.fullscreen) any_fs = 1;
     }
     QUERY_USER_NOTIFICATION_STATE st = QUNS_ACCEPTS_NOTIFICATIONS;
     if (SUCCEEDED(SHQueryUserNotificationState(&st)) &&
         (st == QUNS_RUNNING_D3D_FULL_SCREEN || st == QUNS_PRESENTATION_MODE))
-        prim_fs = 1;
-    if (out_prim_fs) *out_prim_fs = prim_fs;
+        any_fs = 1;
+    if (out_fs) *out_fs = any_fs;
     return g_pause_covered ? all : 0;
 }
 
@@ -1605,16 +1738,17 @@ static void handle_pipe_cmd(HANDLE pipe, char *line) {
         pipe_write_str(pipe, "OK\n");
     } else if (!strncmp(line, "fit ", 4)) {
         int m = atoi(line + 4); if (m < 0 || m > 2) m = 0;
-        g_mode = m; save_config(); InterlockedExchange(&g_pending_fit, 1);
+        if (m != g_mode) { g_mode = m; save_config(); InterlockedExchange(&g_pending_fit, 1); }
         if (g_ctrl) PostMessageW(g_ctrl, WM_PURR_IPC_ACTION, 0, 0);
         pipe_write_str(pipe, "OK\n");
     } else if (!strncmp(line, "display ", 8)) {
-        g_display_idx = atoi(line + 8); save_config(); InterlockedExchange(&g_reattach, 1);
+        int d = atoi(line + 8);
+        if (d != g_display_idx) { g_display_idx = d; save_config(); InterlockedExchange(&g_reattach, 1); }
         if (g_ctrl) PostMessageW(g_ctrl, WM_PURR_IPC_ACTION, 0, 0);
         pipe_write_str(pipe, "OK\n");
     } else if (!strncmp(line, "arrange ", 8)) {
         int a = atoi(line + 8); if (a < 0 || a > 2) a = 0;
-        g_arrangement_idx = a; save_config(); InterlockedExchange(&g_reattach, 1);
+        if (a != g_arrangement_idx) { g_arrangement_idx = a; save_config(); InterlockedExchange(&g_reattach, 1); }
         if (g_ctrl) PostMessageW(g_ctrl, WM_PURR_IPC_ACTION, 0, 0);
         pipe_write_str(pipe, "OK\n");
     } else if (!strncmp(line, "fps ", 4)) {
@@ -1623,27 +1757,32 @@ static void handle_pipe_cmd(HANDLE pipe, char *line) {
     } else if (!strncmp(line, "opt ", 4)) {
         int which = 0, val = 0;
         if (sscanf_s(line + 4, "%d %d", &which, &val) == 2) {
+            int nv = val ? 1 : 0;
             switch (which) {
             case 0: set_autostart_enabled(val); break;
-            case 1: g_pause_fullscreen = val ? 1 : 0; break;
-            case 2: g_pause_covered = val ? 1 : 0; break;
-            case 3: g_pause_battery = val ? 1 : 0; break;
-            case 4: g_pause_locked = val ? 1 : 0; break;
+            case 1: g_pause_fullscreen = nv; break;
+            case 2: g_pause_covered = nv; break;
+            case 3: g_pause_battery = nv; break;
+            case 4: g_pause_locked = nv; break;
             case 5:
-                g_static_fallback = val ? 1 : 0;
-                if (!val) restore_static_fallback();
-                if (g_is_image) InterlockedExchange(&g_pending_reload, 1);
+                if (nv != g_static_fallback) {
+                    g_static_fallback = nv;
+                    if (!nv) restore_static_fallback();
+                    if (g_is_image) InterlockedExchange(&g_pending_reload, 1);
+                }
                 break;
             case 6:
-                g_downscale_1080p = val ? 1 : 0;
-                if (!g_is_image) InterlockedExchange(&g_pending_reload, 1);
+                if (nv != g_downscale_1080p) {
+                    g_downscale_1080p = nv;
+                    if (!g_is_image) InterlockedExchange(&g_pending_reload, 1);
+                }
                 break;
             case 7:
-                g_translucent_bars = val ? 1 : 0;
+                g_translucent_bars = nv;
                 InterlockedExchange(&g_pending_bars, 1);
                 break;
             case 8:
-                g_dynamic_blur = val ? 1 : 0;
+                g_dynamic_blur = nv;
                 InterlockedExchange(&g_pending_bars, 1);
                 break;
             default: break;
@@ -1665,6 +1804,12 @@ static void handle_pipe_cmd(HANDLE pipe, char *line) {
     } else if (!strncmp(line, "preview ", 8)) {
         InterlockedExchange(&g_preview_active, atoi(line + 8) ? 1 : 0);
         if (g_ctrl) PostMessageW(g_ctrl, WM_PURR_IPC_ACTION, 0, 0);
+        pipe_write_str(pipe, "OK\n");
+    } else if (!strcmp(line, "widgets_reload")) {
+        purr_win_widgets_reload();
+        pipe_write_str(pipe, "OK\n");
+    } else if (!strncmp(line, "widgets_edit ", 13)) {
+        purr_win_widgets_set_edit(atoi(line + 13) ? 1 : 0);
         pipe_write_str(pipe, "OK\n");
     } else {
         pipe_write_str(pipe, "ERR\n");
@@ -1720,32 +1865,45 @@ static LRESULT CALLBACK ctrl_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
     if (WM_PURR_CMD && msg == WM_PURR_CMD) { do_command((UINT)wp); return 0; }
     if (g_tray_recreate_msg && msg == g_tray_recreate_msg) {
         g_tray_added = 0; add_tray_icon(0);
+        /* Explorer restarted: allow TAP to re-attach cleanly to the new Explorer PID! */
+        g_tap_active = 0;
         if (g_translucent_bars || g_dynamic_blur) InterlockedExchange(&g_pending_bars, 1);
         return 0;
     }
     switch (msg) {
     case WM_PURR_IPC_ACTION: return 0;
+    case WM_TIMER:
+        if (wp == PURR_TIMER_BAR || wp == PURR_TIMER_BAR2) {
+            KillTimer(hwnd, wp);
+            if (g_translucent_bars || g_dynamic_blur) {
+                int mode = purr_core_bar_accent_mode(g_translucent_bars, g_dynamic_blur);
+                if (mode == 2 && g_tap_active && g_tap_has_xaml_blur && g_tap_has_xaml_blur()) {
+                    EnumWindows(enum_tray_cb, 0);
+                } else if (mode > 0) reapply_taskbars_only(mode);
+            }
+        }
+        return 0;
     case PURR_TRAY_MSG:
         switch (LOWORD(lp)) {
         case WM_LBUTTONUP:
         case WM_LBUTTONDBLCLK: launch_studio(); return 0;
         case WM_RBUTTONUP: {
+            /* Exact 1:1 match to Linux tray/purrallax_tray.c + native Win10/11 dark menu theme */
+            int edit_on = purr_win_widgets_get_edit();
             HMENU menu = CreatePopupMenu();
-            AppendMenuW(menu, MF_STRING, PURR_MENU_STUDIO, L"Open Wallpaper Studio");
+            AppendMenuW(menu, MF_STRING, PURR_MENU_STUDIO, L"Open Purrallax Studio");
             AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-            AppendMenuW(menu, MF_STRING, PURR_MENU_SELECT, L"Select wallpaper...");
-            AppendMenuW(menu, MF_STRING, PURR_MENU_PAUSE, g_paused ? L"Resume" : L"Pause");
-            AppendMenuW(menu, MF_STRING, PURR_MENU_RELOAD, L"Reload");
+            AppendMenuW(menu, MF_STRING, PURR_MENU_PAUSE, g_paused ? L"Resume Wallpaper" : L"Pause Wallpaper");
+            AppendMenuW(menu, MF_STRING | (edit_on ? MF_CHECKED : 0), PURR_MENU_EDIT, L"Edit Widgets Mode");
             AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-            AppendMenuW(menu, MF_STRING, PURR_MENU_EXIT, L"Exit");
+            AppendMenuW(menu, MF_STRING, PURR_MENU_QUIT, L"Stop & Quit Purrallax");
             POINT pt; GetCursorPos(&pt); SetForegroundWindow(hwnd);
-            UINT id = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, hwnd, NULL);
+            UINT id = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, pt.x, pt.y, hwnd, NULL);
             PostMessageW(hwnd, WM_NULL, 0, 0); DestroyMenu(menu);
             if (id == PURR_MENU_STUDIO) launch_studio();
-            else if (id == PURR_MENU_SELECT) cmd_select_video();
             else if (id == PURR_MENU_PAUSE) cmd_toggle_pause(-1);
-            else if (id == PURR_MENU_RELOAD) InterlockedExchange(&g_pending_reload, 1);
-            else if (id == PURR_MENU_EXIT) { InterlockedExchange(&g_stop, 1); PostQuitMessage(0); }
+            else if (id == PURR_MENU_EDIT) purr_win_widgets_set_edit(edit_on ? 0 : 1);
+            else if (id == PURR_MENU_QUIT) { InterlockedExchange(&g_stop, 1); PostQuitMessage(0); }
             return 0;
         }
         default: break;
@@ -1822,6 +1980,18 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show) {
     }
 
     if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) SetProcessDPIAware();
+    /* Enable native Windows 10/11 dark mode for tray popup menu (matches Linux monochrome dark tray) */
+    {
+        HMODULE uxt = LoadLibraryW(L"uxtheme.dll");
+        if (uxt) {
+            typedef int (WINAPI *PFN_SetPreferredAppMode)(int);
+            typedef void (WINAPI *PFN_FlushMenuThemes)(void);
+            PFN_SetPreferredAppMode pMode = (PFN_SetPreferredAppMode)GetProcAddress(uxt, MAKEINTRESOURCEA(135));
+            PFN_FlushMenuThemes pFlush = (PFN_FlushMenuThemes)GetProcAddress(uxt, MAKEINTRESOURCEA(136));
+            if (pMode) pMode(2 /* ForceDark */);
+            if (pFlush) pFlush();
+        }
+    }
     register_classes();
 
     g_ctrl = CreateWindowExW(0, L"PurrallaxWinControl", L"Purrallax", 0, 0, 0, 0, 0, NULL, NULL, g_inst, NULL);
@@ -1834,6 +2004,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show) {
 
     g_ipc_stop_evt = CreateEventW(NULL, TRUE, FALSE, NULL);
     g_ipc_thread = CreateThread(NULL, 0, ipc_server_thread, NULL, 0, NULL);
+    purr_win_widgets_start();
 
     blood_thread_enter();
     purr_core_engine_init(&g_core);
@@ -1927,9 +2098,20 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show) {
             apply_taskbar_appearance(0);
         }
 
-        /* Throttle OS policy / occlusion queries to ~2 Hz in a SINGLE EnumWindows pass
-           (cuts DWM queries by 3x and eliminates periodic CPU spikes!). */
+        /* Zero-polling taskbar sync: on Win11 22H2+, purrallax_tap.dll holds native XAML
+           AcrylicBrush / SolidColorBrush via RegisterPropertyChangedCallback. Only re-attach
+           if Explorer restarted (new Shell_TrayWnd HWND). */
         ULONGLONG now_ms = GetTickCount64();
+        static HWND last_tray_hwnd = NULL;
+        if (g_translucent_bars || g_dynamic_blur) {
+            HWND cur_tray = FindWindowW(L"Shell_TrayWnd", NULL);
+            if (cur_tray && cur_tray != last_tray_hwnd) {
+                last_tray_hwnd = cur_tray;
+                apply_taskbar_appearance(0);
+            }
+        } else {
+            last_tray_hwnd = NULL;
+        }
         if (now_ms - last_poll_ms >= 500) {
             last_poll_ms = now_ms;
             cov = update_occlusion_and_fs(&fs);
@@ -2057,6 +2239,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show) {
     }
 
 cleanup:
+    purr_win_widgets_stop();
     if (raw) LocalFree(raw);
     InterlockedExchange(&g_stop, 1);
     if (g_ipc_stop_evt) SetEvent(g_ipc_stop_evt);
