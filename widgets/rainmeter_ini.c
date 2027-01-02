@@ -791,6 +791,24 @@ static void apply_kv(RmSkin *skin, const char *sec, const char *key, const char 
             if (rm_parse_color(val, &skin->solid_color) == 0) skin->has_solid = 1;
         } else if (strcasecmp(key, "Author") == 0 && !skin->meta_author[0]) {
             copy_str(skin->meta_author, sizeof(skin->meta_author), val);
+        } else if (strcasecmp(key, "OnRefreshAction") == 0) {
+            copy_str(skin->on_refresh_action, sizeof(skin->on_refresh_action), raw_val);
+        } else if (strcasecmp(key, "MouseScrollUpAction") == 0) {
+            copy_str(skin->scroll_up_action, sizeof(skin->scroll_up_action), raw_val);
+        } else if (strcasecmp(key, "MouseScrollDownAction") == 0) {
+            copy_str(skin->scroll_down_action, sizeof(skin->scroll_down_action), raw_val);
+        } else if (strncasecmp(key, "ContextTitle", 12) == 0) {
+            int ci = (key[12] == '\0') ? 0 : (atoi(key + 12) - 1);
+            if (ci >= 0 && ci < 8) {
+                copy_str(skin->context_titles[ci], sizeof(skin->context_titles[0]), val);
+                if (ci + 1 > skin->num_context) skin->num_context = ci + 1;
+            }
+        } else if (strncasecmp(key, "ContextAction", 13) == 0) {
+            int ci = (key[13] == '\0') ? 0 : (atoi(key + 13) - 1);
+            if (ci >= 0 && ci < 8) {
+                copy_str(skin->context_actions[ci], sizeof(skin->context_actions[0]), raw_val);
+                if (ci + 1 > skin->num_context) skin->num_context = ci + 1;
+            }
         }
         return;
     }
@@ -885,9 +903,17 @@ static void apply_kv(RmSkin *skin, const char *sec, const char *key, const char 
             ms->sensor_index = atoi(val);
         } else if (strcasecmp(key, "ActionList1") == 0) {
             copy_str(ms->timer_action, sizeof(ms->timer_action), val);
-        } else if (strcasecmp(key, "IfCondition") == 0) copy_str(ms->if_cond, sizeof(ms->if_cond), val);
-        else if (strcasecmp(key, "IfTrueAction") == 0) copy_str(ms->if_true_action, sizeof(ms->if_true_action), val);
-        else if (strcasecmp(key, "IfFalseAction") == 0) copy_str(ms->if_false_action, sizeof(ms->if_false_action), val);
+        } else if (strcasecmp(key, "IfCondition") == 0) copy_str(ms->if_cond, sizeof(ms->if_cond), raw_val);
+        else if (strcasecmp(key, "IfTrueAction") == 0) copy_str(ms->if_true_action, sizeof(ms->if_true_action), raw_val);
+        else if (strcasecmp(key, "IfFalseAction") == 0) copy_str(ms->if_false_action, sizeof(ms->if_false_action), raw_val);
+        else if (strcasecmp(key, "IfEqualValue") == 0) { ms->has_if_eq = 1; ms->if_eq_val = rm_eval_expr(val, skin); }
+        else if (strcasecmp(key, "IfEqualAction") == 0) copy_str(ms->if_eq_action, sizeof(ms->if_eq_action), raw_val);
+        else if (strcasecmp(key, "IfAboveValue") == 0) { ms->has_if_ab = 1; ms->if_ab_val = rm_eval_expr(val, skin); }
+        else if (strcasecmp(key, "IfAboveAction") == 0) copy_str(ms->if_ab_action, sizeof(ms->if_ab_action), raw_val);
+        else if (strcasecmp(key, "IfBelowValue") == 0) { ms->has_if_bl = 1; ms->if_bl_val = rm_eval_expr(val, skin); }
+        else if (strcasecmp(key, "IfBelowAction") == 0) copy_str(ms->if_bl_action, sizeof(ms->if_bl_action), raw_val);
+        else if (strcasecmp(key, "DefaultValue") == 0) copy_str(ms->input_default, sizeof(ms->input_default), val);
+        else if (strcasecmp(key, "Command1") == 0) copy_str(ms->input_command, sizeof(ms->input_command), raw_val);
         else if (strcasecmp(key, "Plugin") == 0) {
             copy_str(ms->raw_plugin, sizeof(ms->raw_plugin), val);
             if (strcasecmp(val, "WebNowPlaying") == 0 || strcasecmp(val, "NowPlaying") == 0 ||
@@ -919,6 +945,11 @@ static void apply_kv(RmSkin *skin, const char *sec, const char *key, const char 
                 ms->kind = RM_M_CHAMELEON;
             } else if (strcasecmp(val, "ActionTimer") == 0) {
                 ms->kind = RM_M_ACTIONTIMER;
+            } else if (strcasecmp(val, "InputText") == 0) {
+                ms->is_input_text = 1;
+                ms->kind = RM_M_STRING;
+            } else if (strcasecmp(val, "Mouse") == 0) {
+                ms->kind = RM_M_CALC;
             } else {
                 ms->kind = RM_M_UNSUPPORTED;
                 char note[96];
@@ -1006,6 +1037,10 @@ static void apply_meter_kv(RmSkin *skin, RmMeter *mt, const char *key, const cha
         rm_parse_color(val, &mt->font_color);
     } else if (strcasecmp(key, "FontEffectColor") == 0) {
         if (rm_parse_color(val, &mt->font_effect_color) == 0) mt->has_font_effect = 1;
+    } else if (strcasecmp(key, "StringEffect") == 0) {
+        if (strcasecmp(val, "Border") == 0) mt->string_effect = 2;
+        else if (strcasecmp(val, "Shadow") == 0) mt->string_effect = 1;
+        else mt->string_effect = 0;
     } else if (strcasecmp(key, "StringStyle") == 0) {
         mt->bold = strcasestr(val, "Bold") != NULL;
         mt->italic = strcasestr(val, "Italic") != NULL;
@@ -1032,6 +1067,20 @@ static void apply_meter_kv(RmSkin *skin, RmMeter *mt, const char *key, const cha
                 mt->inline_size = rm_eval_expr(ta, skin);
             } else if (strncasecmp(val, "Weight", 6) == 0) {
                 mt->inline_weight = atoi(ta);
+            } else if (strncasecmp(val, "Face", 4) == 0) {
+                copy_str(mt->inline_face, sizeof(mt->inline_face), ta);
+            } else if (strncasecmp(val, "Shadow", 6) == 0) {
+                double dx = 1.5, dy = 1.5, blur = 0.0;
+                int n = sscanf(ta, " %lf | %lf | %lf", &dx, &dy, &blur);
+                (void)blur;
+                if (n >= 1) {
+                    mt->has_inline_shadow = 1;
+                    mt->inline_shadow_dx = dx;
+                    mt->inline_shadow_dy = (n >= 2) ? dy : dx;
+                    mt->inline_shadow_color = (RmColor){ 0.0, 0.0, 0.0, 0.65 };
+                    const char *last = strrchr(bar, '|');
+                    if (last && last > bar) rm_parse_color(last + 1, &mt->inline_shadow_color);
+                }
             }
         }
         if (strncasecmp(val, "Underline", 9) == 0) mt->underline = 1;
@@ -1108,14 +1157,24 @@ static void apply_meter_kv(RmSkin *skin, RmMeter *mt, const char *key, const cha
     else if (strcasecmp(key, "ImageTint") == 0) {
         if (rm_parse_color(val, &mt->image_tint) == 0) mt->has_tint = 1;
     } else if (strcasecmp(key, "LeftMouseUpAction") == 0) {
-        copy_str(mt->mouse_action, sizeof(mt->mouse_action), val);
+        copy_str(mt->mouse_action, sizeof(mt->mouse_action), raw_val);
         mt->action_kind = classify_mouse_action(val);
+    } else if (strcasecmp(key, "LeftMouseDownAction") == 0) {
+        copy_str(mt->left_down_action, sizeof(mt->left_down_action), raw_val);
+        if (mt->action_kind == 0) mt->action_kind = classify_mouse_action(val);
+    } else if (strcasecmp(key, "LeftMouseDragAction") == 0) {
+        copy_str(mt->left_drag_action, sizeof(mt->left_drag_action), raw_val);
+        if (mt->action_kind == 0) mt->action_kind = 8;
     } else if (strcasecmp(key, "MouseOverAction") == 0) {
-        copy_str(mt->mouse_over_action, sizeof(mt->mouse_over_action), val);
+        copy_str(mt->mouse_over_action, sizeof(mt->mouse_over_action), raw_val);
     } else if (strcasecmp(key, "MouseLeaveAction") == 0) {
-        copy_str(mt->mouse_leave_action, sizeof(mt->mouse_leave_action), val);
+        copy_str(mt->mouse_leave_action, sizeof(mt->mouse_leave_action), raw_val);
     } else if (strcasecmp(key, "RightMouseUpAction") == 0) {
-        copy_str(mt->right_mouse_action, sizeof(mt->right_mouse_action), val);
+        copy_str(mt->right_mouse_action, sizeof(mt->right_mouse_action), raw_val);
+    } else if (strcasecmp(key, "MouseScrollUpAction") == 0) {
+        copy_str(mt->scroll_up_action, sizeof(mt->scroll_up_action), raw_val);
+    } else if (strcasecmp(key, "MouseScrollDownAction") == 0) {
+        copy_str(mt->scroll_down_action, sizeof(mt->scroll_down_action), raw_val);
     } else if (strcasecmp(key, "ImageAlpha") == 0) {
         double a = strtod(val, NULL);
         mt->image_alpha = (a > 1.0) ? (a / 255.0) : a;

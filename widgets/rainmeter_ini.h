@@ -139,6 +139,16 @@ typedef struct {
     char if_true_action[RM_MAX_STR];
     char if_false_action[RM_MAX_STR];
     int if_last_state; // -1=unset, 0=false, 1=true
+    int has_if_eq, has_if_ab, has_if_bl;
+    double if_eq_val, if_ab_val, if_bl_val;
+    char if_eq_action[RM_MAX_STR];
+    char if_ab_action[RM_MAX_STR];
+    char if_bl_action[RM_MAX_STR];
+
+    // Plugin=InputText / Plugin=Mouse flags
+    int is_input_text;
+    char input_default[128];
+    char input_command[RM_MAX_STR];
 
     RmSub subs[RM_MAX_SUBS];
     int num_subs;
@@ -201,6 +211,7 @@ typedef struct {
     RmColor font_color;
     char font_color_expr[96];
     int has_font_effect;
+    int string_effect; // 0=none, 1=shadow, 2=border
     RmColor font_effect_color;
     int bold;
     int italic;
@@ -210,6 +221,10 @@ typedef struct {
     RmColor inline_color;
     double inline_size;
     int inline_weight;
+    char inline_face[96];
+    int has_inline_shadow;
+    double inline_shadow_dx, inline_shadow_dy;
+    RmColor inline_shadow_color;
     int str_case; // 0=none, 1=upper, 2=lower, 3=proper
     int num_decimals;
     int autoscale;
@@ -267,11 +282,15 @@ typedef struct {
     double rot_start_angle;
     double rot_angle;
 
-    // Click / hover actions
+    // Click / hover / drag / scroll actions
     char mouse_action[RM_MAX_STR];
+    char left_down_action[RM_MAX_STR];
+    char left_drag_action[RM_MAX_STR];
     char mouse_over_action[RM_MAX_STR];
     char mouse_leave_action[RM_MAX_STR];
     char right_mouse_action[RM_MAX_STR];
+    char scroll_up_action[RM_MAX_STR];
+    char scroll_down_action[RM_MAX_STR];
     int action_kind; // 0=none, 1=prev, 2=next, 3=playpause, 4=play, 5=pause, 6=stop, 7=seek, 8=bang, 9=url
     int hovered;
 
@@ -297,6 +316,12 @@ typedef struct {
     RmColor solid_color;
     int has_solid;
     int tick_count;
+    char on_refresh_action[RM_MAX_STR];
+    char scroll_up_action[RM_MAX_STR];
+    char scroll_down_action[RM_MAX_STR];
+    char context_titles[8][64];
+    char context_actions[8][RM_MAX_STR];
+    int num_context;
 
     // Variables & Styles
     RmVar vars[RM_MAX_VARS];

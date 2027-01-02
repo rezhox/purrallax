@@ -87,6 +87,7 @@ static struct wl_compositor *g_comp = NULL;
 static struct wl_shm *g_shm = NULL;
 static struct wl_seat *g_seat = NULL;
 static struct wl_pointer *g_ptr = NULL;
+static struct wl_keyboard *g_kbd = NULL;
 static struct wl_cursor_theme *g_cursor_theme = NULL;
 static struct wl_surface *g_cursor_surf = NULL;
 static uint32_t g_ptr_enter_serial = 0;
@@ -126,6 +127,20 @@ static int g_input_dirty = 1;
 // g_resize_mode: 0=move, 1=corner uniform, 2=right edge (width), 3=bottom edge (height)
 static double g_ptr_x = 0, g_ptr_y = 0;
 static int g_drag_idx = -1;
+static int g_selected_idx = -1;
+
+// Normal-mode interactive drag slider, right-click context menu & InputText overlay state
+static int g_slider_w = -1;
+static int g_slider_mt = -1;
+static int g_ctx_open = 0;
+static int g_ctx_w = -1;
+static double g_ctx_x = 0, g_ctx_y = 0;
+static int g_ctx_hover = -1;
+static int g_input_active = 0;
+static int g_input_w = -1;
+static int g_input_ms = -1;
+static char g_input_buf[256] = "";
+static int g_kbd_shift = 0;
 static int g_resize_mode = 0;
 static double g_drag_off_x = 0, g_drag_off_y = 0;
 static double g_resize_start_x = 0, g_resize_start_y = 0;
@@ -153,6 +168,7 @@ static int64_t g_next_chameleon_ms = 0;
 static int64_t g_next_watch_ms = 0;
 static GDBusConnection *g_dbus = NULL;
 static void execute_rm_action(WidgetInst *w, const char *action);
+static void run_measure_conditions(WidgetInst *w);
 static void sync_audio_collector(void);
 static void layout_and_draw_skin(cairo_t *cr, WidgetInst *w, int draw);
 static void compute_widget_box(WidgetInst *w);
@@ -314,11 +330,14 @@ static void load_conf(void) {
         if (w->enabled && rm_load_skin(w->skin_path, g_win_w, g_win_h, &w->skin) == 0) {
             w->loaded = 1;
             rm_update_skin(&w->skin, &g_metrics, g_win_w, g_win_h);
+            if (w->skin.on_refresh_action[0]) execute_rm_action(w, w->skin.on_refresh_action);
+            run_measure_conditions(w);
             w->next_update_ms = 0;
         }
     }
     fclose(fp);
     g_num_widgets = count;
+    if (g_selected_idx >= g_num_widgets) g_selected_idx = -1;
     if (g_edit_mode) g_paused = 0;
     /* Immediately measure bounding boxes so input region & hit-testing are valid
      * even before the next Wayland frame callback fires. */
@@ -1218,6 +1237,7 @@ static void tick_metrics(int64_t now_ms) {
         if (g_metrics.audio_active && iv > 50) iv = 50;
         if (now_ms >= w->next_update_ms) {
             rm_update_skin(&w->skin, &g_metrics, g_win_w, g_win_h);
+            run_measure_conditions(w);
             tick_lua_and_timers(now_ms);
             w->next_update_ms = now_ms + iv;
             g_dirty = 1;
@@ -1323,10 +1343,49 @@ static double measure_fraction(const RmSkin *skin, const RmMeter *mt) {
     return f;
 }
 
+static double skin_var_double(const RmSkin *sk, const char *name, double fb) {
+    if (!sk || !name) return fb;
+    for (int i = 0; i < sk->num_vars; i++) {
+        if (strcasecmp(sk->vars[i].key, name) == 0) {
+            return rm_eval_expr(sk->vars[i].val, sk);
+        }
+    }
+    return fb;
+}
+
+static int g_cond_guard = 0;
+static void run_measure_conditions(WidgetInst *w) {
+    if (!w || !w->loaded || g_cond_guard) return;
+    g_cond_guard = 1;
+    for (int j = 0; j < w->skin.num_measures; j++) {
+        RmMeasure *ms = &w->skin.measures[j];
+        if (ms->if_cond[0]) {
+            char exp[RM_MAX_STR];
+            rm_expand_measures(&w->skin, ms->if_cond, exp, sizeof(exp));
+            int truth = (rm_eval_expr(exp, &w->skin) != 0.0) ? 1 : 0;
+            if (truth != ms->if_last_state) {
+                ms->if_last_state = truth;
+                const char *act = truth ? ms->if_true_action : ms->if_false_action;
+                if (act && act[0]) execute_rm_action(w, act);
+            }
+        }
+        if (ms->has_if_eq && fabs(ms->num_val - ms->if_eq_val) < 1e-6 && ms->if_eq_action[0]) {
+            execute_rm_action(w, ms->if_eq_action);
+        }
+        if (ms->has_if_ab && ms->num_val > ms->if_ab_val && ms->if_ab_action[0]) {
+            execute_rm_action(w, ms->if_ab_action);
+        }
+        if (ms->has_if_bl && ms->num_val < ms->if_bl_val && ms->if_bl_action[0]) {
+            execute_rm_action(w, ms->if_bl_action);
+        }
+    }
+    g_cond_guard = 0;
+}
+
 static void execute_rm_action(WidgetInst *w, const char *action) {
     if (!w || !action || !action[0]) return;
     char buf[RM_MAX_STR];
-    copy_cstr(buf, sizeof(buf), action);
+    rm_expand_measures(&w->skin, action, buf, sizeof(buf));
 
     // Extract safe https:// or http:// URLs (never invokes a shell)
     const char *url = strcasestr(buf, "https://");
@@ -1348,9 +1407,9 @@ static void execute_rm_action(WidgetInst *w, const char *action) {
     const char *p = buf;
     while ((p = strchr(p, '!')) != NULL) {
         char bang[64] = "";
-        char arg1[96] = "";
-        char arg2[96] = "";
-        char arg3[128] = "";
+        char arg1[128] = "";
+        char arg2[192] = "";
+        char arg3[192] = "";
         char seg[RM_MAX_STR];
         const char *end = strchr(p, ']');
         size_t sl = end ? (size_t)(end - p) : strlen(p);
@@ -1377,23 +1436,22 @@ static void execute_rm_action(WidgetInst *w, const char *action) {
         }
 
         if (strcasecmp(bang, "ShowMeter") == 0) {
-            RmMeter *mt = rm_find_meter_mut(&w->skin, arg1);
-            if (mt) { mt->hidden = 0; g_dirty = 1; g_input_dirty = 1; }
+            rm_set_meter_hidden(&w->skin, arg1, 0);
+            g_dirty = 1; g_input_dirty = 1;
         } else if (strcasecmp(bang, "HideMeter") == 0) {
-            RmMeter *mt = rm_find_meter_mut(&w->skin, arg1);
-            if (mt) { mt->hidden = 1; g_dirty = 1; g_input_dirty = 1; }
+            rm_set_meter_hidden(&w->skin, arg1, 1);
+            g_dirty = 1; g_input_dirty = 1;
         } else if (strcasecmp(bang, "ToggleMeter") == 0) {
-            RmMeter *mt = rm_find_meter_mut(&w->skin, arg1);
-            if (mt) { mt->hidden = !mt->hidden; g_dirty = 1; g_input_dirty = 1; }
-        } else if (strcasecmp(bang, "ShowMeterGroup") == 0 || strcasecmp(bang, "HideMeterGroup") == 0 ||
-                   strcasecmp(bang, "ToggleMeterGroup") == 0) {
-            for (int i = 0; i < w->skin.num_meters; i++) {
-                if (w->skin.meters[i].group[0] && strcasecmp(w->skin.meters[i].group, arg1) == 0) {
-                    if (strcasecmp(bang, "ShowMeterGroup") == 0) w->skin.meters[i].hidden = 0;
-                    else if (strcasecmp(bang, "HideMeterGroup") == 0) w->skin.meters[i].hidden = 1;
-                    else w->skin.meters[i].hidden = !w->skin.meters[i].hidden;
-                }
-            }
+            rm_set_meter_hidden(&w->skin, arg1, -1);
+            g_dirty = 1; g_input_dirty = 1;
+        } else if (strcasecmp(bang, "ShowMeterGroup") == 0) {
+            rm_set_group_hidden(&w->skin, arg1, 0);
+            g_dirty = 1; g_input_dirty = 1;
+        } else if (strcasecmp(bang, "HideMeterGroup") == 0) {
+            rm_set_group_hidden(&w->skin, arg1, 1);
+            g_dirty = 1; g_input_dirty = 1;
+        } else if (strcasecmp(bang, "ToggleMeterGroup") == 0) {
+            rm_set_group_hidden(&w->skin, arg1, -1);
             g_dirty = 1; g_input_dirty = 1;
         } else if (strcasecmp(bang, "SetVariable") == 0 && arg1[0]) {
             rm_set_var(&w->skin, arg1, arg2);
@@ -1409,15 +1467,66 @@ static void execute_rm_action(WidgetInst *w, const char *action) {
                 } else if (strcasecmp(arg2, "Hidden") == 0) mt->hidden = atoi(arg3) != 0;
                 else if (strcasecmp(arg2, "ImageTint") == 0) {
                     if (rm_parse_color(arg3, &mt->image_tint) == 0) mt->has_tint = 1;
+                } else if (strcasecmp(arg2, "ImageAlpha") == 0) {
+                    mt->image_alpha = atof(arg3) / 255.0;
+                } else if (strcasecmp(arg2, "X") == 0) {
+                    copy_cstr(mt->x_expr, sizeof(mt->x_expr), arg3);
+                    mt->has_x = 1;
+                } else if (strcasecmp(arg2, "Y") == 0) {
+                    copy_cstr(mt->y_expr, sizeof(mt->y_expr), arg3);
+                    mt->has_y = 1;
+                } else if (strcasecmp(arg2, "W") == 0) {
+                    mt->w = rm_eval_expr(arg3, &w->skin);
+                    mt->has_w = 1;
+                } else if (strcasecmp(arg2, "H") == 0) {
+                    mt->h = rm_eval_expr(arg3, &w->skin);
+                    mt->has_h = 1;
+                } else if (strcasecmp(arg2, "BarColor") == 0) {
+                    rm_parse_color(arg3, &mt->bar_color);
+                } else if (strcasecmp(arg2, "LineColor") == 0) {
+                    rm_parse_color(arg3, &mt->line_color);
+                    rm_parse_color(arg3, &mt->line_colors[0]);
+                } else if (strcasecmp(arg2, "Angle") == 0) {
+                    mt->angle = rm_eval_expr(arg3, &w->skin);
+                } else if (strcasecmp(arg2, "StringEffect") == 0) {
+                    if (strcasecmp(arg3, "Border") == 0) mt->string_effect = 2;
+                    else if (strcasecmp(arg3, "Shadow") == 0) mt->string_effect = 1;
+                    else mt->string_effect = 0;
                 }
+                rm_update_skin(&w->skin, &g_metrics, g_win_w, g_win_h);
                 g_dirty = 1;
             }
-        } else if (strcasecmp(bang, "UpdateMeter") == 0 || strcasecmp(bang, "Redraw") == 0) {
+        } else if (strcasecmp(bang, "CommandMeasure") == 0 && arg1[0] && arg2[0]) {
+            const RmMeasure *ms = rm_find_measure(&w->skin, arg1);
+            if (ms && ms->is_input_text) {
+                int widx = (int)(w - g_widgets);
+                int midx = (int)(ms - w->skin.measures);
+                if (widx >= 0 && widx < g_num_widgets && midx >= 0 && midx < w->skin.num_measures) {
+                    g_input_active = 1;
+                    g_input_w = widx;
+                    g_input_ms = midx;
+                    copy_cstr(g_input_buf, sizeof(g_input_buf), ms->input_default);
+                    g_dirty = 1;
+                    g_input_dirty = 1;
+                }
+            } else if (ms && ms->lua_ctx) {
+                rm_lua_call_func((RmLuaCtx *)ms->lua_ctx, arg2);
+                rm_update_skin(&w->skin, &g_metrics, g_win_w, g_win_h);
+                run_measure_conditions(w);
+                g_dirty = 1; g_input_dirty = 1;
+            }
+        } else if (strcasecmp(bang, "UpdateMeter") == 0 || strcasecmp(bang, "UpdateMeasure") == 0 ||
+                   strcasecmp(bang, "Redraw") == 0 || strcasecmp(bang, "Update") == 0) {
             rm_update_skin(&w->skin, &g_metrics, g_win_w, g_win_h);
+            run_measure_conditions(w);
             g_dirty = 1;
-        } else if (strcasecmp(bang, "Refresh") == 0) {
+        } else if (strcasecmp(bang, "Refresh") == 0 || strcasecmp(bang, "RefreshGroup") == 0) {
+            free_skin_lua(&w->skin);
             if (rm_load_skin(w->skin_path, g_win_w, g_win_h, &w->skin) == 0) {
                 rm_update_skin(&w->skin, &g_metrics, g_win_w, g_win_h);
+                if (w->skin.on_refresh_action[0]) execute_rm_action(w, w->skin.on_refresh_action);
+                run_measure_conditions(w);
+                sync_audio_collector();
                 g_dirty = 1; g_input_dirty = 1;
             }
         }
@@ -1732,8 +1841,9 @@ static void layout_and_draw_skin(cairo_t *cr, WidgetInst *w, int draw) {
                 format_meter_text(sk, mt, text, sizeof(text));
                 PangoLayout *layout = pango_cairo_create_layout(cr);
                 char fdesc_buf[160];
+                const char *face = mt->inline_face[0] ? mt->inline_face : (mt->font_face[0] ? mt->font_face : "Inter");
                 snprintf(fdesc_buf, sizeof(fdesc_buf), "%s %s%s%.1f",
-                         mt->font_face[0] ? mt->font_face : "Inter",
+                         face,
                          mt->bold ? "Bold " : "",
                          mt->italic ? "Italic " : "",
                          mt->font_size);
@@ -1791,7 +1901,26 @@ static void layout_and_draw_skin(cairo_t *cr, WidgetInst *w, int draw) {
                                    mt->corner_radius);
                         cairo_fill(cr);
                     }
-                    if (mt->has_font_effect) {
+                    if (mt->string_effect == 2) {
+                        /* Border: 4-way crisp outline matching Windows D2D 1:1 */
+                        RmColor ec = mt->has_font_effect ? mt->font_effect_color : (RmColor){ 0.0, 0.0, 0.0, 0.95 };
+                        cairo_set_source_rgba(cr, ec.r, ec.g, ec.b, ec.a);
+                        static const double offs[4][2] = { {-1.5,0}, {1.5,0}, {0,-1.5}, {0,1.5} };
+                        for (int oi = 0; oi < 4; oi++) {
+                            cairo_move_to(cr, draw_x + offs[oi][0], draw_y + offs[oi][1]);
+                            pango_cairo_show_layout(cr, layout);
+                        }
+                    } else if (mt->string_effect == 1) {
+                        RmColor ec = mt->has_font_effect ? mt->font_effect_color : (RmColor){ 0.0, 0.0, 0.0, 0.55 };
+                        cairo_move_to(cr, draw_x + 2.0, draw_y + 2.0);
+                        cairo_set_source_rgba(cr, ec.r, ec.g, ec.b, ec.a);
+                        pango_cairo_show_layout(cr, layout);
+                    } else if (mt->has_inline_shadow) {
+                        cairo_move_to(cr, draw_x + mt->inline_shadow_dx, draw_y + mt->inline_shadow_dy);
+                        cairo_set_source_rgba(cr, mt->inline_shadow_color.r, mt->inline_shadow_color.g,
+                                              mt->inline_shadow_color.b, mt->inline_shadow_color.a);
+                        pango_cairo_show_layout(cr, layout);
+                    } else if (mt->has_font_effect) {
                         cairo_move_to(cr, draw_x + 1.0, draw_y + 1.5);
                         cairo_set_source_rgba(cr, mt->font_effect_color.r, mt->font_effect_color.g,
                                               mt->font_effect_color.b, mt->font_effect_color.a);
@@ -1819,25 +1948,64 @@ static void layout_and_draw_skin(cairo_t *cr, WidgetInst *w, int draw) {
                 double bw = mt->has_w ? mt->w : 180.0;
                 double bh = mt->has_h ? mt->h : 8.0;
                 double frac = measure_fraction(sk, mt);
+                int is_audio = 0;
+                if (mt->num_measures > 0) {
+                    const RmMeasure *m = rm_find_measure(sk, mt->measure_names[0]);
+                    if (m && m->kind == RM_M_AUDIO) is_audio = 1;
+                }
+                int inv_vis = is_audio && (skin_var_double(sk, "InvertVisualizer", 0.0) > 0.5);
+                int drop_sh = is_audio && (skin_var_double(sk, "EnableDropShadow", 0.0) > 0.5);
+                double vis_ang = is_audio ? skin_var_double(sk, "Angle", 0.0) : 0.0;
+                if (is_audio) {
+                    double sens = skin_var_double(sk, "Sensitivity", 35.0);
+                    double mult = skin_var_double(sk, "Multiplier", 40.0);
+                    double gain = (sens / 35.0) * (mult / 40.0);
+                    if (gain < 0.15) gain = 0.15;
+                    if (gain > 3.0) gain = 3.0;
+                    frac *= gain;
+                    if (frac > 1.0) frac = 1.0;
+                }
                 if (draw) {
+                    cairo_save(cr);
+                    double rot = mt->angle + vis_ang;
+                    if (fabs(rot) > 0.001) {
+                        cairo_translate(cr, mx + bw * 0.5, my + bh * 0.5);
+                        cairo_rotate(cr, rot);
+                        cairo_translate(cr, -(mx + bw * 0.5), -(my + bh * 0.5));
+                    }
                     if (mt->has_solid) {
                         cairo_set_source_rgba(cr, mt->solid_color.r, mt->solid_color.g,
                                               mt->solid_color.b, mt->solid_color.a);
                         round_rect(cr, mx, my, bw, bh, mt->corner_radius);
                         cairo_fill(cr);
                     }
+                    int flip = mt->bar_flip ^ (inv_vis ? 1 : 0);
+                    if (drop_sh) {
+                        cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.35);
+                        if (mt->bar_vertical) {
+                            double fh = bh * frac;
+                            double fy = flip ? my : (my + bh - fh);
+                            round_rect(cr, mx + 1.5, fy + 2.0, bw, fh, mt->corner_radius);
+                        } else {
+                            double fw = bw * frac;
+                            double fx = flip ? (mx + bw - fw) : mx;
+                            round_rect(cr, fx + 1.5, my + 2.0, fw, bh, mt->corner_radius);
+                        }
+                        cairo_fill(cr);
+                    }
                     cairo_set_source_rgba(cr, mt->bar_color.r, mt->bar_color.g,
                                           mt->bar_color.b, mt->bar_color.a);
                     if (mt->bar_vertical) {
                         double fh = bh * frac;
-                        double fy = mt->bar_flip ? my : (my + bh - fh);
+                        double fy = flip ? my : (my + bh - fh);
                         round_rect(cr, mx, fy, bw, fh, mt->corner_radius);
                     } else {
                         double fw = bw * frac;
-                        double fx = mt->bar_flip ? (mx + bw - fw) : mx;
+                        double fx = flip ? (mx + bw - fw) : mx;
                         round_rect(cr, fx, my, fw, bh, mt->corner_radius);
                     }
                     cairo_fill(cr);
+                    cairo_restore(cr);
                 }
                 mw = bw; mh = bh;
                 break;
@@ -2044,7 +2212,9 @@ static void layout_and_draw_skin(cairo_t *cr, WidgetInst *w, int draw) {
                 any_bounds = 1;
             }
         }
-        if (mt->action_kind > 0 || mt->mouse_over_action[0] || mt->right_mouse_action[0]) {
+        if (mt->action_kind > 0 || mt->mouse_over_action[0] || mt->right_mouse_action[0] ||
+            mt->left_down_action[0] || mt->left_drag_action[0] ||
+            mt->scroll_up_action[0] || mt->scroll_down_action[0] || sk->num_context > 0) {
             double pad = (mt->action_kind == 7) ? 8.0 : 4.0;
             double nhx = w->box_x + (mx + sk->canvas_off_x - pad) * sc_x;
             double nhy = w->box_y + (my + sk->canvas_off_y - pad) * sc_y;
@@ -2185,9 +2355,9 @@ static void update_input_region(void) {
     size_t hits_len = 0;
     hits_buf[0] = '\0';
     if (!g_paused) {
-        if (g_edit_mode && g_drag_idx >= 0) {
-            /* Hold full-surface input capture while actively dragging/resizing so fast
-             * pointer movement across widget gaps can never fire wl_pointer.leave mid-edit. */
+        if ((g_edit_mode && g_drag_idx >= 0) || g_ctx_open || g_input_active || g_slider_w >= 0) {
+            /* Hold full-surface input capture while actively dragging/resizing, sliding,
+             * showing context menu, or editing inline InputText. */
             wl_region_add(reg, 0, 0, g_win_w, g_win_h);
         } else if (g_edit_mode) {
             for (int i = 0; i < g_num_widgets; i++) {
@@ -2212,7 +2382,9 @@ static void update_input_region(void) {
                 if (!w->loaded || w->click_through) continue;
                 for (int j = 0; j < w->skin.num_meters; j++) {
                     RmMeter *mt = &w->skin.meters[j];
-                    if (mt->action_kind > 0 && mt->hit_w > 0 && mt->hit_h > 0) {
+                    if ((mt->action_kind > 0 || mt->left_down_action[0] || mt->left_drag_action[0] ||
+                         mt->scroll_up_action[0] || mt->scroll_down_action[0] || mt->right_mouse_action[0] ||
+                         w->skin.num_context > 0) && mt->hit_w > 0 && mt->hit_h > 0) {
                         int32_t hx = (int32_t)floor(mt->hit_x);
                         int32_t hy = (int32_t)floor(mt->hit_y);
                         int32_t hw = (int32_t)ceil(mt->hit_w);
@@ -2299,11 +2471,15 @@ static void render_frame(void) {
             cairo_restore(cr);
 
             if (g_edit_mode) {
+                int is_sel = (g_selected_idx == i || g_drag_idx == i);
                 const double dashes[] = { 5.0, 4.0 };
                 cairo_save(cr);
                 cairo_set_dash(cr, dashes, 2, 0.0);
-                cairo_set_line_width(cr, (g_drag_idx == i) ? 2.0 : 1.25);
-                cairo_set_source_rgba(cr, 0.56, 0.78, 1.0, (g_drag_idx == i) ? 0.95 : 0.75);
+                cairo_set_line_width(cr, is_sel ? 2.0 : 1.25);
+                if (g_selected_idx == i)
+                    cairo_set_source_rgba(cr, 0.95, 0.38, 0.38, 0.95);
+                else
+                    cairo_set_source_rgba(cr, 0.56, 0.78, 1.0, (g_drag_idx == i) ? 0.95 : 0.75);
                 round_rect(cr, w->box_x - 3, w->box_y - 3, w->box_w + 6, w->box_h + 6, 10);
                 cairo_stroke(cr);
                 cairo_set_dash(cr, NULL, 0, 0);
@@ -2317,14 +2493,24 @@ static void render_frame(void) {
                 } else {
                     snprintf(lbl_buf, sizeof(lbl_buf), "%s · %d%%×%d%%", base_lbl, ix, iy);
                 }
+                double pill_w = strlen(lbl_buf) * 6.5 + 14;
                 cairo_set_source_rgba(cr, 0.08, 0.09, 0.12, 0.88);
-                round_rect(cr, w->box_x - 2, w->box_y - 22, strlen(lbl_buf) * 6.5 + 14, 18, 5);
+                round_rect(cr, w->box_x - 2, w->box_y - 22, pill_w, 18, 5);
                 cairo_fill(cr);
                 cairo_set_source_rgba(cr, 0.92, 0.94, 0.98, 0.95);
                 cairo_select_font_face(cr, "Inter", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
                 cairo_set_font_size(cr, 10.5);
                 cairo_move_to(cr, w->box_x + 5, w->box_y - 9);
                 cairo_show_text(cr, lbl_buf);
+                if (g_selected_idx == i) {
+                    double dxp = w->box_x - 2 + pill_w + 6;
+                    cairo_set_source_rgba(cr, 0.82, 0.24, 0.24, 0.92);
+                    round_rect(cr, dxp, w->box_y - 22, 32, 18, 5);
+                    cairo_fill(cr);
+                    cairo_set_source_rgba(cr, 1.0, 0.94, 0.94, 0.98);
+                    cairo_move_to(cr, dxp + 6, w->box_y - 9);
+                    cairo_show_text(cr, "DEL");
+                }
 
                 // Right-edge width stretch grip (6x20)
                 double rx = w->box_x + w->box_w + 0;
@@ -2352,6 +2538,69 @@ static void render_frame(void) {
                 cairo_restore(cr);
             }
         }
+    }
+
+    // Native Cairo right-click context menu overlay
+    if (g_ctx_open && g_ctx_w >= 0 && g_ctx_w < g_num_widgets && g_widgets[g_ctx_w].skin.num_context > 0) {
+        const RmSkin *cs_sk = &g_widgets[g_ctx_w].skin;
+        double mw = 196.0, ih = 28.0, pad = 6.0;
+        double mh = pad * 2.0 + (double)cs_sk->num_context * ih;
+        double mx = g_ctx_x;
+        double my = g_ctx_y;
+        if (mx + mw > g_win_w - 8) mx = g_win_w - mw - 8;
+        if (my + mh > g_win_h - 8) my = g_win_h - mh - 8;
+        if (mx < 8) mx = 8;
+        if (my < 8) my = 8;
+        cairo_save(cr);
+        cairo_set_source_rgba(cr, 0.10, 0.105, 0.125, 0.96);
+        round_rect(cr, mx, my, mw, mh, 8);
+        cairo_fill_preserve(cr);
+        cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.14);
+        cairo_set_line_width(cr, 1.0);
+        cairo_stroke(cr);
+        cairo_select_font_face(cr, "Inter", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+        cairo_set_font_size(cr, 12.0);
+        for (int ci = 0; ci < cs_sk->num_context; ci++) {
+            if (!cs_sk->context_titles[ci][0]) continue;
+            double iy = my + pad + (double)ci * ih;
+            if (g_ctx_hover == ci) {
+                cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.10);
+                round_rect(cr, mx + 4, iy, mw - 8, ih, 5);
+                cairo_fill(cr);
+            }
+            cairo_set_source_rgba(cr, 0.93, 0.94, 0.96, 0.96);
+            cairo_move_to(cr, mx + 12, iy + 18);
+            cairo_show_text(cr, cs_sk->context_titles[ci]);
+        }
+        cairo_restore(cr);
+    }
+
+    // Native Cairo Plugin=InputText inline prompt overlay
+    if (g_input_active && g_input_w >= 0 && g_input_w < g_num_widgets) {
+        const WidgetInst *iw = &g_widgets[g_input_w];
+        double bx = iw->box_x;
+        double by = iw->box_y + iw->box_h + 8;
+        double bw = fmax(220.0, iw->box_w);
+        double bh = 36.0;
+        if (bx + bw > g_win_w - 8) bx = g_win_w - bw - 8;
+        if (by + bh > g_win_h - 8) by = iw->box_y - bh - 8;
+        if (bx < 8) bx = 8;
+        if (by < 8) by = 8;
+        cairo_save(cr);
+        cairo_set_source_rgba(cr, 0.10, 0.105, 0.125, 0.96);
+        round_rect(cr, bx, by, bw, bh, 8);
+        cairo_fill_preserve(cr);
+        cairo_set_source_rgba(cr, 0.56, 0.78, 1.0, 0.75);
+        cairo_set_line_width(cr, 1.25);
+        cairo_stroke(cr);
+        cairo_select_font_face(cr, "Inter", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+        cairo_set_font_size(cr, 13.0);
+        char line[272];
+        snprintf(line, sizeof(line), "%s|", g_input_buf);
+        cairo_set_source_rgba(cr, 0.96, 0.97, 0.99, 0.98);
+        cairo_move_to(cr, bx + 12, by + 23);
+        cairo_show_text(cr, line);
+        cairo_restore(cr);
     }
 
     cairo_surface_flush(cs);
@@ -2581,6 +2830,48 @@ static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, 
         set_anchor_pos_from_topleft(w, nx, ny);
         g_dirty = 1;
         g_input_dirty = 1;
+    } else if (g_ctx_open && g_ctx_w >= 0 && g_ctx_w < g_num_widgets) {
+        const RmSkin *cs_sk = &g_widgets[g_ctx_w].skin;
+        double mw = 196.0, ih = 28.0, pad = 6.0;
+        double mh = pad * 2.0 + (double)cs_sk->num_context * ih;
+        double mx = g_ctx_x, my = g_ctx_y;
+        if (mx + mw > g_win_w - 8) mx = g_win_w - mw - 8;
+        if (my + mh > g_win_h - 8) my = g_win_h - mh - 8;
+        if (mx < 8) mx = 8;
+        if (my < 8) my = 8;
+        int nh = -1;
+        if (g_ptr_x >= mx && g_ptr_x <= mx + mw && g_ptr_y >= my + pad && g_ptr_y <= my + mh - pad)
+            nh = (int)((g_ptr_y - (my + pad)) / ih);
+        if (nh != g_ctx_hover) { g_ctx_hover = nh; g_dirty = 1; }
+    } else if (!g_edit_mode && g_slider_w >= 0 && g_slider_w < g_num_widgets) {
+        WidgetInst *w = &g_widgets[g_slider_w];
+        if (g_slider_mt >= 0 && g_slider_mt < w->skin.num_meters) {
+            RmMeter *mt = &w->skin.meters[g_slider_mt];
+            if (mt->left_drag_action[0] && mt->hit_w > 1.0) {
+                double rx = g_ptr_x - mt->hit_x;
+                double ry = g_ptr_y - mt->hit_y;
+                double px = (rx / mt->hit_w) * 100.0;
+                double py = (mt->hit_h > 1.0) ? ((ry / mt->hit_h) * 100.0) : 0.0;
+                if (px < 0.0) px = 0.0;
+                if (px > 100.0) px = 100.0;
+                if (py < 0.0) py = 0.0;
+                if (py > 100.0) py = 100.0;
+                char act[RM_MAX_STR], tmp[RM_MAX_STR];
+                copy_cstr(act, sizeof(act), mt->left_drag_action);
+                const char *toks[4] = { "$MouseX:%$", "$MouseY:%$", "$MouseX$", "$MouseY$" };
+                double vals[4] = { px, py, rx, ry };
+                for (int ti = 0; ti < 4; ti++) {
+                    char *hit;
+                    while ((hit = strcasestr(act, toks[ti])) != NULL) {
+                        size_t pre = (size_t)(hit - act);
+                        snprintf(tmp, sizeof(tmp), "%.*s%.2f%s", (int)pre, act, vals[ti], hit + strlen(toks[ti]));
+                        copy_cstr(act, sizeof(act), tmp);
+                    }
+                }
+                execute_rm_action(w, act);
+                g_dirty = 1;
+            }
+        }
     } else if (!g_edit_mode) {
         // Track hover state for RM_T_BUTTON sprites and MouseOverAction / MouseLeaveAction
         for (int i = 0; i < g_num_widgets; i++) {
@@ -2609,8 +2900,39 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t s, uint32_t t, ui
     (void)d; (void)p; (void)s; (void)t;
     if (btn != BTN_LEFT && btn != BTN_RIGHT) return;
 
-    // Normal mode: dispatch clickable widget buttons / seek bars / bangs / URLs
+    // Normal mode: context menu, drag sliders, clickable widget buttons / seek bars / bangs / URLs
     if (!g_edit_mode) {
+        if (g_ctx_open && g_ctx_w >= 0 && g_ctx_w < g_num_widgets && state == WL_POINTER_BUTTON_STATE_PRESSED) {
+            WidgetInst *cw = &g_widgets[g_ctx_w];
+            const RmSkin *cs_sk = &cw->skin;
+            double mw = 196.0, ih = 28.0, pad = 6.0;
+            double mh = pad * 2.0 + (double)cs_sk->num_context * ih;
+            double mx = g_ctx_x, my = g_ctx_y;
+            if (mx + mw > g_win_w - 8) mx = g_win_w - mw - 8;
+            if (my + mh > g_win_h - 8) my = g_win_h - mh - 8;
+            if (mx < 8) mx = 8;
+            if (my < 8) my = 8;
+            int idx = -1;
+            if (g_ptr_x >= mx && g_ptr_x <= mx + mw && g_ptr_y >= my + pad && g_ptr_y <= my + mh - pad)
+                idx = (int)((g_ptr_y - (my + pad)) / ih);
+            g_ctx_open = 0;
+            g_ctx_hover = -1;
+            g_dirty = 1;
+            commit_input_region_now();
+            if (idx >= 0 && idx < cs_sk->num_context && cs_sk->context_actions[idx][0])
+                execute_rm_action(cw, cs_sk->context_actions[idx]);
+            return;
+        }
+        if (state == WL_POINTER_BUTTON_STATE_RELEASED && g_slider_w >= 0) {
+            WidgetInst *sw = &g_widgets[g_slider_w];
+            int smt = g_slider_mt;
+            g_slider_w = -1;
+            g_slider_mt = -1;
+            commit_input_region_now();
+            if (smt >= 0 && smt < sw->skin.num_meters && sw->skin.meters[smt].mouse_action[0])
+                execute_rm_action(sw, sw->skin.meters[smt].mouse_action);
+            return;
+        }
         if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
             for (int i = g_num_widgets - 1; i >= 0; i--) {
                 WidgetInst *w = &g_widgets[i];
@@ -2620,8 +2942,32 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t s, uint32_t t, ui
                     int hit = (g_ptr_x >= mt->hit_x && g_ptr_x <= mt->hit_x + mt->hit_w &&
                                g_ptr_y >= mt->hit_y && g_ptr_y <= mt->hit_y + mt->hit_h);
                     if (!hit) continue;
-                    if (btn == BTN_RIGHT && mt->right_mouse_action[0]) {
-                        execute_rm_action(w, mt->right_mouse_action);
+                    if (btn == BTN_RIGHT) {
+                        if (mt->right_mouse_action[0]) {
+                            execute_rm_action(w, mt->right_mouse_action);
+                            return;
+                        }
+                        if (w->skin.num_context > 0) {
+                            g_ctx_open = 1;
+                            g_ctx_w = i;
+                            g_ctx_x = g_ptr_x;
+                            g_ctx_y = g_ptr_y;
+                            g_ctx_hover = -1;
+                            g_dirty = 1;
+                            commit_input_region_now();
+                            return;
+                        }
+                        continue;
+                    }
+                    if (btn == BTN_LEFT && mt->left_drag_action[0]) {
+                        g_slider_w = i;
+                        g_slider_mt = j;
+                        if (mt->left_down_action[0]) execute_rm_action(w, mt->left_down_action);
+                        commit_input_region_now();
+                        return;
+                    }
+                    if (btn == BTN_LEFT && mt->left_down_action[0] && !mt->mouse_action[0]) {
+                        execute_rm_action(w, mt->left_down_action);
                         return;
                     }
                     if (btn == BTN_LEFT && mt->action_kind > 0) {
@@ -2675,6 +3021,7 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t s, uint32_t t, ui
                 mode = 0;
             }
             if (mode >= 0) {
+                g_selected_idx = i;
                 g_drag_idx = i;
                 g_resize_mode = mode;
                 if (mode > 0) {
@@ -2705,8 +3052,30 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t s, uint32_t t, ui
 }
 static void ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t a, wl_fixed_t v) {
     (void)d; (void)p; (void)t;
-    if (!g_edit_mode || a != WL_POINTER_AXIS_VERTICAL_SCROLL) return;
+    if (a != WL_POINTER_AXIS_VERTICAL_SCROLL) return;
     double dv = wl_fixed_to_double(v);
+    if (!g_edit_mode) {
+        int up = (dv < 0);
+        for (int i = g_num_widgets - 1; i >= 0; i--) {
+            WidgetInst *w = &g_widgets[i];
+            if (!w->loaded || w->click_through) continue;
+            for (int j = w->skin.num_meters - 1; j >= 0; j--) {
+                RmMeter *mt = &w->skin.meters[j];
+                if (g_ptr_x >= mt->hit_x && g_ptr_x <= mt->hit_x + mt->hit_w &&
+                    g_ptr_y >= mt->hit_y && g_ptr_y <= mt->hit_y + mt->hit_h) {
+                    const char *act = up ? mt->scroll_up_action : mt->scroll_down_action;
+                    if (!act[0]) act = up ? w->skin.scroll_up_action : w->skin.scroll_down_action;
+                    if (act[0]) { execute_rm_action(w, act); return; }
+                }
+            }
+            if (g_ptr_x >= w->box_x && g_ptr_x <= w->box_x + w->box_w &&
+                g_ptr_y >= w->box_y && g_ptr_y <= w->box_y + w->box_h) {
+                const char *act = up ? w->skin.scroll_up_action : w->skin.scroll_down_action;
+                if (act[0]) { execute_rm_action(w, act); return; }
+            }
+        }
+        return;
+    }
     int step = dv < 0 ? 5 : -5;
     for (int i = g_num_widgets - 1; i >= 0; i--) {
         WidgetInst *w = &g_widgets[i];
@@ -2733,6 +3102,107 @@ static const struct wl_pointer_listener g_ptr_l = {
     .button = ptr_button, .axis = ptr_axis,
 };
 
+static void kbd_keymap(void *d, struct wl_keyboard *k, uint32_t fmt, int32_t fd, uint32_t sz) {
+    (void)d; (void)k; (void)fmt; (void)sz;
+    if (fd >= 0) close(fd);
+}
+static void kbd_enter(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surface *sf, struct wl_array *keys) {
+    (void)d; (void)k; (void)s; (void)sf; (void)keys;
+}
+static void kbd_leave(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surface *sf) {
+    (void)d; (void)k; (void)s; (void)sf;
+}
+static char evdev_to_ascii(uint32_t key, int shift) {
+    static const char *num_lo = "1234567890-=";
+    static const char *num_hi = "!@#$%^&*()_+";
+    if (key >= KEY_1 && key <= KEY_EQUAL) return (shift ? num_hi : num_lo)[key - KEY_1];
+    static const char *q_lo = "qwertyuiop[]";
+    static const char *q_hi = "QWERTYUIOP{}";
+    if (key >= KEY_Q && key <= KEY_RIGHTBRACE) return (shift ? q_hi : q_lo)[key - KEY_Q];
+    static const char *a_lo = "asdfghjkl;'`";
+    static const char *a_hi = "ASDFGHJKL:\"~";
+    if (key >= KEY_A && key <= KEY_GRAVE) return (shift ? a_hi : a_lo)[key - KEY_A];
+    static const char *z_lo = "zxcvbnm,./";
+    static const char *z_hi = "ZXCVBNM<>?";
+    if (key >= KEY_Z && key <= KEY_SLASH) return (shift ? z_hi : z_lo)[key - KEY_Z];
+    if (key == KEY_SPACE) return ' ';
+    if (key == KEY_BACKSLASH) return shift ? '|' : '\\';
+    return 0;
+}
+
+static void kbd_key(void *d, struct wl_keyboard *k, uint32_t s, uint32_t t, uint32_t key, uint32_t state) {
+    (void)d; (void)k; (void)s; (void)t;
+    if (key == KEY_LEFTSHIFT || key == KEY_RIGHTSHIFT) {
+        g_kbd_shift = (state == WL_KEYBOARD_KEY_STATE_PRESSED);
+        return;
+    }
+    if (state != WL_KEYBOARD_KEY_STATE_PRESSED) return;
+    if (g_input_active) {
+        if (key == KEY_ESC) {
+            g_input_active = 0; g_dirty = 1; commit_input_region_now();
+        } else if (key == KEY_ENTER || key == KEY_KPENTER) {
+            int wi = g_input_w, mi = g_input_ms;
+            g_input_active = 0; g_dirty = 1; commit_input_region_now();
+            if (wi >= 0 && wi < g_num_widgets && mi >= 0 && mi < g_widgets[wi].skin.num_measures) {
+                WidgetInst *w = &g_widgets[wi];
+                const char *cmd = w->skin.measures[mi].input_command;
+                if (cmd[0]) {
+                    char act[RM_MAX_STR], tmp[RM_MAX_STR];
+                    copy_cstr(act, sizeof(act), cmd);
+                    char *hit;
+                    while ((hit = strcasestr(act, "$UserInput$")) != NULL) {
+                        size_t pre = (size_t)(hit - act);
+                        snprintf(tmp, sizeof(tmp), "%.*s%s%s", (int)pre, act, g_input_buf, hit + 11);
+                        copy_cstr(act, sizeof(act), tmp);
+                    }
+                    execute_rm_action(w, act);
+                }
+            }
+        } else if (key == KEY_BACKSPACE) {
+            size_t len = strlen(g_input_buf);
+            if (len > 0) { g_input_buf[len - 1] = '\0'; g_dirty = 1; }
+        } else {
+            char ch = evdev_to_ascii(key, g_kbd_shift);
+            size_t len = strlen(g_input_buf);
+            if (ch && len + 1 < sizeof(g_input_buf)) {
+                g_input_buf[len] = ch; g_input_buf[len + 1] = '\0'; g_dirty = 1;
+            }
+        }
+        return;
+    }
+    if (g_ctx_open && key == KEY_ESC) {
+        g_ctx_open = 0; g_ctx_hover = -1; g_dirty = 1; commit_input_region_now();
+        return;
+    }
+    if (!g_edit_mode) return;
+    if (key == KEY_DELETE && g_selected_idx >= 0 && g_selected_idx < g_num_widgets) {
+        WidgetInst *w = &g_widgets[g_selected_idx];
+        w->enabled = 0;
+        w->loaded = 0;
+        free_skin_lua(&w->skin);
+        g_selected_idx = -1;
+        g_drag_idx = -1;
+        g_resize_mode = 0;
+        save_conf();
+        sync_audio_collector();
+        g_dirty = 1;
+        commit_input_region_now();
+    } else if (key == KEY_ESC && g_selected_idx >= 0) {
+        g_selected_idx = -1;
+        g_dirty = 1;
+    }
+}
+static void kbd_mods(void *d, struct wl_keyboard *k, uint32_t s, uint32_t dep, uint32_t lat, uint32_t lock, uint32_t grp) {
+    (void)d; (void)k; (void)s; (void)dep; (void)lat; (void)lock; (void)grp;
+}
+static void kbd_repeat(void *d, struct wl_keyboard *k, int32_t rate, int32_t delay) {
+    (void)d; (void)k; (void)rate; (void)delay;
+}
+static const struct wl_keyboard_listener g_kbd_l = {
+    .keymap = kbd_keymap, .enter = kbd_enter, .leave = kbd_leave,
+    .key = kbd_key, .modifiers = kbd_mods, .repeat_info = kbd_repeat,
+};
+
 static void seat_caps(void *d, struct wl_seat *seat, uint32_t caps) {
     (void)d;
     if ((caps & WL_SEAT_CAPABILITY_POINTER) && !g_ptr) {
@@ -2741,6 +3211,13 @@ static void seat_caps(void *d, struct wl_seat *seat, uint32_t caps) {
     } else if (!(caps & WL_SEAT_CAPABILITY_POINTER) && g_ptr) {
         wl_pointer_destroy(g_ptr);
         g_ptr = NULL;
+    }
+    if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !g_kbd) {
+        g_kbd = wl_seat_get_keyboard(seat);
+        wl_keyboard_add_listener(g_kbd, &g_kbd_l, NULL);
+    } else if (!(caps & WL_SEAT_CAPABILITY_KEYBOARD) && g_kbd) {
+        wl_keyboard_destroy(g_kbd);
+        g_kbd = NULL;
     }
 }
 static void seat_name(void *d, struct wl_seat *s, const char *n) { (void)d; (void)s; (void)n; }
@@ -2829,6 +3306,7 @@ static void handle_ipc(void) {
             } else if (strcmp(buf, "edit off") == 0 || strcmp(buf, "edit 0") == 0) {
                 g_edit_mode = 0;
                 g_drag_idx = -1;
+                g_selected_idx = -1;
                 g_resize_mode = 0;
                 g_dirty = 1;
                 g_input_dirty = 1;
@@ -3140,6 +3618,7 @@ int main(int argc, char **argv) {
     if (g_dbus) g_object_unref(g_dbus);
     if (g_cursor_surf) wl_surface_destroy(g_cursor_surf);
     if (g_cursor_theme) wl_cursor_theme_destroy(g_cursor_theme);
+    if (g_kbd) wl_keyboard_destroy(g_kbd);
     if (g_ptr) wl_pointer_destroy(g_ptr);
     if (g_seat) wl_seat_destroy(g_seat);
     if (g_output) wl_output_destroy(g_output);

@@ -1507,48 +1507,112 @@ static gint cmp_widget_row(gconstpointer a, gconstpointer b) {
     return g_ascii_strcasecmp(ra->title, rb->title);
 }
 
+static bool ini_has_any_meter(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    char buf[8192];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    if (n >= 2 && (unsigned char)buf[0] == 0xFF && (unsigned char)buf[1] == 0xFE) {
+        gsize br = 0, bw = 0;
+        gchar *u8 = g_convert(buf + 2, (gssize)(n - 2), "UTF-8", "UTF-16LE", &br, &bw, NULL);
+        if (u8) {
+            bool has = (strcasestr(u8, "Meter=") != NULL || strcasestr(u8, "Meter =") != NULL ||
+                        strcasestr(u8, "@include") != NULL);
+            g_free(u8);
+            return has;
+        }
+    }
+    return (strcasestr(buf, "Meter=") != NULL || strcasestr(buf, "Meter =") != NULL ||
+            strcasestr(buf, "@include") != NULL);
+}
+
+static void add_skin_row(GPtrArray *out, GHashTable *saved, const char *full,
+                         const char *pbn, const char *group_name, bool is_user,
+                         const char *title_override, const char *author_override) {
+    char *bn = g_path_get_basename(full), *dot = strrchr(bn, '.'); if (dot) *dot = '\0';
+    char raw[256], wid[160]; snprintf(raw, sizeof(raw), "%s_%s", pbn, bn);
+    size_t j = 0; for (size_t i = 0; raw[i] && j + 1 < sizeof(wid); i++) wid[j++] = isalnum((unsigned char)raw[i]) ? (char)tolower(raw[i]) : '_';
+    wid[j] = '\0';
+    bool dup = false;
+    for (guint k = 0; k < out->len; k++) if (!strcmp(((PurrWidgetRow *)out->pdata[k])->wid, wid)) { dup = true; break; }
+    if (!dup) {
+        PurrWidgetRow *r = g_new0(PurrWidgetRow, 1);
+        scopy(r->wid, sizeof(r->wid), wid);
+        scopy(r->title, sizeof(r->title), (title_override && title_override[0]) ? title_override : bn);
+        scopy(r->group, sizeof(r->group), group_name);
+        PurrWidgetRow *sv = (PurrWidgetRow *)g_hash_table_lookup(saved, wid);
+        if (sv) {
+            r->enabled = sv->enabled; r->x = sv->x; r->y = sv->y; scopy(r->anchor, sizeof(r->anchor), sv->anchor);
+            r->monitor = sv->monitor; r->opacity_pct = sv->opacity_pct; r->scale_pct = sv->scale_pct;
+            r->scale_x_pct = sv->scale_x_pct; r->scale_y_pct = sv->scale_y_pct;
+            r->click_through = sv->click_through; r->pause_fullscreen = sv->pause_fullscreen; r->refresh_ms = sv->refresh_ms;
+        } else {
+            r->x = 42; r->y = 64; scopy(r->anchor, sizeof(r->anchor), "top_left");
+            r->monitor = -1; r->opacity_pct = 95; r->scale_pct = r->scale_x_pct = r->scale_y_pct = 100;
+            r->click_through = r->pause_fullscreen = true;
+        }
+        scopy(r->skin_path, sizeof(r->skin_path), full);
+        parse_ini_meta(full, r);
+        if (author_override && author_override[0]) scopy(r->author, sizeof(r->author), author_override);
+        else if (!r->author[0]) scopy(r->author, sizeof(r->author), r->group);
+        w_preview_path(r->wid, r->preview_path, sizeof(r->preview_path));
+        r->is_user = is_user;
+        g_ptr_array_add(out, r);
+    }
+    g_free(bn);
+}
+
+static bool try_add_rmskin_manager(GPtrArray *out, GHashTable *saved, const char *pack_dir) {
+    char rmskin[1024]; snprintf(rmskin, sizeof(rmskin), "%s/RMSKIN.ini", pack_dir);
+    if (!g_file_test(rmskin, G_FILE_TEST_IS_REGULAR)) return false;
+    GKeyFile *kf = g_key_file_new();
+    bool ok = g_key_file_load_from_file(kf, rmskin, G_KEY_FILE_NONE, NULL);
+    if (!ok) { g_key_file_free(kf); return false; }
+    gchar *load = g_key_file_get_string(kf, "rmskin", "Load", NULL);
+    if (!load || !load[0]) { g_free(load); g_key_file_free(kf); return false; }
+    gchar *name = g_key_file_get_string(kf, "rmskin", "Name", NULL);
+    gchar *author = g_key_file_get_string(kf, "rmskin", "Author", NULL);
+    for (char *p = load; *p; p++) if (*p == '\\') *p = '/';
+    char entry[1024];
+    snprintf(entry, sizeof(entry), "%s/Skins/%s", pack_dir, load);
+    if (!g_file_test(entry, G_FILE_TEST_IS_REGULAR)) {
+        snprintf(entry, sizeof(entry), "%s/%s", pack_dir, load);
+        if (!g_file_test(entry, G_FILE_TEST_IS_REGULAR)) {
+            g_free(load); g_free(name); g_free(author); g_key_file_free(kf);
+            return false;
+        }
+    }
+    char *bn = g_path_get_basename(pack_dir);
+    add_skin_row(out, saved, entry, (name && name[0]) ? name : bn, "Imported", true, name, author);
+    g_free(bn); g_free(load); g_free(name); g_free(author); g_key_file_free(kf);
+    return true;
+}
+
 static void scan_skins(GPtrArray *out, GHashTable *saved, const char *dir, bool is_user, int depth) {
     if (depth > 5 || !g_file_test(dir, G_FILE_TEST_IS_DIR)) return;
+    /* Exact Rainmeter UX: when a pack folder provides RMSKIN.ini with Load=<manager.ini>,
+     * show its single manager/entry skin instead of flooding the grid with internal helper .inis! */
+    if (is_user && depth > 0 && try_add_rmskin_manager(out, saved, dir)) return;
     DIR *d = opendir(dir); if (!d) return;
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
         if (de->d_name[0] == '.') continue;
         char *full = g_build_filename(dir, de->d_name, NULL);
         if (g_file_test(full, G_FILE_TEST_IS_DIR)) {
-            if (g_ascii_strcasecmp(de->d_name, "@Resources") != 0) scan_skins(out, saved, full, is_user, depth + 1);
-        } else if (g_str_has_suffix(de->d_name, ".ini") || g_str_has_suffix(de->d_name, ".INI")) {
-            char *bn = g_path_get_basename(full), *dot = strrchr(bn, '.'); if (dot) *dot = '\0';
+            if (g_ascii_strcasecmp(de->d_name, "@Resources") != 0 &&
+                g_ascii_strcasecmp(de->d_name, "Addons") != 0)
+                scan_skins(out, saved, full, is_user, depth + 1);
+        } else if ((g_str_has_suffix(de->d_name, ".ini") || g_str_has_suffix(de->d_name, ".INI")) &&
+                   g_ascii_strcasecmp(de->d_name, "RMSKIN.ini") != 0 &&
+                   g_ascii_strcasecmp(de->d_name, "variables.ini") != 0 &&
+                   ini_has_any_meter(full)) {
             char *par = g_path_get_dirname(full), *pbn = g_path_get_basename(par);
             char *gp = g_path_get_dirname(par), *gpbn = g_path_get_basename(gp);
-            char raw[256], wid[160]; snprintf(raw, sizeof(raw), "%s_%s", pbn, bn);
-            size_t j = 0; for (size_t i = 0; raw[i] && j + 1 < sizeof(wid); i++) wid[j++] = isalnum((unsigned char)raw[i]) ? (char)tolower(raw[i]) : '_';
-            wid[j] = '\0';
-            bool dup = false;
-            for (guint k = 0; k < out->len; k++) if (!strcmp(((PurrWidgetRow *)out->pdata[k])->wid, wid)) { dup = true; break; }
-            if (!dup) {
-                PurrWidgetRow *r = g_new0(PurrWidgetRow, 1);
-                scopy(r->wid, sizeof(r->wid), wid);
-                scopy(r->title, sizeof(r->title), bn);
-                scopy(r->group, sizeof(r->group), (gpbn && strcmp(gpbn, "skins")) ? gpbn : pbn);
-                PurrWidgetRow *sv = (PurrWidgetRow *)g_hash_table_lookup(saved, wid);
-                if (sv) {
-                    r->enabled = sv->enabled; r->x = sv->x; r->y = sv->y; scopy(r->anchor, sizeof(r->anchor), sv->anchor);
-                    r->monitor = sv->monitor; r->opacity_pct = sv->opacity_pct; r->scale_pct = sv->scale_pct;
-                    r->scale_x_pct = sv->scale_x_pct; r->scale_y_pct = sv->scale_y_pct;
-                    r->click_through = sv->click_through; r->pause_fullscreen = sv->pause_fullscreen; r->refresh_ms = sv->refresh_ms;
-                } else {
-                    r->x = 42; r->y = 64; scopy(r->anchor, sizeof(r->anchor), "top_left");
-                    r->monitor = -1; r->opacity_pct = 95; r->scale_pct = r->scale_x_pct = r->scale_y_pct = 100;
-                    r->click_through = r->pause_fullscreen = true;
-                }
-                scopy(r->skin_path, sizeof(r->skin_path), full);
-                parse_ini_meta(full, r);
-                if (!r->author[0]) scopy(r->author, sizeof(r->author), r->group);
-                w_preview_path(r->wid, r->preview_path, sizeof(r->preview_path));
-                r->is_user = is_user;
-                g_ptr_array_add(out, r);
-            }
-            g_free(bn); g_free(par); g_free(pbn); g_free(gp); g_free(gpbn);
+            const char *grp = (gpbn && strcmp(gpbn, "skins") != 0) ? gpbn : pbn;
+            add_skin_row(out, saved, full, pbn, grp, is_user, NULL, NULL);
+            g_free(par); g_free(pbn); g_free(gp); g_free(gpbn);
         }
         g_free(full);
     }
@@ -1650,23 +1714,28 @@ bool purr_widgets_render_preview(const char *ini_path, const char *png_out) {
 }
 
 bool purr_widgets_import_rmskin(const char *rmskin_path) {
+    if (!rmskin_path || !rmskin_path[0]) return false;
     char ud[640], tmp[640]; w_user_dir(ud, sizeof(ud));
     snprintf(tmp, sizeof(tmp), "%s/.rmskin_%ld", ud, (long)getpid());
     g_mkdir_with_parents(tmp, 0755);
     char *av[] = { "unzip", "-o", "-q", (char *)rmskin_path, "-d", tmp, NULL };
     gint rc = -1;
-    g_spawn_sync(NULL, av, NULL, G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
-                 NULL, NULL, NULL, NULL, &rc, NULL);
-    if (rc != 0) return false;
-    char *sub = g_build_filename(tmp, "Skins", NULL);
-    const char *src = g_file_test(sub, G_FILE_TEST_IS_DIR) ? sub : tmp;
-    char *cp[] = { "cp", "-rn", (char *)src, ud, NULL };
-    g_spawn_sync(NULL, cp, NULL, G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
-                 NULL, NULL, NULL, NULL, NULL, NULL);
+    bool ok = g_spawn_sync(NULL, av, NULL, G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
+                           NULL, NULL, NULL, NULL, &rc, NULL) && rc == 0;
+    if (ok) {
+        char *sub = g_build_filename(tmp, "Skins", NULL);
+        const char *src = g_file_test(sub, G_FILE_TEST_IS_DIR) ? sub : tmp;
+        char src_dot[768];
+        snprintf(src_dot, sizeof(src_dot), "%s/.", src);
+        char *cp[] = { "cp", "-rn", src_dot, ud, NULL };
+        gint cprc = -1;
+        ok = g_spawn_sync(NULL, cp, NULL, G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
+                          NULL, NULL, NULL, NULL, &cprc, NULL) && cprc == 0;
+        g_free(sub);
+    }
     char *rm[] = { "rm", "-rf", tmp, NULL };
     g_spawn_sync(NULL, rm, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, NULL, NULL, NULL);
-    g_free(sub);
-    return true;
+    return ok;
 }
 
 void purr_widgets_fetch_comm(GPtrArray *out_items, char *err, size_t err_sz) {
@@ -1720,21 +1789,25 @@ bool purr_widgets_remove(const PurrWidgetRow *row) {
     if (!row || !row->is_user || !row->skin_path[0]) return false;
     char ud[640]; w_user_dir(ud, sizeof(ud));
     size_t ulen = strlen(ud);
-    if (strncmp(row->skin_path, ud, ulen) != 0) return false;
+    if (ulen == 0 || strncmp(row->skin_path, ud, ulen) != 0) return false;
     const char *rel = row->skin_path + ulen;
     if (*rel == '/') rel++;
-    if (!*rel) return false;
+    if (!*rel || strstr(rel, "..") != NULL) return false;
     const char *sl = strchr(rel, '/');
     char target[1024];
     if (sl) {
         size_t dl = (size_t)(sl - rel);
+        if (dl == 0) return false;
         snprintf(target, sizeof(target), "%s/%.*s", ud, (int)dl, rel);
     } else {
         snprintf(target, sizeof(target), "%s/%s", ud, rel);
     }
+    if (strcmp(target, ud) == 0) return false;
     char *av[] = { "rm", "-rf", target, NULL };
     gint rc = -1;
-    return g_spawn_sync(NULL, av, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, NULL, &rc, NULL) && rc == 0;
+    bool ok = g_spawn_sync(NULL, av, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, NULL, &rc, NULL) && rc == 0;
+    if (ok && row->preview_path[0]) unlink(row->preview_path);
+    return ok;
 }
 
 /* ---------------- Local Evolving Taste Engine ---------------- */
