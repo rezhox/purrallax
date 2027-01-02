@@ -131,9 +131,46 @@ typedef struct { const char *name; const char *pattern; } SDL_DialogFileFilter;
 #define SDL_BUTTON_LEFT 1
 
 #define SDLK_BACKSPACE 8
+#define SDLK_TAB       9
 #define SDLK_RETURN    13
 #define SDLK_KP_ENTER  13
+#define SDLK_ESCAPE    27
+#define SDLK_SPACE     32
 #define SDLK_DELETE    127
+#define SDLK_CAPSLOCK  0x40000039
+#define SDLK_F1        0x4000003a
+#define SDLK_F2        0x4000003b
+#define SDLK_F3        0x4000003c
+#define SDLK_F4        0x4000003d
+#define SDLK_F5        0x4000003e
+#define SDLK_F6        0x4000003f
+#define SDLK_F7        0x40000040
+#define SDLK_F8        0x40000041
+#define SDLK_F9        0x40000042
+#define SDLK_F10       0x40000043
+#define SDLK_F11       0x40000044
+#define SDLK_F12       0x40000045
+#define SDLK_INSERT    0x40000049
+#define SDLK_HOME      0x4000004a
+#define SDLK_PAGEUP    0x4000004b
+#define SDLK_END       0x4000004d
+#define SDLK_PAGEDOWN  0x4000004e
+#define SDLK_RIGHT     0x4000004f
+#define SDLK_LEFT      0x40000050
+#define SDLK_DOWN      0x40000051
+#define SDLK_UP        0x40000052
+#define SDLK_LCTRL     0x400000e0
+#define SDLK_LSHIFT    0x400000e1
+#define SDLK_LALT      0x400000e2
+#define SDLK_LGUI      0x400000e3
+#define SDLK_RCTRL     0x400000e4
+#define SDLK_RSHIFT    0x400000e5
+#define SDLK_RALT      0x400000e6
+#define SDLK_RGUI      0x400000e7
+#define SDL_KMOD_CTRL  0x00c0
+#define SDL_KMOD_ALT   0x0300
+#define SDL_KMOD_SHIFT 0x0003
+#define SDL_KMOD_GUI   0x0c00
 
 enum {
     SDL_EVENT_QUIT = 1,
@@ -155,7 +192,7 @@ typedef struct {
     struct { int button; float x, y; } button;
     struct { float y; } wheel;
     struct { char text[64]; } text;
-    struct { int key; } key;
+    struct { int key; int mod; } key;
 } SDL_Event;
 
 bool SDL_Init(int flags);

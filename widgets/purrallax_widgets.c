@@ -9,9 +9,11 @@
 
 #define _GNU_SOURCE
 #include "rainmeter_ini.h"
+#include "conky_cairo_lua.h"
 #include "rm_lua.h"
 
 #include <cairo/cairo.h>
+#include <ctype.h>
 #include <dirent.h>
 #include <gio/gio.h>
 #include <glib.h>
@@ -68,6 +70,8 @@ typedef struct {
     RmSkin skin;
     int loaded;
     int64_t next_update_ms;
+    int64_t fade_start_ms;
+    double fade_alpha;
     // Last computed screen-space box (scaled)
     double box_x, box_y, box_w, box_h;
 } WidgetInst;
@@ -141,6 +145,7 @@ static int g_input_w = -1;
 static int g_input_ms = -1;
 static char g_input_buf[256] = "";
 static int g_kbd_shift = 0;
+static int g_kbd_alt = 0;
 static int g_resize_mode = 0;
 static double g_drag_off_x = 0, g_drag_off_y = 0;
 static double g_resize_start_x = 0, g_resize_start_y = 0;
@@ -165,6 +170,7 @@ static int64_t g_next_trash_ms = 0;
 static int64_t g_next_hwmon_ms = 0;
 static int64_t g_next_folder_ms = 0;
 static int64_t g_next_chameleon_ms = 0;
+static int64_t g_next_top_ms = 0;
 static int64_t g_next_watch_ms = 0;
 static GDBusConnection *g_dbus = NULL;
 static void execute_rm_action(WidgetInst *w, const char *action);
@@ -180,6 +186,10 @@ static void free_skin_lua(RmSkin *sk) {
             rm_lua_destroy((RmLuaCtx *)sk->measures[i].lua_ctx);
             sk->measures[i].lua_ctx = NULL;
         }
+    }
+    if (sk->conky_lua_ctx) {
+        conky_lua_destroy((ConkyLuaCtx *)sk->conky_lua_ctx);
+        sk->conky_lua_ctx = NULL;
     }
 }
 
@@ -274,6 +284,21 @@ static void load_conf(void) {
     FILE *fp = fopen(g_conf_path, "r");
     if (!fp) return;
 
+    /* Snapshot previously loaded widgets so unchanged widgets keep fade_alpha=1.0
+     * while newly added/switched/moved widgets smoothly fade in over 260ms. */
+    typedef struct { char id[64]; char skin_path[RM_MAX_LONG]; int x, y; } PrevWid;
+    PrevWid prev_w[MAX_WIDGETS];
+    int prev_n = 0;
+    for (int i = 0; i < g_num_widgets && prev_n < MAX_WIDGETS; i++) {
+        if (!g_widgets[i].loaded) continue;
+        copy_cstr(prev_w[prev_n].id, sizeof(prev_w[prev_n].id), g_widgets[i].id);
+        copy_cstr(prev_w[prev_n].skin_path, sizeof(prev_w[prev_n].skin_path), g_widgets[i].skin_path);
+        prev_w[prev_n].x = g_widgets[i].x;
+        prev_w[prev_n].y = g_widgets[i].y;
+        prev_n++;
+    }
+    int64_t load_now_ms = mono_ms();
+
     /* Free existing Lua VMs and reset drag state before reloading so adding/removing
      * a 2nd widget never leaks Lua state or leaves g_drag_idx pointing at the wrong slot. */
     for (int i = 0; i < g_num_widgets; i++) free_skin_lua(&g_widgets[i].skin);
@@ -329,6 +354,22 @@ static void load_conf(void) {
 
         if (w->enabled && rm_load_skin(w->skin_path, g_win_w, g_win_h, &w->skin) == 0) {
             w->loaded = 1;
+            int unchanged = 0;
+            for (int pi = 0; pi < prev_n; pi++) {
+                if (strcmp(prev_w[pi].id, w->id) == 0 &&
+                    strcmp(prev_w[pi].skin_path, w->skin_path) == 0 &&
+                    prev_w[pi].x == w->x && prev_w[pi].y == w->y) {
+                    unchanged = 1;
+                    break;
+                }
+            }
+            if (unchanged) {
+                w->fade_start_ms = 0;
+                w->fade_alpha = 1.0;
+            } else {
+                w->fade_start_ms = load_now_ms;
+                w->fade_alpha = 0.0;
+            }
             rm_update_skin(&w->skin, &g_metrics, g_win_w, g_win_h);
             if (w->skin.on_refresh_action[0]) execute_rm_action(w, w->skin.on_refresh_action);
             run_measure_conditions(w);
@@ -1185,6 +1226,89 @@ static void tick_lua_and_timers(int64_t now_ms) {
     }
 }
 
+static int cmp_top_cpu(const void *a, const void *b) {
+    double da = ((const RmTopProc *)a)->cpu_pct, db = ((const RmTopProc *)b)->cpu_pct;
+    return (db > da) - (db < da);
+}
+static int cmp_top_mem(const void *a, const void *b) {
+    double da = ((const RmTopProc *)a)->mem_pct, db = ((const RmTopProc *)b)->mem_pct;
+    return (db > da) - (db < da);
+}
+
+static void sample_top_procs(void) {
+    int need = 0;
+    for (int i = 0; i < g_num_widgets && !need; i++) {
+        if (!g_widgets[i].loaded) continue;
+        for (int j = 0; j < g_widgets[i].skin.num_measures; j++) {
+            if (g_widgets[i].skin.measures[j].kind == RM_M_TOP) { need = 1; break; }
+        }
+        if (g_widgets[i].skin.conky_lua_script[0]) need = 1;
+    }
+    if (!need) return;
+
+    double mem_total_kb = g_metrics.ram_total_bytes > 0 ? g_metrics.ram_total_bytes / 1024.0 : 1.0;
+    long page_kb = sysconf(_SC_PAGESIZE) / 1024;
+    if (page_kb <= 0) page_kb = 4;
+
+    RmTopProc arr[256];
+    int n = 0;
+    DIR *d = opendir("/proc");
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL && n < 256) {
+        if (!isdigit((unsigned char)de->d_name[0])) continue;
+        int pid = atoi(de->d_name);
+        if (pid <= 0) continue;
+        char sp[64];
+        snprintf(sp, sizeof(sp), "/proc/%d/stat", pid);
+        FILE *f = fopen(sp, "r");
+        if (!f) continue;
+        char line[512];
+        if (!fgets(line, sizeof(line), f)) { fclose(f); continue; }
+        fclose(f);
+        char *lp = strchr(line, '('), *rp = strrchr(line, ')');
+        if (!lp || !rp || rp <= lp) continue;
+        RmTopProc *tp = &arr[n];
+        memset(tp, 0, sizeof(*tp));
+        tp->pid = pid;
+        size_t nl = (size_t)(rp - lp - 1);
+        if (nl >= sizeof(tp->name)) nl = sizeof(tp->name) - 1;
+        memcpy(tp->name, lp + 1, nl);
+        tp->name[nl] = '\0';
+        // Parse utime, stime, starttime, rss from fields after ')'
+        unsigned long long ut = 0, st = 0, startt = 0;
+        long rss = 0;
+        char *q = rp + 2;
+        int field = 3;
+        while (*q && field <= 24) {
+            while (*q == ' ') q++;
+            if (field == 14) ut = strtoull(q, NULL, 10);
+            else if (field == 15) st = strtoull(q, NULL, 10);
+            else if (field == 22) startt = strtoull(q, NULL, 10);
+            else if (field == 24) rss = strtol(q, NULL, 10);
+            while (*q && *q != ' ') q++;
+            field++;
+        }
+        double ticks = (double)sysconf(_SC_CLK_TCK);
+        if (ticks <= 0) ticks = 100.0;
+        double age = g_metrics.uptime_sec - ((double)startt / ticks);
+        if (age > 0.5) tp->cpu_pct = (((double)(ut + st) / ticks) / age) * 100.0;
+        tp->mem_pct = (((double)rss * (double)page_kb) / mem_total_kb) * 100.0;
+        if (tp->mem_pct > 100.0) tp->mem_pct = 100.0;
+        n++;
+    }
+    closedir(d);
+
+    qsort(arr, (size_t)n, sizeof(arr[0]), cmp_top_cpu);
+    int k = n < RM_MAX_TOP ? n : RM_MAX_TOP;
+    memcpy(g_metrics.top_cpu, arr, (size_t)k * sizeof(arr[0]));
+    g_metrics.num_top_cpu = k;
+
+    qsort(arr, (size_t)n, sizeof(arr[0]), cmp_top_mem);
+    memcpy(g_metrics.top_mem, arr, (size_t)k * sizeof(arr[0]));
+    g_metrics.num_top_mem = k;
+}
+
 static void tick_metrics(int64_t now_ms) {
     if (now_ms >= g_next_metrics_ms) {
         sample_cpu();
@@ -1224,6 +1348,10 @@ static void tick_metrics(int64_t now_ms) {
     if (now_ms >= g_next_chameleon_ms) {
         sample_chameleon();
         g_next_chameleon_ms = now_ms + 5000;
+    }
+    if (now_ms >= g_next_top_ms) {
+        sample_top_procs();
+        g_next_top_ms = now_ms + 2000;
     }
     sync_audio_collector();
     tick_webparser(now_ms);
@@ -2235,9 +2363,23 @@ static void layout_and_draw_skin(cairo_t *cr, WidgetInst *w, int draw) {
     }
 
     if (draw) {
+        if (sk->conky_lua_script[0] && sk->conky_lua_hook[0]) {
+            if (!sk->conky_lua_ctx) {
+                sk->conky_lua_ctx = conky_lua_create(sk->conky_lua_script, sk->conky_lua_hook);
+            }
+            if (sk->conky_lua_ctx) {
+                cairo_save(cr);
+                conky_lua_draw((ConkyLuaCtx *)sk->conky_lua_ctx, cr, sk->canvas_w, sk->canvas_h, &g_metrics);
+                cairo_restore(cr);
+            }
+        }
         cairo_restore(cr);
     } else {
         if (any_bounds && bmax_x > bmin_x && bmax_y > bmin_y) {
+            if (sk->conky_lua_script[0]) {
+                bmax_x = fmax(bmax_x, bmin_x + sk->canvas_w);
+                bmax_y = fmax(bmax_y, bmin_y + sk->canvas_h);
+            }
             sk->canvas_off_x = -bmin_x;
             sk->canvas_off_y = -bmin_y;
             sk->canvas_w = bmax_x - bmin_x;
@@ -2440,10 +2582,28 @@ static void render_frame(void) {
     cairo_paint(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
 
+    int any_fading = 0;
+    int64_t frame_now_ms = mono_ms();
     if (!g_paused) {
         for (int i = 0; i < g_num_widgets; i++) {
             WidgetInst *w = &g_widgets[i];
             if (!w->loaded) continue;
+
+            // Update smooth fade-in transition (easeOutCubic over 260ms)
+            if (w->fade_start_ms > 0) {
+                double t = (double)(frame_now_ms - w->fade_start_ms) / 260.0;
+                if (t >= 1.0) {
+                    w->fade_start_ms = 0;
+                    w->fade_alpha = 1.0;
+                } else {
+                    if (t < 0.0) t = 0.0;
+                    double u = 1.0 - t;
+                    w->fade_alpha = 1.0 - u * u * u;
+                    any_fading = 1;
+                }
+            } else if (w->fade_alpha <= 0.0) {
+                w->fade_alpha = 1.0;
+            }
 
             // Measure layout first
             layout_and_draw_skin(cr, w, 0);
@@ -2451,7 +2611,7 @@ static void render_frame(void) {
 
             double sc_x = 1.0, sc_y = 1.0;
             widget_scales(w, &sc_x, &sc_y);
-            double alpha = (double)w->opacity_pct / 100.0;
+            double alpha = ((double)w->opacity_pct / 100.0) * w->fade_alpha;
             cairo_save(cr);
             cairo_translate(cr, w->box_x, w->box_y);
             cairo_scale(cr, sc_x, sc_y);
@@ -2471,46 +2631,57 @@ static void render_frame(void) {
             cairo_restore(cr);
 
             if (g_edit_mode) {
-                int is_sel = (g_selected_idx == i || g_drag_idx == i);
-                const double dashes[] = { 5.0, 4.0 };
+                int sel = (g_selected_idx == i);
+                int act = (g_drag_idx == i);
                 cairo_save(cr);
-                cairo_set_dash(cr, dashes, 2, 0.0);
-                cairo_set_line_width(cr, is_sel ? 2.0 : 1.25);
-                if (g_selected_idx == i)
-                    cairo_set_source_rgba(cr, 0.95, 0.38, 0.38, 0.95);
+
+                // 0. Translucent hit-area interior tint (matches Windows Edit Mode 1:1)
+                if (sel)
+                    cairo_set_source_rgba(cr, 0.32, 0.72, 1.0, act ? 0.18 : 0.13);
                 else
-                    cairo_set_source_rgba(cr, 0.56, 0.78, 1.0, (g_drag_idx == i) ? 0.95 : 0.75);
+                    cairo_set_source_rgba(cr, 0.56, 0.78, 1.0, act ? 0.14 : 0.08);
+                round_rect(cr, w->box_x - 3, w->box_y - 3, w->box_w + 6, w->box_h + 6, 10);
+                cairo_fill(cr);
+
+                // 1. Solid coral border when selected for DEL; dashed blue otherwise
+                if (sel) {
+                    cairo_set_dash(cr, NULL, 0, 0);
+                    cairo_set_line_width(cr, 2.0);
+                    cairo_set_source_rgba(cr, 0.98, 0.42, 0.45, 0.96);
+                } else {
+                    const double dashes[] = { 5.0, 4.0 };
+                    cairo_set_dash(cr, dashes, 2, 0.0);
+                    cairo_set_line_width(cr, act ? 2.0 : 1.25);
+                    cairo_set_source_rgba(cr, 0.56, 0.78, 1.0, act ? 0.95 : 0.75);
+                }
                 round_rect(cr, w->box_x - 3, w->box_y - 3, w->box_w + 6, w->box_h + 6, 10);
                 cairo_stroke(cr);
                 cairo_set_dash(cr, NULL, 0, 0);
-                // Small drag label pill (shows W%xH% when stretched)
-                char lbl_buf[180];
+
+                // 2. Unified top label pill: "<Title> · 100%" or "<Title> · 100% · DEL" when selected
+                char lbl_buf[200];
                 const char *base_lbl = w->skin.meta_name[0] ? w->skin.meta_name : w->id;
                 int ix = w->scale_x_pct > 0 ? w->scale_x_pct : w->scale_pct;
                 int iy = w->scale_y_pct > 0 ? w->scale_y_pct : w->scale_pct;
                 if (ix == iy) {
-                    snprintf(lbl_buf, sizeof(lbl_buf), "%s · %d%%", base_lbl, ix);
+                    snprintf(lbl_buf, sizeof(lbl_buf), "%s \xC2\xB7 %d%%%s", base_lbl, ix, sel ? " \xC2\xB7 DEL" : "");
                 } else {
-                    snprintf(lbl_buf, sizeof(lbl_buf), "%s · %d%%×%d%%", base_lbl, ix, iy);
+                    snprintf(lbl_buf, sizeof(lbl_buf), "%s \xC2\xB7 %d%%\xC3\x97%d%%%s", base_lbl, ix, iy, sel ? " \xC2\xB7 DEL" : "");
                 }
-                double pill_w = strlen(lbl_buf) * 6.5 + 14;
-                cairo_set_source_rgba(cr, 0.08, 0.09, 0.12, 0.88);
-                round_rect(cr, w->box_x - 2, w->box_y - 22, pill_w, 18, 5);
-                cairo_fill(cr);
-                cairo_set_source_rgba(cr, 0.92, 0.94, 0.98, 0.95);
                 cairo_select_font_face(cr, "Inter", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
                 cairo_set_font_size(cr, 10.5);
-                cairo_move_to(cr, w->box_x + 5, w->box_y - 9);
+                cairo_text_extents_t te;
+                cairo_text_extents(cr, lbl_buf, &te);
+                double pill_w = fmax(72.0, te.x_advance + 16.0);
+                if (sel)
+                    cairo_set_source_rgba(cr, 0.24, 0.08, 0.10, 0.94);
+                else
+                    cairo_set_source_rgba(cr, 0.08, 0.09, 0.12, 0.90);
+                round_rect(cr, w->box_x - 2, w->box_y - 23, pill_w, 18, 5);
+                cairo_fill(cr);
+                cairo_set_source_rgba(cr, 0.92, 0.94, 0.98, 0.95);
+                cairo_move_to(cr, w->box_x + 6, w->box_y - 10);
                 cairo_show_text(cr, lbl_buf);
-                if (g_selected_idx == i) {
-                    double dxp = w->box_x - 2 + pill_w + 6;
-                    cairo_set_source_rgba(cr, 0.82, 0.24, 0.24, 0.92);
-                    round_rect(cr, dxp, w->box_y - 22, 32, 18, 5);
-                    cairo_fill(cr);
-                    cairo_set_source_rgba(cr, 1.0, 0.94, 0.94, 0.98);
-                    cairo_move_to(cr, dxp + 6, w->box_y - 9);
-                    cairo_show_text(cr, "DEL");
-                }
 
                 // Right-edge width stretch grip (6x20)
                 double rx = w->box_x + w->box_w + 0;
@@ -2619,7 +2790,7 @@ static void render_frame(void) {
     wl_surface_attach(g_surf, sb->buf, 0, 0);
     wl_surface_damage_buffer(g_surf, 0, 0, g_win_w, g_win_h);
     wl_surface_commit(g_surf);
-    g_dirty = 0;
+    g_dirty = any_fading ? 1 : 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -2824,9 +2995,11 @@ static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, 
         }
         double nx = g_ptr_x - g_drag_off_x;
         double ny = g_ptr_y - g_drag_off_y;
-        // Snap to 16px grid
-        nx = round(nx / SNAP_GRID) * SNAP_GRID;
-        ny = round(ny / SNAP_GRID) * SNAP_GRID;
+        // Snap to 16px grid unless Alt is held (matches Windows Edit Mode 1:1)
+        if (!g_kbd_alt) {
+            nx = round(nx / SNAP_GRID) * SNAP_GRID;
+            ny = round(ny / SNAP_GRID) * SNAP_GRID;
+        }
         set_anchor_pos_from_topleft(w, nx, ny);
         g_dirty = 1;
         g_input_dirty = 1;
@@ -3136,6 +3309,10 @@ static void kbd_key(void *d, struct wl_keyboard *k, uint32_t s, uint32_t t, uint
         g_kbd_shift = (state == WL_KEYBOARD_KEY_STATE_PRESSED);
         return;
     }
+    if (key == KEY_LEFTALT || key == KEY_RIGHTALT) {
+        g_kbd_alt = (state == WL_KEYBOARD_KEY_STATE_PRESSED);
+        return;
+    }
     if (state != WL_KEYBOARD_KEY_STATE_PRESSED) return;
     if (g_input_active) {
         if (key == KEY_ESC) {
@@ -3413,6 +3590,16 @@ static int render_skin_preview(const char *ini_path, const char *out_path) {
     sm.audio_rms = 0.62;
     for (int b = 0; b < RM_MAX_AUDIO_BANDS; b++)
         sm.audio_bands[b] = 0.2 + 0.55 * fabs(sin((double)b * 0.28));
+    sm.num_top_cpu = 3;
+    copy_cstr(sm.top_cpu[0].name, sizeof(sm.top_cpu[0].name), "firefox");
+    sm.top_cpu[0].pid = 1842; sm.top_cpu[0].cpu_pct = 18.4; sm.top_cpu[0].mem_pct = 9.2;
+    copy_cstr(sm.top_cpu[1].name, sizeof(sm.top_cpu[1].name), "gnome-shell");
+    sm.top_cpu[1].pid = 1104; sm.top_cpu[1].cpu_pct = 9.7; sm.top_cpu[1].mem_pct = 4.1;
+    copy_cstr(sm.top_cpu[2].name, sizeof(sm.top_cpu[2].name), "purrallax");
+    sm.top_cpu[2].pid = 2409; sm.top_cpu[2].cpu_pct = 2.1; sm.top_cpu[2].mem_pct = 0.6;
+    sm.num_top_mem = 3;
+    memcpy(sm.top_mem, sm.top_cpu, sizeof(sm.top_cpu));
+    g_metrics = sm;
 
     WidgetInst w;
     memset(&w, 0, sizeof(w));
@@ -3454,6 +3641,10 @@ static int render_skin_preview(const char *ini_path, const char *out_path) {
     cairo_surface_destroy(meas);
 
     double pad = 16.0;
+    if (w.skin.conky_lua_script[0]) {
+        if (g_bbox_max_x - g_bbox_min_x < w.skin.canvas_w) g_bbox_max_x = g_bbox_min_x + w.skin.canvas_w;
+        if (g_bbox_max_y - g_bbox_min_y < w.skin.canvas_h) g_bbox_max_y = g_bbox_min_y + w.skin.canvas_h;
+    }
     double raw_w = fmax(64.0, (g_bbox_max_x - g_bbox_min_x) + pad * 2.0);
     double raw_h = fmax(32.0, (g_bbox_max_y - g_bbox_min_y) + pad * 2.0);
     double ox = pad;
@@ -3583,6 +3774,14 @@ int main(int argc, char **argv) {
         int wait_ms = 250;
         if (g_paused) wait_ms = 1000;
         else if (g_drag_idx >= 0) wait_ms = 16;
+        else {
+            for (int fi = 0; fi < g_num_widgets; fi++) {
+                if (g_widgets[fi].loaded && g_widgets[fi].fade_start_ms > 0) {
+                    wait_ms = 16;
+                    break;
+                }
+            }
+        }
 
         struct pollfd pfds[2];
         int nfds = 1;

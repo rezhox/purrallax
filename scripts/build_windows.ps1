@@ -60,7 +60,7 @@ $luaSrcs = (Get-ChildItem "widgets\lua\*.c" | Sort-Object Name | ForEach-Object 
 $rmLib = Join-Path $outDir "purr_rm.lib"
 $rmBuildDir = Join-Path $root "dist\rm_obj"
 New-Item -ItemType Directory -Force -Path $rmBuildDir | Out-Null
-$rmCompileCmd = "cl /nologo /O2 /std:c11 /W2 /utf-8 /c /I`"widgets`" /Fo:`"$rmBuildDir\\`" `"widgets\rainmeter_ini.c`" `"widgets\rm_lua.c`" $luaSrcs"
+$rmCompileCmd = "cl /nologo /O2 /std:c11 /W2 /utf-8 /c /I`"widgets`" /Fo:`"$rmBuildDir\\`" `"widgets\rainmeter_ini.c`" `"widgets\conky_ini.c`" `"widgets\rm_lua.c`" $luaSrcs"
 $rmLibCmd = "lib /nologo /OUT:`"$rmLib`" `"$rmBuildDir\*.obj`""
 
 # 4) Headless Win32/D3D11/MF host

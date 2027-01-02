@@ -192,4 +192,45 @@ void purr_taste_rank_discover(GPtrArray *items, int source);
 bool purr_taste_top_query(char *out, size_t sz);
 int  purr_taste_total_events(void);
 
+/* Wallpaper + Widget Presets (one-click save/load/cycle + global keybinds) */
+#define PURR_MAX_PRESET_WIDGETS 8
+typedef struct {
+    char wid[160];
+    int x, y;
+    char anchor[32];
+    int opacity_pct;
+    int scale_x_pct;
+    int scale_y_pct;
+    char skin_path[1024];
+    char preview_path[640];
+} PurrMiniWidget;
+
+typedef struct {
+    char id[96];
+    char name[96];
+    char media[1024];
+    char depth[1024];
+    char kind[32];
+    char fit[32];
+    char arrangement[32];
+    char display_connector[64];
+    char thumb[640];
+    char widgets_file[640];
+    int widget_count;
+    PurrMiniWidget widgets[PURR_MAX_PRESET_WIDGETS];
+    int num_widgets;
+    bool is_active;
+} PurrPreset;
+
+void purr_presets_load(GPtrArray *out_presets);
+bool purr_presets_save_current(const PurrConfig *cfg, GPtrArray *w_rows, const char *name, char *err, size_t err_sz);
+bool purr_presets_apply(PurrConfig *cfg, GPtrArray *w_rows, const PurrPreset *p, char *err, size_t err_sz);
+bool purr_presets_delete(const char *id);
+bool purr_presets_cycle(PurrConfig *cfg, GPtrArray *w_rows, int dir, char *out_name, size_t out_sz);
+void purr_presets_load_keys(char *prev_out, size_t psz, char *next_out, size_t nsz);
+void purr_presets_save_keys(const char *prev_bind, const char *next_bind);
+bool purr_presets_global_keys_registered(void);
+bool purr_presets_bind_global_keys(const char *prev_bind, const char *next_bind, char *msg, size_t msg_sz);
+uint64_t purr_presets_mtime(void);
+
 #endif /* PURR_CLAY_SYS_H */

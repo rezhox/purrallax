@@ -69,8 +69,17 @@ typedef enum {
     RM_M_CHAMELEON,  // Chameleon / WallpaperColor -> active wallpaper dominant RGB
     RM_M_ACTIONTIMER,// ActionTimer -> scheduled bang queue
     RM_M_SCRIPT,     // Measure=Script -> sandboxed Lua 5.4.7 SKIN: API
+    RM_M_TOP,        // Conky ${top} / ${top_mem} process list
     RM_M_UNSUPPORTED // Unknown Windows-only DLL plugin
 } RmMeasureKind;
+
+#define RM_MAX_TOP 10
+typedef struct {
+    char name[32];
+    int pid;
+    double cpu_pct;
+    double mem_pct;
+} RmTopProc;
 
 typedef struct {
     char from[96];
@@ -149,6 +158,11 @@ typedef struct {
     int is_input_text;
     char input_default[128];
     char input_command[RM_MAX_STR];
+
+    // Conky ${top} / ${top_mem} selector
+    int top_by_mem;
+    int top_index; // 1-based
+    int top_field; // 0=name, 1=cpu, 2=mem, 3=pid
 
     RmSub subs[RM_MAX_SUBS];
     int num_subs;
@@ -344,6 +358,11 @@ typedef struct {
     double canvas_h;
     double canvas_off_x;
     double canvas_off_y;
+
+    // Optional Conky Cairo Lua draw hook (sandboxed Lua 5.4.7)
+    char conky_lua_script[RM_MAX_LONG];
+    char conky_lua_hook[64];
+    void *conky_lua_ctx;
 } RmSkin;
 
 typedef struct {
@@ -399,6 +418,12 @@ typedef struct {
     // Chameleon dominant wallpaper color (0..255)
     int wall_r, wall_g, wall_b;
     int has_wall_color;
+
+    // Top processes (Conky ${top} / ${top_mem})
+    RmTopProc top_cpu[RM_MAX_TOP];
+    int num_top_cpu;
+    RmTopProc top_mem[RM_MAX_TOP];
+    int num_top_mem;
 } RmMetrics;
 
 int rm_parse_color(const char *s, RmColor *out);

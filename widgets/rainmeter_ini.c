@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define _GNU_SOURCE
 #include "rainmeter_ini.h"
+#include "conky_ini.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -1185,6 +1186,8 @@ static void apply_meter_kv(RmSkin *skin, RmMeter *mt, const char *key, const cha
 
 int rm_load_skin(const char *ini_path, int screen_w, int screen_h, RmSkin *out) {
     if (!ini_path || !out) return -1;
+    if (conky_is_conky_file(ini_path))
+        return conky_load_skin(ini_path, screen_w, screen_h, out);
     struct stat st;
     if (rm_stat_utf8(ini_path, &st) != 0) return -1;
 
@@ -1617,6 +1620,30 @@ void rm_update_skin(RmSkin *skin, const RmMetrics *metrics, int screen_w, int sc
                     m->num_val = (double)((metrics->wall_r << 16) | (metrics->wall_g << 8) | metrics->wall_b);
                 } else {
                     copy_str(m->text_val, sizeof(m->text_val), "122,184,255");
+                }
+                break;
+            }
+            case RM_M_TOP: {
+                const RmTopProc *list = m->top_by_mem ? metrics->top_mem : metrics->top_cpu;
+                int cnt = m->top_by_mem ? metrics->num_top_mem : metrics->num_top_cpu;
+                int idx = m->top_index - 1;
+                if (idx >= 0 && idx < cnt) {
+                    const RmTopProc *tp = &list[idx];
+                    if (m->top_field == 1) {
+                        m->num_val = tp->cpu_pct;
+                        snprintf(m->text_val, sizeof(m->text_val), "%.1f", tp->cpu_pct);
+                    } else if (m->top_field == 2) {
+                        m->num_val = tp->mem_pct;
+                        snprintf(m->text_val, sizeof(m->text_val), "%.1f", tp->mem_pct);
+                    } else if (m->top_field == 3) {
+                        m->num_val = (double)tp->pid;
+                        snprintf(m->text_val, sizeof(m->text_val), "%d", tp->pid);
+                    } else {
+                        copy_str(m->text_val, sizeof(m->text_val), tp->name);
+                    }
+                } else {
+                    copy_str(m->text_val, sizeof(m->text_val), "—");
+                    m->num_val = 0.0;
                 }
                 break;
             }

@@ -921,12 +921,51 @@ static LRESULT CALLBACK clay_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         }
         return 0;
     case WM_KEYDOWN:
-        if (win && (wp == VK_BACK || wp == VK_RETURN || wp == VK_DELETE)) {
-            SDL_Event ev = {}; ev.type = SDL_EVENT_KEY_DOWN;
-            ev.key.key = (wp == VK_BACK) ? SDLK_BACKSPACE : ((wp == VK_DELETE) ? SDLK_DELETE : SDLK_RETURN);
-            push_ev(win, ev);
+    case WM_SYSKEYDOWN:
+        if (win) {
+            int mod = 0;
+            if (GetKeyState(VK_CONTROL) & 0x8000) mod |= SDL_KMOD_CTRL;
+            if (GetKeyState(VK_MENU) & 0x8000)    mod |= SDL_KMOD_ALT;
+            if (GetKeyState(VK_SHIFT) & 0x8000)   mod |= SDL_KMOD_SHIFT;
+            if ((GetKeyState(VK_LWIN) & 0x8000) || (GetKeyState(VK_RWIN) & 0x8000)) mod |= SDL_KMOD_GUI;
+            int k = 0;
+            if (wp == VK_BACK) k = SDLK_BACKSPACE;
+            else if (wp == VK_RETURN) k = SDLK_RETURN;
+            else if (wp == VK_DELETE) k = SDLK_DELETE;
+            else if (wp == VK_ESCAPE) k = SDLK_ESCAPE;
+            else if (wp == VK_TAB) k = SDLK_TAB;
+            else if (wp == VK_SPACE) k = SDLK_SPACE;
+            else if (wp == VK_LEFT) k = SDLK_LEFT;
+            else if (wp == VK_RIGHT) k = SDLK_RIGHT;
+            else if (wp == VK_UP) k = SDLK_UP;
+            else if (wp == VK_DOWN) k = SDLK_DOWN;
+            else if (wp == VK_PRIOR) k = SDLK_PAGEUP;
+            else if (wp == VK_NEXT) k = SDLK_PAGEDOWN;
+            else if (wp == VK_HOME) k = SDLK_HOME;
+            else if (wp == VK_END) k = SDLK_END;
+            else if (wp == VK_INSERT) k = SDLK_INSERT;
+            else if (wp >= VK_F1 && wp <= VK_F12) k = SDLK_F1 + (int)(wp - VK_F1);
+            else if (wp == VK_OEM_4) k = '[';
+            else if (wp == VK_OEM_6) k = ']';
+            else if (wp == VK_OEM_COMMA) k = ',';
+            else if (wp == VK_OEM_PERIOD) k = '.';
+            else if (wp == VK_OEM_2) k = '/';
+            else if (wp == VK_OEM_5) k = '\\';
+            else if (wp == VK_OEM_MINUS) k = '-';
+            else if (wp == VK_OEM_PLUS) k = '=';
+            else if (wp == VK_OEM_1) k = ';';
+            else if (wp == VK_OEM_7) k = '\'';
+            else if (wp == VK_OEM_3) k = '`';
+            else if (wp >= 'A' && wp <= 'Z') k = (int)(wp - 'A' + 'a');
+            else if (wp >= '0' && wp <= '9') k = (int)wp;
+            if (k) {
+                SDL_Event ev = {}; ev.type = SDL_EVENT_KEY_DOWN;
+                ev.key.key = k;
+                ev.key.mod = mod;
+                push_ev(win, ev);
+            }
         }
-        return 0;
+        return (msg == WM_SYSKEYDOWN) ? DefWindowProcW(hwnd, msg, wp, lp) : 0;
     case WM_CHAR:
         if (win && wp >= 32 && wp < 0x10000) {
             wchar_t ch = (wchar_t)wp;

@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -586,13 +587,32 @@ void purr_apply_multi_static_bg(PurrConfig *cfg) {
         const PurrDisplayAssign *a = (const PurrDisplayAssign *)g_hash_table_lookup(cfg->display_assignments, ds[i].connector);
         if (a && a->bg[0]) fit_blit_rgb(cv, cw, ch, a->bg, ds[i].x - minx, ds[i].y - miny, ds[i].w, ds[i].h);
     }
-    char cwd[512], out[640];
+    char cwd[512], out[640], sig_path[660];
     purr_sys_get_paths(NULL, 0, cwd, sizeof(cwd), NULL, 0);
     snprintf(out, sizeof(out), "%s/active_pack/multi_static.png", cwd);
+    snprintf(sig_path, sizeof(sig_path), "%s/active_pack/multi_static.sig", cwd);
+    char sig[2048];
+    sig[0] = '\0';
+    for (int i = 0; i < n; i++) {
+        const PurrDisplayAssign *a = (const PurrDisplayAssign *)g_hash_table_lookup(cfg->display_assignments, ds[i].connector);
+        char line[320];
+        snprintf(line, sizeof(line), "%s:%dx%d+%d+%d=%s\n", ds[i].connector, ds[i].w, ds[i].h, ds[i].x, ds[i].y,
+                 (a && a->bg[0]) ? a->bg : "");
+        g_strlcat(sig, line, sizeof(sig));
+    }
+    if (g_file_test(out, G_FILE_TEST_IS_REGULAR)) {
+        gchar *old_sig = NULL; gsize old_len = 0;
+        if (g_file_get_contents(sig_path, &old_sig, &old_len, NULL)) {
+            bool same = (old_sig && strcmp(old_sig, sig) == 0);
+            g_free(old_sig);
+            if (same) { free(cv); return; }
+        }
+    }
     char *dir = g_path_get_dirname(out); g_mkdir_with_parents(dir, 0755); g_free(dir);
     bool ok = (stbi_write_png(out, cw, ch, 3, cv, cw * 3) != 0);
     free(cv);
     if (!ok) return;
+    g_file_set_contents(sig_path, sig, -1, NULL);
     save_orig_bg(cfg);
     GFile *gf = g_file_new_for_path(out);
     char *uri = g_file_get_uri(gf);
@@ -712,10 +732,12 @@ void purr_push_bars_ipc(const PurrConfig *cfg) {
         purr_cfg_write_bars_conf(cfg);
 }
 
-static bool ensure_daemon(const char *conn, char *err, size_t err_sz) {
+static bool ensure_daemon(const char *conn, char *err, size_t err_sz, bool *out_fresh) {
+    if (out_fresh) *out_fresh = false;
     char sp[256], resp[256];
     sock_path_for(conn, sp, sizeof(sp));
     if (purr_ipc_send(sp, "status", resp, sizeof(resp))) return true;
+    if (out_fresh) *out_fresh = true;
     char cwd[512], bdir[512], dbin[640], rbin[640];
     purr_sys_get_paths(NULL, 0, cwd, sizeof(cwd), bdir, sizeof(bdir));
     snprintf(dbin, sizeof(dbin), "%s/purrallaxd", bdir);
@@ -848,8 +870,8 @@ static void file_slug(const char *src, char *out, size_t sz) {
     g_free(hex); g_free(bn);
 }
 
-bool purr_apply_item(PurrConfig *cfg, const char *media_path, const char *depth_path,
-                     const char *kind, const char *target_conn, char *err, size_t err_sz) {
+static bool purr_apply_item_ex(PurrConfig *cfg, const char *media_path, const char *depth_path,
+                               const char *kind, const char *target_conn, bool skip_bg, char *err, size_t err_sz) {
     purr_cfg_write_display_conf(cfg);
     if (!media_path || !g_file_test(media_path, G_FILE_TEST_IS_REGULAR)) {
         if (err && err_sz) scopy(err, err_sz, "Wallpaper file not found");
@@ -875,7 +897,8 @@ bool purr_apply_item(PurrConfig *cfg, const char *media_path, const char *depth_
         }
         g_hash_table_remove_all(cfg->display_assignments);
     }
-    if (!ensure_daemon(conn && conn[0] ? conn : NULL, err, err_sz)) return false;
+    bool fresh_daemon = false;
+    if (!ensure_daemon(conn && conn[0] ? conn : NULL, err, err_sz, &fresh_daemon)) return false;
 
     char sp[256], cwd[512], pack[640], slug[160], rel[300], dst[768], ppm_rel[300] = "", bg_png[768] = "";
     sock_path_for(conn && conn[0] ? conn : NULL, sp, sizeof(sp));
@@ -886,29 +909,50 @@ bool purr_apply_item(PurrConfig *cfg, const char *media_path, const char *depth_
 
     if (strcmp(kind, "video") == 0) {
         int max_h = cfg->downscale_1080p ? purr_max_monitor_height() : 0, vh = 0;
-        bool trans = (max_h > 0 && probe_h(media_path, &vh) && vh > max_h + 16);
-        if (trans) {
-            snprintf(rel, sizeof(rel), "active_pack/%s_%dp_v3.mp4", slug, max_h);
-            snprintf(dst, sizeof(dst), "%s/%s", cwd, rel);
-            if (!g_file_test(dst, G_FILE_TEST_IS_REGULAR)) {
-                char tmp[800], vf[64];
-                snprintf(tmp, sizeof(tmp), "%s.tmp.mp4", dst);
-                snprintf(vf, sizeof(vf), "scale=-2:%d", max_h);
-                char *av[] = { "ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", (char *)media_path,
-                               "-vf", vf, "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
-                               "-pix_fmt", "yuv420p", "-an", tmp, NULL };
-                gint rc = -1;
-                if (g_spawn_sync(NULL, av, NULL, G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL,
-                                 NULL, NULL, NULL, NULL, &rc, NULL) && rc == 0)
-                    rename(tmp, dst);
-                else { unlink(tmp); trans = false; }
+        bool trans = false;
+        char cached_rel[300] = "", cached_dst[768] = "";
+        if (max_h > 0) {
+            snprintf(cached_rel, sizeof(cached_rel), "active_pack/%s_%dp_v3.mp4", slug, max_h);
+            snprintf(cached_dst, sizeof(cached_dst), "%s/%s", cwd, cached_rel);
+            if (g_file_test(cached_dst, G_FILE_TEST_IS_REGULAR)) {
+                scopy(rel, sizeof(rel), cached_rel);
+                scopy(dst, sizeof(dst), cached_dst);
+                trans = true;
             }
         }
         if (!trans) {
             const char *dot = strrchr(media_path, '.');
-            snprintf(rel, sizeof(rel), "active_pack/%s%s", slug, dot ? dot : ".mp4");
-            snprintf(dst, sizeof(dst), "%s/%s", cwd, rel);
-            if (!g_file_test(dst, G_FILE_TEST_IS_REGULAR)) { unlink(dst); (void)symlink(media_path, dst); }
+            char sym_rel[300], sym_dst[768];
+            snprintf(sym_rel, sizeof(sym_rel), "active_pack/%s%s", slug, dot ? dot : ".mp4");
+            snprintf(sym_dst, sizeof(sym_dst), "%s/%s", cwd, sym_rel);
+            if (g_file_test(sym_dst, G_FILE_TEST_IS_REGULAR)) {
+                /* Already cached without transcoding — skip ffprobe completely! */
+                scopy(rel, sizeof(rel), sym_rel);
+                scopy(dst, sizeof(dst), sym_dst);
+            } else {
+                bool need_trans = (max_h > 0 && probe_h(media_path, &vh) && vh > max_h + 16);
+                if (need_trans) {
+                    scopy(rel, sizeof(rel), cached_rel);
+                    scopy(dst, sizeof(dst), cached_dst);
+                    char tmp[800], vf[64];
+                    snprintf(tmp, sizeof(tmp), "%s.tmp.mp4", dst);
+                    snprintf(vf, sizeof(vf), "scale=-2:%d", max_h);
+                    char *av[] = { "ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", (char *)media_path,
+                                   "-vf", vf, "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+                                   "-pix_fmt", "yuv420p", "-an", tmp, NULL };
+                    gint rc = -1;
+                    if (g_spawn_sync(NULL, av, NULL, G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL,
+                                     NULL, NULL, NULL, NULL, &rc, NULL) && rc == 0)
+                        rename(tmp, dst);
+                    else { unlink(tmp); need_trans = false; }
+                }
+                if (!need_trans) {
+                    scopy(rel, sizeof(rel), sym_rel);
+                    scopy(dst, sizeof(dst), sym_dst);
+                    unlink(dst);
+                    (void)symlink(media_path, dst);
+                }
+            }
         }
         snprintf(ppm_rel, sizeof(ppm_rel), "active_pack/%s_poster_f0.ppm", slug);
         char p_ppm[768]; snprintf(p_ppm, sizeof(p_ppm), "%s/%s", cwd, ppm_rel);
@@ -939,19 +983,20 @@ bool purr_apply_item(PurrConfig *cfg, const char *media_path, const char *depth_
         }
     }
 
-    purr_ipc_send(sp, "resume", NULL, 0);
     char b[128], fit_lo[32]; scopy(fit_lo, sizeof(fit_lo), cfg->fit);
     for (char *q = fit_lo; *q; q++) *q = (char)tolower((unsigned char)*q);
-    snprintf(b, sizeof(b), "config depth %d", cfg->depth); purr_ipc_send(sp, b, NULL, 0);
-    snprintf(b, sizeof(b), "config speed %d", cfg->speed); purr_ipc_send(sp, b, NULL, 0);
     snprintf(b, sizeof(b), "config fit %s", fit_lo); purr_ipc_send(sp, b, NULL, 0);
-    snprintf(b, sizeof(b), "config fps %s", g_ascii_strcasecmp(cfg->fps_cap, "Auto") == 0 ? "0" : cfg->fps_cap); purr_ipc_send(sp, b, NULL, 0);
-    snprintf(b, sizeof(b), "policy fullscreen %s", cfg->pause_fullscreen ? "on" : "off"); purr_ipc_send(sp, b, NULL, 0);
-    snprintf(b, sizeof(b), "policy occluded %s", cfg->pause_covered ? "on" : "off"); purr_ipc_send(sp, b, NULL, 0);
-    snprintf(b, sizeof(b), "policy battery %s", cfg->pause_battery ? "on" : "off"); purr_ipc_send(sp, b, NULL, 0);
-    snprintf(b, sizeof(b), "policy locked %s", cfg->pause_locked ? "on" : "off"); purr_ipc_send(sp, b, NULL, 0);
-    snprintf(b, sizeof(b), "config translucent_bars %d", cfg->translucent_bars ? 1 : 0); purr_ipc_send(sp, b, NULL, 0);
-    snprintf(b, sizeof(b), "config dynamic_blur %d", (cfg->translucent_bars && cfg->dynamic_blur) ? 1 : 0); purr_ipc_send(sp, b, NULL, 0);
+    if (fresh_daemon) {
+        snprintf(b, sizeof(b), "config depth %d", cfg->depth); purr_ipc_send(sp, b, NULL, 0);
+        snprintf(b, sizeof(b), "config speed %d", cfg->speed); purr_ipc_send(sp, b, NULL, 0);
+        snprintf(b, sizeof(b), "config fps %s", g_ascii_strcasecmp(cfg->fps_cap, "Auto") == 0 ? "0" : cfg->fps_cap); purr_ipc_send(sp, b, NULL, 0);
+        snprintf(b, sizeof(b), "policy fullscreen %s", cfg->pause_fullscreen ? "on" : "off"); purr_ipc_send(sp, b, NULL, 0);
+        snprintf(b, sizeof(b), "policy occluded %s", cfg->pause_covered ? "on" : "off"); purr_ipc_send(sp, b, NULL, 0);
+        snprintf(b, sizeof(b), "policy battery %s", cfg->pause_battery ? "on" : "off"); purr_ipc_send(sp, b, NULL, 0);
+        snprintf(b, sizeof(b), "policy locked %s", cfg->pause_locked ? "on" : "off"); purr_ipc_send(sp, b, NULL, 0);
+        snprintf(b, sizeof(b), "config translucent_bars %d", cfg->translucent_bars ? 1 : 0); purr_ipc_send(sp, b, NULL, 0);
+        snprintf(b, sizeof(b), "config dynamic_blur %d", (cfg->translucent_bars && cfg->dynamic_blur) ? 1 : 0); purr_ipc_send(sp, b, NULL, 0);
+    }
 
     char cmd[1024], resp[2048] = "";
     if (strcmp(kind, "video") == 0) snprintf(cmd, sizeof(cmd), "set video %s %s", rel, ppm_rel);
@@ -960,6 +1005,7 @@ bool purr_apply_item(PurrConfig *cfg, const char *media_path, const char *depth_
         if (err && err_sz) scopy(err, err_sz, resp[0] ? resp : "Apply failed");
         return false;
     }
+    purr_ipc_send(sp, "resume", NULL, 0);
 
     scopy(cfg->last_media, sizeof(cfg->last_media), media_path);
     scopy(cfg->last_depth, sizeof(cfg->last_depth), depth_path ? depth_path : "");
@@ -972,29 +1018,41 @@ bool purr_apply_item(PurrConfig *cfg, const char *media_path, const char *depth_
         scopy(a->bg, sizeof(a->bg), bg_png);
         g_hash_table_insert(cfg->display_assignments, g_strdup(conn), a);
         purr_cfg_save(cfg);
-        purr_apply_multi_static_bg(cfg);
+        if (!skip_bg) purr_apply_multi_static_bg(cfg);
     } else {
         purr_cfg_save(cfg);
-        if (bg_png[0]) set_gnome_bg_file(cfg, bg_png);
+        if (!skip_bg && bg_png[0]) set_gnome_bg_file(cfg, bg_png);
     }
     return true;
 }
 
-void purr_run_restore(PurrConfig *cfg) {
+bool purr_apply_item(PurrConfig *cfg, const char *media_path, const char *depth_path,
+                     const char *kind, const char *target_conn, char *err, size_t err_sz) {
+    return purr_apply_item_ex(cfg, media_path, depth_path, kind, target_conn, false, err, err_sz);
+}
+
+static void purr_apply_displays_only(PurrConfig *cfg) {
     if (g_hash_table_size(cfg->display_assignments) > 0 && !purr_is_kde_session() && !purr_is_x11_session()) {
         PurrDisplay ds[PURR_MAX_DISPLAYS];
         int nd = purr_displays_list(ds, PURR_MAX_DISPLAYS);
         for (int i = 0; i < nd; i++) {
             const PurrDisplayAssign *a = (const PurrDisplayAssign *)g_hash_table_lookup(cfg->display_assignments, ds[i].connector);
             if (!a || !a->media[0] || !g_file_test(a->media, G_FILE_TEST_IS_REGULAR)) continue;
-            const char *k = a->kind[0] ? a->kind : (purr_is_video_ext(a->media) ? "video" : "static");
-            (void)purr_apply_item(cfg, a->media, a->depth, k, ds[i].connector, NULL, 0);
+            char m[1024], d[1024], k[32];
+            scopy(m, sizeof(m), a->media);
+            scopy(d, sizeof(d), a->depth);
+            scopy(k, sizeof(k), a->kind[0] ? a->kind : (purr_is_video_ext(a->media) ? "video" : "static"));
+            (void)purr_apply_item_ex(cfg, m, d, k, ds[i].connector, true, NULL, 0);
         }
         purr_apply_multi_static_bg(cfg);
     } else if (cfg->last_media[0] && g_file_test(cfg->last_media, G_FILE_TEST_IS_REGULAR)) {
         const char *k = cfg->last_kind[0] ? cfg->last_kind : (purr_is_video_ext(cfg->last_media) ? "video" : "static");
-        (void)purr_apply_item(cfg, cfg->last_media, cfg->last_depth, k, NULL, NULL, 0);
+        (void)purr_apply_item_ex(cfg, cfg->last_media, cfg->last_depth, k, NULL, false, NULL, 0);
     }
+}
+
+void purr_run_restore(PurrConfig *cfg) {
+    purr_apply_displays_only(cfg);
     purr_restore_widgets();
     purr_spawn_tray();
 }
@@ -1531,7 +1589,7 @@ static bool ini_has_any_meter(const char *path) {
 static void add_skin_row(GPtrArray *out, GHashTable *saved, const char *full,
                          const char *pbn, const char *group_name, bool is_user,
                          const char *title_override, const char *author_override) {
-    char *bn = g_path_get_basename(full), *dot = strrchr(bn, '.'); if (dot) *dot = '\0';
+    char *bn = g_path_get_basename(full), *dot = strrchr(bn, '.'); if (dot && dot > bn) *dot = '\0';
     char raw[256], wid[160]; snprintf(raw, sizeof(raw), "%s_%s", pbn, bn);
     size_t j = 0; for (size_t i = 0; raw[i] && j + 1 < sizeof(wid); i++) wid[j++] = isalnum((unsigned char)raw[i]) ? (char)tolower(raw[i]) : '_';
     wid[j] = '\0';
@@ -1590,6 +1648,21 @@ static bool try_add_rmskin_manager(GPtrArray *out, GHashTable *saved, const char
     return true;
 }
 
+static bool is_conky_widget_file(const char *path, const char *name) {
+    if (g_str_has_suffix(name, ".conkyrc") || g_str_has_suffix(name, ".conky") ||
+        g_ascii_strcasecmp(name, "conkyrc") == 0 || g_ascii_strcasecmp(name, ".conkyrc") == 0)
+        return true;
+    if (!g_str_has_suffix(name, ".conf")) return false;
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    char head[4096];
+    size_t n = fread(head, 1, sizeof(head) - 1, f);
+    fclose(f);
+    head[n] = '\0';
+    return (strcasestr(head, "conky.config") != NULL || strcasestr(head, "conky.text") != NULL ||
+            strstr(head, "\nTEXT\n") != NULL || strstr(head, "\nTEXT\r\n") != NULL);
+}
+
 static void scan_skins(GPtrArray *out, GHashTable *saved, const char *dir, bool is_user, int depth) {
     if (depth > 5 || !g_file_test(dir, G_FILE_TEST_IS_DIR)) return;
     /* Exact Rainmeter UX: when a pack folder provides RMSKIN.ini with Load=<manager.ini>,
@@ -1598,13 +1671,19 @@ static void scan_skins(GPtrArray *out, GHashTable *saved, const char *dir, bool 
     DIR *d = opendir(dir); if (!d) return;
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
-        if (de->d_name[0] == '.') continue;
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
         char *full = g_build_filename(dir, de->d_name, NULL);
         if (g_file_test(full, G_FILE_TEST_IS_DIR)) {
-            if (g_ascii_strcasecmp(de->d_name, "@Resources") != 0 &&
+            if (de->d_name[0] != '.' &&
+                g_ascii_strcasecmp(de->d_name, "@Resources") != 0 &&
                 g_ascii_strcasecmp(de->d_name, "Addons") != 0)
                 scan_skins(out, saved, full, is_user, depth + 1);
-        } else if ((g_str_has_suffix(de->d_name, ".ini") || g_str_has_suffix(de->d_name, ".INI")) &&
+        } else if (is_conky_widget_file(full, de->d_name)) {
+            char *par = g_path_get_dirname(full), *pbn = g_path_get_basename(par);
+            add_skin_row(out, saved, full, pbn, "Conky", is_user, NULL, "Conky");
+            g_free(par); g_free(pbn);
+        } else if (de->d_name[0] != '.' &&
+                   (g_str_has_suffix(de->d_name, ".ini") || g_str_has_suffix(de->d_name, ".INI")) &&
                    g_ascii_strcasecmp(de->d_name, "RMSKIN.ini") != 0 &&
                    g_ascii_strcasecmp(de->d_name, "variables.ini") != 0 &&
                    ini_has_any_meter(full)) {
@@ -1716,6 +1795,20 @@ bool purr_widgets_render_preview(const char *ini_path, const char *png_out) {
 bool purr_widgets_import_rmskin(const char *rmskin_path) {
     if (!rmskin_path || !rmskin_path[0]) return false;
     char ud[640], tmp[640]; w_user_dir(ud, sizeof(ud));
+    char *bn = g_path_get_basename(rmskin_path);
+    if (is_conky_widget_file(rmskin_path, bn ? bn : "")) {
+        char cdir[700], dst[1024];
+        snprintf(cdir, sizeof(cdir), "%s/Conky", ud);
+        g_mkdir_with_parents(cdir, 0755);
+        snprintf(dst, sizeof(dst), "%s/%s", cdir, bn ? bn : "conky.conf");
+        g_free(bn);
+        gchar *data = NULL; gsize len = 0;
+        if (!g_file_get_contents(rmskin_path, &data, &len, NULL)) return false;
+        bool ok = g_file_set_contents(dst, data, (gssize)len, NULL);
+        g_free(data);
+        return ok;
+    }
+    g_free(bn);
     snprintf(tmp, sizeof(tmp), "%s/.rmskin_%ld", ud, (long)getpid());
     g_mkdir_with_parents(tmp, 0755);
     char *av[] = { "unzip", "-o", "-q", (char *)rmskin_path, "-d", tmp, NULL };
@@ -2068,3 +2161,605 @@ bool purr_taste_top_query(char *out, size_t sz) {
 }
 
 int purr_taste_total_events(void) { return g_taste_events; }
+
+/* ---------------- Wallpaper + Widget Presets ---------------- */
+static void presets_paths(char *json_out, size_t jsz, char *dir_out, size_t dsz) {
+    char cdir[512]; purr_sys_get_paths(cdir, sizeof(cdir), NULL, 0, NULL, 0);
+    if (json_out && jsz) snprintf(json_out, jsz, "%s/presets.json", cdir);
+    if (dir_out && dsz) {
+        snprintf(dir_out, dsz, "%s/presets", cdir);
+        g_mkdir_with_parents(dir_out, 0755);
+    }
+}
+
+static void preset_slug(const char *name, char *out, size_t sz) {
+    size_t j = 0;
+    for (size_t i = 0; name && name[i] && j + 1 < sz; i++) {
+        unsigned char c = (unsigned char)name[i];
+        if (isalnum(c)) out[j++] = (char)tolower(c);
+        else if (c == ' ' || c == '-' || c == '_') {
+            if (j > 0 && out[j - 1] != '_') out[j++] = '_';
+        }
+    }
+    while (j > 0 && out[j - 1] == '_') j--;
+    out[j] = '\0';
+    if (!out[0]) scopy(out, sz, "preset");
+}
+
+static void preset_thumb_for(const char *media, const char *kind, char *out, size_t sz) {
+    out[0] = '\0';
+    if (!media || !media[0]) return;
+    if (kind && strcmp(kind, "video") == 0) {
+        char tdir[512];
+        snprintf(tdir, sizeof(tdir), "%s/purrallax/thumbs", g_get_user_cache_dir());
+        g_mkdir_with_parents(tdir, 0755);
+        gchar *hex = g_compute_checksum_for_string(G_CHECKSUM_SHA256, media, -1);
+        snprintf(out, sz, "%s/%.16s.jpg", tdir, hex ? hex : "0000000000000000");
+        g_free(hex);
+    } else if (g_file_test(media, G_FILE_TEST_IS_REGULAR)) {
+        scopy(out, sz, media);
+    }
+}
+
+static void preset_load_mini_widgets(PurrPreset *p) {
+    p->num_widgets = 0;
+    if (!p->widgets_file[0] || !g_file_test(p->widgets_file, G_FILE_TEST_IS_REGULAR)) return;
+    FILE *f = fopen(p->widgets_file, "r");
+    if (!f) return;
+    char line[2048];
+    while (fgets(line, sizeof(line), f) && p->num_widgets < PURR_MAX_PRESET_WIDGETS) {
+        g_strstrip(line);
+        if (!line[0] || line[0] == '#' || g_str_has_prefix(line, "@edit ")) continue;
+        char **sp = g_strsplit(line, "\t", -1);
+        int n = (int)g_strv_length(sp);
+        if (n >= 12 && sp[1][0] == '1') {
+            PurrMiniWidget *mw = &p->widgets[p->num_widgets++];
+            memset(mw, 0, sizeof(*mw));
+            scopy(mw->wid, sizeof(mw->wid), sp[0]);
+            mw->x = atoi(sp[2]);
+            mw->y = atoi(sp[3]);
+            scopy(mw->anchor, sizeof(mw->anchor), sp[4][0] ? sp[4] : "top_left");
+            mw->opacity_pct = CLAMP(atoi(sp[6]), 10, 100);
+            int sc = CLAMP(atoi(sp[7]), 50, 400);
+            mw->scale_x_pct = (n >= 13 && sp[12][0]) ? CLAMP(atoi(sp[12]), 50, 400) : sc;
+            mw->scale_y_pct = (n >= 14 && sp[13][0]) ? CLAMP(atoi(sp[13]), 50, 400) : sc;
+            scopy(mw->skin_path, sizeof(mw->skin_path), sp[11]);
+            w_preview_path(mw->wid, mw->preview_path, sizeof(mw->preview_path));
+        }
+        g_strfreev(sp);
+    }
+    fclose(f);
+}
+
+void purr_presets_load(GPtrArray *out_presets) {
+    g_ptr_array_set_size(out_presets, 0);
+    char jp[640], pd[640]; presets_paths(jp, sizeof(jp), pd, sizeof(pd));
+    gchar *data = NULL; gsize len = 0;
+    if (!g_file_get_contents(jp, &data, &len, NULL) || len == 0) { g_free(data); return; }
+    JsonParser *par = json_parser_new();
+    if (json_parser_load_from_data(par, data, (gssize)len, NULL)) {
+        JsonNode *root = json_parser_get_root(par);
+        if (root && JSON_NODE_HOLDS_OBJECT(root)) {
+            JsonObject *ro = json_node_get_object(root);
+            const char *active_id = jstr(ro, "active");
+            JsonArray *arr = json_object_has_member(ro, "presets") ? json_object_get_array_member(ro, "presets") : NULL;
+            for (guint i = 0; arr && i < json_array_get_length(arr); i++) {
+                JsonObject *po = json_array_get_object_element(arr, i);
+                if (!po || !jstr(po, "id") || !jstr(po, "name")) continue;
+                PurrPreset *p = g_new0(PurrPreset, 1);
+                scopy(p->id, sizeof(p->id), jstr(po, "id"));
+                scopy(p->name, sizeof(p->name), jstr(po, "name"));
+                scopy(p->media, sizeof(p->media), jstr(po, "media"));
+                scopy(p->depth, sizeof(p->depth), jstr(po, "depth"));
+                scopy(p->kind, sizeof(p->kind), jstr(po, "kind") ? jstr(po, "kind") : "video");
+                scopy(p->fit, sizeof(p->fit), jstr(po, "fit") ? jstr(po, "fit") : "fill");
+                scopy(p->arrangement, sizeof(p->arrangement), jstr(po, "arrangement") ? jstr(po, "arrangement") : "per_display");
+                scopy(p->display_connector, sizeof(p->display_connector), jstr(po, "display_connector"));
+                scopy(p->widgets_file, sizeof(p->widgets_file), jstr(po, "widgets_file"));
+                p->widget_count = (int)jint(po, "widget_count", 0);
+                p->is_active = (active_id && strcmp(active_id, p->id) == 0);
+                preset_thumb_for(p->media, p->kind, p->thumb, sizeof(p->thumb));
+                preset_load_mini_widgets(p);
+                g_ptr_array_add(out_presets, p);
+            }
+        }
+    }
+    g_object_unref(par);
+    g_free(data);
+}
+
+static void presets_default_keys(char *prev_out, size_t psz, char *next_out, size_t nsz) {
+    if (prev_out && psz) scopy(prev_out, psz, "Super+Alt+[");
+    if (next_out && nsz) scopy(next_out, nsz, "Super+Alt+]");
+}
+
+static void presets_read_keys_raw(char *prev_out, size_t psz, char *next_out, size_t nsz, char *active_out, size_t asz) {
+    presets_default_keys(prev_out, psz, next_out, nsz);
+    if (active_out && asz) active_out[0] = '\0';
+    char jp[640], pd[640]; presets_paths(jp, sizeof(jp), pd, sizeof(pd));
+    gchar *data = NULL; gsize len = 0;
+    if (!g_file_get_contents(jp, &data, &len, NULL) || len == 0) { g_free(data); return; }
+    JsonParser *par = json_parser_new();
+    if (json_parser_load_from_data(par, data, (gssize)len, NULL)) {
+        JsonNode *root = json_parser_get_root(par);
+        if (root && JSON_NODE_HOLDS_OBJECT(root)) {
+            JsonObject *ro = json_node_get_object(root);
+            const char *kp = jstr(ro, "key_prev");
+            const char *kn = jstr(ro, "key_next");
+            const char *act = jstr(ro, "active");
+            if (kp && kp[0] && prev_out && psz) scopy(prev_out, psz, kp);
+            if (kn && kn[0] && next_out && nsz) scopy(next_out, nsz, kn);
+            if (act && active_out && asz) scopy(active_out, asz, act);
+        }
+    }
+    g_object_unref(par);
+    g_free(data);
+}
+
+void purr_presets_load_keys(char *prev_out, size_t psz, char *next_out, size_t nsz) {
+    presets_read_keys_raw(prev_out, psz, next_out, nsz, NULL, 0);
+}
+
+static bool presets_write_json(GPtrArray *list, const char *active_id, GHashTable *assign_map_for_id, const char *assign_id,
+                               const char *opt_key_prev, const char *opt_key_next) {
+    char jp[640], pd[640]; presets_paths(jp, sizeof(jp), pd, sizeof(pd));
+    char cur_prev[64], cur_next[64];
+    presets_read_keys_raw(cur_prev, sizeof(cur_prev), cur_next, sizeof(cur_next), NULL, 0);
+    const char *save_prev = (opt_key_prev && opt_key_prev[0]) ? opt_key_prev : cur_prev;
+    const char *save_next = (opt_key_next && opt_key_next[0]) ? opt_key_next : cur_next;
+    /* Preserve existing display_assignments for untouched presets */
+    GHashTable *old_assigns = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify)json_object_unref);
+    gchar *old_data = NULL; gsize old_len = 0;
+    if (g_file_get_contents(jp, &old_data, &old_len, NULL) && old_len > 0) {
+        JsonParser *par = json_parser_new();
+        if (json_parser_load_from_data(par, old_data, (gssize)old_len, NULL)) {
+            JsonNode *root = json_parser_get_root(par);
+            if (root && JSON_NODE_HOLDS_OBJECT(root)) {
+                JsonObject *ro = json_node_get_object(root);
+                JsonArray *arr = json_object_has_member(ro, "presets") ? json_object_get_array_member(ro, "presets") : NULL;
+                for (guint i = 0; arr && i < json_array_get_length(arr); i++) {
+                    JsonObject *po = json_array_get_object_element(arr, i);
+                    const char *pid = po ? jstr(po, "id") : NULL;
+                    if (pid && json_object_has_member(po, "displays")) {
+                        JsonObject *dm = json_object_get_object_member(po, "displays");
+                        if (dm) g_hash_table_insert(old_assigns, g_strdup(pid), json_object_ref(dm));
+                    }
+                }
+            }
+        }
+        g_object_unref(par);
+    }
+    g_free(old_data);
+
+    JsonBuilder *b = json_builder_new();
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "active");
+    json_builder_add_string_value(b, active_id ? active_id : "");
+    json_builder_set_member_name(b, "key_prev");
+    json_builder_add_string_value(b, save_prev);
+    json_builder_set_member_name(b, "key_next");
+    json_builder_add_string_value(b, save_next);
+    json_builder_set_member_name(b, "presets");
+    json_builder_begin_array(b);
+    for (guint i = 0; i < list->len; i++) {
+        const PurrPreset *p = (const PurrPreset *)list->pdata[i];
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "id"); json_builder_add_string_value(b, p->id);
+        json_builder_set_member_name(b, "name"); json_builder_add_string_value(b, p->name);
+        json_builder_set_member_name(b, "media"); json_builder_add_string_value(b, p->media);
+        json_builder_set_member_name(b, "depth"); json_builder_add_string_value(b, p->depth);
+        json_builder_set_member_name(b, "kind"); json_builder_add_string_value(b, p->kind);
+        json_builder_set_member_name(b, "fit"); json_builder_add_string_value(b, p->fit);
+        json_builder_set_member_name(b, "arrangement"); json_builder_add_string_value(b, p->arrangement);
+        json_builder_set_member_name(b, "display_connector"); json_builder_add_string_value(b, p->display_connector);
+        json_builder_set_member_name(b, "widgets_file"); json_builder_add_string_value(b, p->widgets_file);
+        json_builder_set_member_name(b, "widget_count"); json_builder_add_int_value(b, p->widget_count);
+        if (assign_map_for_id && assign_id && strcmp(p->id, assign_id) == 0) {
+            json_builder_set_member_name(b, "displays");
+            json_builder_begin_object(b);
+            GHashTableIter it; gpointer k, v;
+            g_hash_table_iter_init(&it, assign_map_for_id);
+            while (g_hash_table_iter_next(&it, &k, &v)) {
+                const PurrDisplayAssign *da = (const PurrDisplayAssign *)v;
+                json_builder_set_member_name(b, (const char *)k);
+                json_builder_begin_object(b);
+                json_builder_set_member_name(b, "media"); json_builder_add_string_value(b, da->media);
+                json_builder_set_member_name(b, "depth"); json_builder_add_string_value(b, da->depth);
+                json_builder_set_member_name(b, "kind"); json_builder_add_string_value(b, da->kind);
+                json_builder_set_member_name(b, "bg"); json_builder_add_string_value(b, da->bg);
+                json_builder_end_object(b);
+            }
+            json_builder_end_object(b);
+        } else {
+            JsonObject *odm = (JsonObject *)g_hash_table_lookup(old_assigns, p->id);
+            if (odm) {
+                json_builder_set_member_name(b, "displays");
+                json_builder_begin_object(b);
+                GList *keys = json_object_get_members(odm);
+                for (GList *l = keys; l; l = l->next) {
+                    const char *dk = (const char *)l->data;
+                    JsonObject *ao = json_object_get_object_member(odm, dk);
+                    if (!ao) continue;
+                    json_builder_set_member_name(b, dk);
+                    json_builder_begin_object(b);
+                    json_builder_set_member_name(b, "media"); json_builder_add_string_value(b, jstr(ao, "media") ? jstr(ao, "media") : "");
+                    json_builder_set_member_name(b, "depth"); json_builder_add_string_value(b, jstr(ao, "depth") ? jstr(ao, "depth") : "");
+                    json_builder_set_member_name(b, "kind"); json_builder_add_string_value(b, jstr(ao, "kind") ? jstr(ao, "kind") : "video");
+                    json_builder_set_member_name(b, "bg"); json_builder_add_string_value(b, jstr(ao, "bg") ? jstr(ao, "bg") : "");
+                    json_builder_end_object(b);
+                }
+                g_list_free(keys);
+                json_builder_end_object(b);
+            }
+        }
+        json_builder_end_object(b);
+    }
+    json_builder_end_array(b);
+    json_builder_end_object(b);
+
+    JsonGenerator *gen = json_generator_new();
+    json_generator_set_pretty(gen, TRUE);
+    json_generator_set_root(gen, json_builder_get_root(b));
+    gsize out_len = 0;
+    gchar *out_str = json_generator_to_data(gen, &out_len);
+    char tmp[680]; snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", jp, (long)getpid());
+    bool ok = g_file_set_contents(tmp, out_str, (gssize)out_len, NULL) && rename(tmp, jp) == 0;
+    g_free(out_str);
+    g_object_unref(gen);
+    g_object_unref(b);
+    g_hash_table_destroy(old_assigns);
+    return ok;
+}
+
+bool purr_presets_save_current(const PurrConfig *cfg, GPtrArray *w_rows, const char *name, char *err, size_t err_sz) {
+    if (!cfg || !name || !name[0]) { if (err && err_sz) scopy(err, err_sz, "Enter a preset name"); return false; }
+    char jp[640], pd[640]; presets_paths(jp, sizeof(jp), pd, sizeof(pd));
+    char id[96]; preset_slug(name, id, sizeof(id));
+
+    /* Snapshot current widgets.conf directly */
+    char wsrc[640], wdst[640];
+    w_conf_path(wsrc, sizeof(wsrc));
+    snprintf(wdst, sizeof(wdst), "%s/%s.widgets", pd, id);
+    gchar *wdata = NULL; gsize wlen = 0;
+    if (g_file_get_contents(wsrc, &wdata, &wlen, NULL)) {
+        g_file_set_contents(wdst, wdata, (gssize)wlen, NULL);
+        g_free(wdata);
+    } else {
+        g_file_set_contents(wdst, "# Purrallax widgets config (tab-separated)\n@edit 0\n", -1, NULL);
+    }
+
+    int wc = 0;
+    if (w_rows) {
+        for (guint i = 0; i < w_rows->len; i++)
+            if (((const PurrWidgetRow *)w_rows->pdata[i])->enabled) wc++;
+    }
+
+    GPtrArray *list = g_ptr_array_new_with_free_func(g_free);
+    purr_presets_load(list);
+    PurrPreset *target = NULL;
+    for (guint i = 0; i < list->len; i++) {
+        PurrPreset *p = (PurrPreset *)list->pdata[i];
+        if (strcmp(p->id, id) == 0) { target = p; break; }
+    }
+    if (!target) { target = g_new0(PurrPreset, 1); scopy(target->id, sizeof(target->id), id); g_ptr_array_add(list, target); }
+    scopy(target->name, sizeof(target->name), name);
+    scopy(target->media, sizeof(target->media), cfg->last_media);
+    scopy(target->depth, sizeof(target->depth), cfg->last_depth);
+    scopy(target->kind, sizeof(target->kind), cfg->last_kind[0] ? cfg->last_kind : "video");
+    scopy(target->fit, sizeof(target->fit), cfg->fit[0] ? cfg->fit : "fill");
+    scopy(target->arrangement, sizeof(target->arrangement), cfg->arrangement[0] ? cfg->arrangement : "per_display");
+    scopy(target->display_connector, sizeof(target->display_connector), cfg->display_connector);
+    scopy(target->widgets_file, sizeof(target->widgets_file), wdst);
+    target->widget_count = wc;
+    bool ok = presets_write_json(list, id, cfg->display_assignments, id, NULL, NULL);
+    g_ptr_array_free(list, TRUE);
+    if (!ok && err && err_sz) scopy(err, err_sz, "Failed to write presets.json");
+    return ok;
+}
+
+bool purr_presets_apply(PurrConfig *cfg, GPtrArray *w_rows, const PurrPreset *p, char *err, size_t err_sz) {
+    if (!cfg || !p) return false;
+    /* 1. Restore multi-monitor display assignments from presets.json if stored */
+    char jp[640], pd[640]; presets_paths(jp, sizeof(jp), pd, sizeof(pd));
+    gchar *data = NULL; gsize len = 0;
+    bool restored_displays = false;
+    if (g_file_get_contents(jp, &data, &len, NULL) && len > 0) {
+        JsonParser *par = json_parser_new();
+        if (json_parser_load_from_data(par, data, (gssize)len, NULL)) {
+            JsonNode *root = json_parser_get_root(par);
+            if (root && JSON_NODE_HOLDS_OBJECT(root)) {
+                JsonObject *ro = json_node_get_object(root);
+                JsonArray *arr = json_object_has_member(ro, "presets") ? json_object_get_array_member(ro, "presets") : NULL;
+                for (guint i = 0; arr && i < json_array_get_length(arr); i++) {
+                    JsonObject *po = json_array_get_object_element(arr, i);
+                    const char *pid = po ? jstr(po, "id") : NULL;
+                    if (pid && strcmp(pid, p->id) == 0 && json_object_has_member(po, "displays")) {
+                        JsonObject *dm = json_object_get_object_member(po, "displays");
+                        if (dm && cfg->display_assignments) {
+                            g_hash_table_remove_all(cfg->display_assignments);
+                            GList *keys = json_object_get_members(dm);
+                            for (GList *l = keys; l; l = l->next) {
+                                const char *dk = (const char *)l->data;
+                                JsonObject *ao = json_object_get_object_member(dm, dk);
+                                if (!ao) continue;
+                                PurrDisplayAssign *da = g_new0(PurrDisplayAssign, 1);
+                                scopy(da->media, sizeof(da->media), jstr(ao, "media"));
+                                scopy(da->depth, sizeof(da->depth), jstr(ao, "depth"));
+                                scopy(da->kind, sizeof(da->kind), jstr(ao, "kind") ? jstr(ao, "kind") : "video");
+                                scopy(da->bg, sizeof(da->bg), jstr(ao, "bg"));
+                                if (da->media[0]) {
+                                    g_hash_table_insert(cfg->display_assignments, g_strdup(dk), da);
+                                    restored_displays = true;
+                                } else g_free(da);
+                            }
+                            g_list_free(keys);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        g_object_unref(par);
+    }
+    g_free(data);
+
+    /* 2. Restore widgets.conf snapshot and sync daemon only if changed */
+    bool widgets_changed = true;
+    if (p->widgets_file[0] && g_file_test(p->widgets_file, G_FILE_TEST_IS_REGULAR)) {
+        char wdst[640], tmp[680]; w_conf_path(wdst, sizeof(wdst));
+        gchar *wdata = NULL, *cur_data = NULL; gsize wlen = 0, cur_len = 0;
+        if (g_file_get_contents(p->widgets_file, &wdata, &wlen, NULL)) {
+            if (g_file_get_contents(wdst, &cur_data, &cur_len, NULL) &&
+                cur_len == wlen && memcmp(cur_data, wdata, wlen) == 0) {
+                widgets_changed = false;
+            }
+            g_free(cur_data);
+            if (widgets_changed) {
+                char *dir = g_path_get_dirname(wdst); g_mkdir_with_parents(dir, 0755); g_free(dir);
+                snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", wdst, (long)getpid());
+                if (g_file_set_contents(tmp, wdata, (gssize)wlen, NULL)) rename(tmp, wdst);
+            }
+            g_free(wdata);
+        }
+    } else {
+        widgets_changed = false;
+    }
+    bool w_edit = false;
+    if (w_rows) {
+        if (widgets_changed) {
+            purr_widgets_load(w_rows, &w_edit);
+            purr_widgets_sync_daemon(w_rows, false);
+        }
+    } else if (widgets_changed) {
+        GPtrArray *tmp_rows = g_ptr_array_new_with_free_func(g_free);
+        purr_widgets_load(tmp_rows, &w_edit);
+        purr_widgets_sync_daemon(tmp_rows, false);
+        g_ptr_array_free(tmp_rows, TRUE);
+    }
+
+    /* 3. Restore wallpaper config & apply (skip redundant widget reload / tray spawn / multi_static rebuilds) */
+    if (p->fit[0]) scopy(cfg->fit, sizeof(cfg->fit), p->fit);
+    if (p->arrangement[0]) scopy(cfg->arrangement, sizeof(cfg->arrangement), p->arrangement);
+    scopy(cfg->display_connector, sizeof(cfg->display_connector), p->display_connector);
+    if (p->media[0]) {
+        scopy(cfg->last_media, sizeof(cfg->last_media), p->media);
+        scopy(cfg->last_depth, sizeof(cfg->last_depth), p->depth);
+        scopy(cfg->last_kind, sizeof(cfg->last_kind), p->kind);
+    }
+    purr_cfg_save(cfg);
+    purr_cfg_write_display_conf(cfg);
+
+    bool ok = true;
+    bool is_per_disp = (g_ascii_strcasecmp(cfg->arrangement, "Per display") == 0 ||
+                        g_ascii_strcasecmp(cfg->arrangement, "per_display") == 0);
+    if (restored_displays && is_per_disp) {
+        purr_apply_displays_only(cfg);
+    } else if (p->media[0] && g_file_test(p->media, G_FILE_TEST_IS_REGULAR)) {
+        const char *target = is_per_disp ? p->display_connector : "";
+        ok = purr_apply_item_ex(cfg, p->media, p->depth, p->kind, target, false, err, err_sz);
+    }
+
+    GPtrArray *list = g_ptr_array_new_with_free_func(g_free);
+    purr_presets_load(list);
+    presets_write_json(list, p->id, NULL, NULL, NULL, NULL);
+    g_ptr_array_free(list, TRUE);
+    return ok;
+}
+
+bool purr_presets_delete(const char *id) {
+    if (!id || !id[0]) return false;
+    GPtrArray *list = g_ptr_array_new_with_free_func(g_free);
+    purr_presets_load(list);
+    char active[96] = "";
+    bool found = false;
+    for (guint i = 0; i < list->len; ) {
+        PurrPreset *p = (PurrPreset *)list->pdata[i];
+        if (strcmp(p->id, id) == 0) {
+            if (p->widgets_file[0]) unlink(p->widgets_file);
+            g_ptr_array_remove_index(list, i);
+            found = true;
+        } else {
+            if (p->is_active) scopy(active, sizeof(active), p->id);
+            i++;
+        }
+    }
+    if (found) presets_write_json(list, active, NULL, NULL, NULL, NULL);
+    g_ptr_array_free(list, TRUE);
+    return found;
+}
+
+bool purr_presets_cycle(PurrConfig *cfg, GPtrArray *w_rows, int dir, char *out_name, size_t out_sz) {
+    GPtrArray *list = g_ptr_array_new_with_free_func(g_free);
+    purr_presets_load(list);
+    if (list->len == 0) { g_ptr_array_free(list, TRUE); return false; }
+    int cur = -1;
+    for (guint i = 0; i < list->len; i++) if (((PurrPreset *)list->pdata[i])->is_active) { cur = (int)i; break; }
+    int n = (int)list->len;
+    int next = (cur < 0) ? 0 : (((cur + (dir >= 0 ? 1 : -1)) % n + n) % n);
+    PurrPreset *p = (PurrPreset *)list->pdata[next];
+    char err[160] = "";
+    bool ok = purr_presets_apply(cfg, w_rows, p, err, sizeof(err));
+    if (ok && out_name && out_sz) scopy(out_name, out_sz, p->name);
+    g_ptr_array_free(list, TRUE);
+    return ok;
+}
+
+void purr_presets_save_keys(const char *prev_bind, const char *next_bind) {
+    char def_p[64], def_n[64], cur_act[96];
+    presets_read_keys_raw(def_p, sizeof(def_p), def_n, sizeof(def_n), cur_act, sizeof(cur_act));
+    const char *pb = (prev_bind && prev_bind[0]) ? prev_bind : def_p;
+    const char *nb = (next_bind && next_bind[0]) ? next_bind : def_n;
+    GPtrArray *list = g_ptr_array_new_with_free_func(g_free);
+    purr_presets_load(list);
+    presets_write_json(list, cur_act, NULL, NULL, pb, nb);
+    g_ptr_array_free(list, TRUE);
+}
+
+static bool friendly_to_gnome_binding(const char *in, char *out, size_t sz) {
+    if (!in || !in[0] || !out || sz < 4) return false;
+    bool ctrl = false, alt = false, shift = false, super = false;
+    char key[64] = "";
+    const char *p = in;
+    while (*p) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        /* Handle literal '+' key at end (e.g. "Super+Alt++") */
+        if (strcmp(p, "+") == 0) {
+            scopy(key, sizeof(key), "plus");
+            break;
+        }
+        const char *plus = strchr(p, '+');
+        char tok[64];
+        size_t tlen = plus ? (size_t)(plus - p) : strlen(p);
+        if (tlen >= sizeof(tok)) tlen = sizeof(tok) - 1;
+        memcpy(tok, p, tlen);
+        tok[tlen] = '\0';
+        g_strstrip(tok);
+        if (g_ascii_strcasecmp(tok, "Ctrl") == 0 || g_ascii_strcasecmp(tok, "Control") == 0 || g_ascii_strcasecmp(tok, "Primary") == 0) ctrl = true;
+        else if (g_ascii_strcasecmp(tok, "Alt") == 0) alt = true;
+        else if (g_ascii_strcasecmp(tok, "Shift") == 0) shift = true;
+        else if (g_ascii_strcasecmp(tok, "Super") == 0 || g_ascii_strcasecmp(tok, "Meta") == 0 ||
+                 g_ascii_strcasecmp(tok, "GUI") == 0 || g_ascii_strcasecmp(tok, "Win") == 0) super = true;
+        else if (tok[0]) scopy(key, sizeof(key), tok);
+        if (!plus) break;
+        p = plus + 1;
+    }
+    if (!key[0]) return false;
+
+    const char *gkey = key;
+    char lower[64];
+    if (strcmp(key, "[") == 0) gkey = "bracketleft";
+    else if (strcmp(key, "]") == 0) gkey = "bracketright";
+    else if (strcmp(key, ",") == 0) gkey = "comma";
+    else if (strcmp(key, ".") == 0) gkey = "period";
+    else if (strcmp(key, "/") == 0) gkey = "slash";
+    else if (strcmp(key, "\\") == 0) gkey = "backslash";
+    else if (strcmp(key, "-") == 0) gkey = "minus";
+    else if (strcmp(key, "=") == 0) gkey = "equal";
+    else if (strcmp(key, ";") == 0) gkey = "semicolon";
+    else if (strcmp(key, "'") == 0) gkey = "apostrophe";
+    else if (strcmp(key, "`") == 0) gkey = "grave";
+    else if (strcmp(key, "+") == 0 || g_ascii_strcasecmp(key, "Plus") == 0) gkey = "plus";
+    else if (g_ascii_strcasecmp(key, "PageUp") == 0 || g_ascii_strcasecmp(key, "Page_Up") == 0) gkey = "Page_Up";
+    else if (g_ascii_strcasecmp(key, "PageDown") == 0 || g_ascii_strcasecmp(key, "Page_Down") == 0) gkey = "Page_Down";
+    else if (g_ascii_strcasecmp(key, "Space") == 0) gkey = "space";
+    else if (strlen(key) == 1 && isalpha((unsigned char)key[0])) {
+        lower[0] = (char)tolower((unsigned char)key[0]);
+        lower[1] = '\0';
+        gkey = lower;
+    }
+
+    out[0] = '\0';
+    if (super) g_strlcat(out, "<Super>", sz);
+    if (ctrl)  g_strlcat(out, "<Primary>", sz);
+    if (alt)   g_strlcat(out, "<Alt>", sz);
+    if (shift) g_strlcat(out, "<Shift>", sz);
+    g_strlcat(out, gkey, sz);
+    return true;
+}
+
+uint64_t purr_presets_mtime(void) {
+    char jp[640], pd[640]; presets_paths(jp, sizeof(jp), pd, sizeof(pd));
+    struct stat st;
+    if (stat(jp, &st) != 0) return 0;
+    return (uint64_t)st.st_mtim.tv_sec * 1000000000ULL + (uint64_t)st.st_mtim.tv_nsec;
+}
+
+bool purr_presets_global_keys_registered(void) {
+    const char *p0 = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/purrallax-preset-next/";
+    const char *p1 = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/purrallax-preset-prev/";
+    gchar *out = NULL; gint rc = -1;
+    char *av_get[] = { "gsettings", "get", "org.gnome.settings-daemon.plugins.media-keys", "custom-keybindings", NULL };
+    bool ok = g_spawn_sync(NULL, av_get, NULL, G_SPAWN_SEARCH_PATH | G_SPAWN_STDERR_TO_DEV_NULL, NULL, NULL, &out, NULL, &rc, NULL) &&
+              rc == 0 && out && strstr(out, p0) && strstr(out, p1);
+    g_free(out);
+    return ok;
+}
+
+bool purr_presets_bind_global_keys(const char *prev_bind, const char *next_bind, char *msg, size_t msg_sz) {
+    char def_p[64], def_n[64];
+    presets_default_keys(def_p, sizeof(def_p), def_n, sizeof(def_n));
+    const char *pb = (prev_bind && prev_bind[0]) ? prev_bind : def_p;
+    const char *nb = (next_bind && next_bind[0]) ? next_bind : def_n;
+    purr_presets_save_keys(pb, nb);
+
+    char g_prev[96], g_next[96];
+    if (!friendly_to_gnome_binding(pb, g_prev, sizeof(g_prev)) ||
+        !friendly_to_gnome_binding(nb, g_next, sizeof(g_next))) {
+        if (msg && msg_sz) scopy(msg, msg_sz, "Invalid keybind format");
+        return false;
+    }
+
+    char bdir[512]; purr_sys_get_paths(NULL, 0, NULL, 0, bdir, sizeof(bdir));
+    char cmd_next[640], cmd_prev[640];
+    snprintf(cmd_next, sizeof(cmd_next), "%s/purrallax-ui --preset-next", bdir);
+    snprintf(cmd_prev, sizeof(cmd_prev), "%s/purrallax-ui --preset-prev", bdir);
+    const char *p0 = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/purrallax-preset-next/";
+    const char *p1 = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/purrallax-preset-prev/";
+    char s0[128], s1[128];
+    snprintf(s0, sizeof(s0), "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:%s", p0);
+    snprintf(s1, sizeof(s1), "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:%s", p1);
+    gchar *out = NULL; gint rc = -1;
+    char *av_get[] = { "gsettings", "get", "org.gnome.settings-daemon.plugins.media-keys", "custom-keybindings", NULL };
+    if (!g_spawn_sync(NULL, av_get, NULL, G_SPAWN_SEARCH_PATH | G_SPAWN_STDERR_TO_DEV_NULL, NULL, NULL, &out, NULL, &rc, NULL) || rc != 0) {
+        g_free(out);
+        if (msg && msg_sz) scopy(msg, msg_sz, "Use purrallax-ui --preset-next / --preset-prev in your DE shortcut settings");
+        return false;
+    }
+    char merged[2048];
+    g_strstrip(out);
+    if (strstr(out, p0) && strstr(out, p1)) {
+        scopy(merged, sizeof(merged), out);
+    } else if (strcmp(out, "@as []") == 0 || strcmp(out, "[]") == 0) {
+        snprintf(merged, sizeof(merged), "['%s', '%s']", p0, p1);
+    } else {
+        size_t l = strlen(out);
+        if (l > 0 && out[l - 1] == ']') out[l - 1] = '\0';
+        snprintf(merged, sizeof(merged), "%s%s'%s'%s'%s']", out,
+                 (strlen(out) > 1 ? ", " : ""), p0, ", ", p1);
+    }
+    g_free(out);
+    char *set_list[] = { "gsettings", "set", "org.gnome.settings-daemon.plugins.media-keys", "custom-keybindings", merged, NULL };
+    char *a0[] = { "gsettings", "set", s0, "name", "Purrallax Next Preset", NULL };
+    char *b0[] = { "gsettings", "set", s0, "command", cmd_next, NULL };
+    char *c0[] = { "gsettings", "set", s0, "binding", g_next, NULL };
+    char *d0[] = { "gsettings", "set", s0, "enable-in-lockscreen", "false", NULL };
+    char *a1[] = { "gsettings", "set", s1, "name", "Purrallax Previous Preset", NULL };
+    char *b1[] = { "gsettings", "set", s1, "command", cmd_prev, NULL };
+    char *c1[] = { "gsettings", "set", s1, "binding", g_prev, NULL };
+    char *d1[] = { "gsettings", "set", s1, "enable-in-lockscreen", "false", NULL };
+    char **cmds[9] = { set_list, a0, b0, c0, d0, a1, b1, c1, d1 };
+    int fails = 0;
+    for (int i = 0; i < 9; i++) {
+        gint crc = -1;
+        if (!g_spawn_sync(NULL, cmds[i], NULL, G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
+                          NULL, NULL, NULL, NULL, &crc, NULL) || crc != 0)
+            fails++;
+    }
+    if (fails > 0) {
+        if (msg && msg_sz) snprintf(msg, msg_sz, "Failed to update %d GNOME shortcut field(s)", fails);
+        return false;
+    }
+    if (msg && msg_sz) snprintf(msg, msg_sz, "Bound %s (prev) / %s (next) globally", pb, nb);
+    return true;
+}

@@ -90,6 +90,18 @@ export default class PurrallaxAnchorExtension extends Extension {
                 return ext._origShouldShow.call(this, win);
             };
         }
+        // Disable Mutter's default window open/close zoom-from-bottom-center animations
+        // for wallpaper workers and widget overlays (including with 3rd-party window effects).
+        this._origShouldAnimate = Main.wm?._shouldAnimateActor ?? null;
+        if (this._origShouldAnimate) {
+            const ext = this;
+            Main.wm._shouldAnimateActor = function (actor, types) {
+                const win = actor?.get_meta_window?.() ?? actor?.meta_window;
+                if (win && (ext._isWorker(win) || ext._isWidget(win)))
+                    return false;
+                return ext._origShouldAnimate.call(this, actor, types);
+            };
+        }
         this._lastFullscreen = null;
         this._lastOccluded = null;
         this._lastLock = null;
@@ -111,6 +123,9 @@ export default class PurrallaxAnchorExtension extends Extension {
                     win.stick();
                 } catch (_e) {}
                 try {
+                    actor.remove_all_transitions();
+                    actor.set_scale(1.0, 1.0);
+                    actor.rotation_angle_z = 0;
                     actor.opacity = 0;
                     if (!this._isWidget(win) || !this._widgetsEditMode())
                         actor.set_reactive(false);
@@ -123,6 +138,7 @@ export default class PurrallaxAnchorExtension extends Extension {
             if (win && (this._isWorker(win) || this._isWidget(win))) {
                 try {
                     Main.wm.skipNextEffect(actor);
+                    actor.remove_all_transitions();
                 } catch (_e) {}
             }
         });
@@ -493,11 +509,16 @@ export default class PurrallaxAnchorExtension extends Extension {
                 if (sized)
                     entry.ready = true;
                 if (entry.hidden || !entry.ready) {
+                    if (entry.fading) {
+                        entry.fading = false;
+                        actor.remove_all_transitions();
+                    }
                     actor.hide();
                     actor.opacity = 0;
                 } else {
-                    actor.opacity = 255;
-                    actor.show();
+                    actor.set_scale(1.0, 1.0);
+                    actor.rotation_angle_z = 0;
+                    this._fadeActorIn(actor, entry, 280);
                 }
             } catch (_e) {}
         }
@@ -545,12 +566,61 @@ export default class PurrallaxAnchorExtension extends Extension {
         });
     }
 
+    _fadeActorIn(actor, entry, durationMs = 280) {
+        if (!actor || !entry)
+            return;
+        try {
+            actor.set_scale(1.0, 1.0);
+            actor.rotation_angle_z = 0;
+            if (actor.visible && actor.opacity >= 254 && !entry.fading)
+                return;
+            if (entry.fading) {
+                if (!actor.visible)
+                    actor.show();
+                return;
+            }
+            entry.fading = true;
+            if (!actor.visible) {
+                actor.opacity = 0;
+                actor.show();
+            }
+            actor.ease({
+                opacity: 255,
+                duration: durationMs,
+                mode: Clutter.AnimationMode.EASE_OUT_CUBIC,
+                onStopped: () => {
+                    if (entry)
+                        entry.fading = false;
+                },
+            });
+        } catch (_e) {
+            entry.fading = false;
+            try {
+                actor.opacity = 255;
+                actor.show();
+            } catch (_e2) {}
+        }
+    }
+
     _maybeAnchor(win) {
         if (!this._isWorker(win) && !this._isWidget(win))
             return;
 
         if (!this._entries.has(win)) {
-            const entry = { signals: [], timers: new Set(), scheduled: false, hidden: false, ready: false };
+            let alreadyShown = false;
+            try {
+                const a = win.get_compositor_private();
+                if (a && a.visible && a.opacity >= 250)
+                    alreadyShown = true;
+            } catch (_e) {}
+            const entry = {
+                signals: [],
+                timers: new Set(),
+                scheduled: false,
+                hidden: false,
+                ready: alreadyShown,
+                fading: false,
+            };
             this._entries.set(win, entry);
             // Safety reveal so a cold-spawned worker never stays permanently hidden
             // if Mutter reports a slightly smaller frame rect.
@@ -952,20 +1022,18 @@ export default class PurrallaxAnchorExtension extends Extension {
             if (hide) {
                 if (!entry.hidden || actor.visible) {
                     entry.hidden = true;
+                    entry.fading = false;
                     try {
+                        actor.remove_all_transitions();
                         actor.hide();
                         actor.opacity = 0;
                     } catch (_e) {}
                     this._debug('hide actor');
                 }
-            } else if (entry.hidden || (entry.ready && (!actor.visible || actor.opacity !== 255))) {
+            } else if (entry.hidden || (entry.ready && (!actor.visible || (actor.opacity < 254 && !entry.fading)))) {
                 entry.hidden = false;
-                if (entry.ready) {
-                    try {
-                        actor.opacity = 255;
-                        actor.show();
-                    } catch (_e) {}
-                }
+                if (entry.ready)
+                    this._fadeActorIn(actor, entry, 260);
                 this._apply(win);
                 this._debug('show actor');
             } else {
@@ -2121,6 +2189,10 @@ export default class PurrallaxAnchorExtension extends Extension {
         if (this._origShouldShow) {
             WorkspaceAnimation.WorkspaceBackground.prototype._shouldShowWindow = this._origShouldShow;
             this._origShouldShow = null;
+        }
+        if (this._origShouldAnimate && Main.wm) {
+            Main.wm._shouldAnimateActor = this._origShouldAnimate;
+            this._origShouldAnimate = null;
         }
         if (this._tickId) {
             GLib.source_remove(this._tickId);

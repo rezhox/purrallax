@@ -100,6 +100,7 @@ enum {
     ICO_COMMUNITY,
     ICO_WIDGETS,
     ICO_SETTINGS,
+    ICO_PRESETS,
     ICO_PLUS,
     ICO_POWER,
     ICO_CHEVRON_DOWN,
@@ -131,7 +132,8 @@ static const char *anchor_label(const char *k) {
 #define UD_LOGO_SPIN   ((void *)(uintptr_t)2)
 #define UD_SPINNER     ((void *)(uintptr_t)3)
 #define UD_SPINNER_DIM ((void *)(uintptr_t)4)
-#define UD_PREV_VIDEO  ((void *)(uintptr_t)5)
+#define UD_PREV_VIDEO     ((void *)(uintptr_t)5)
+#define UD_PRESET_OV_BASE ((uintptr_t)0x1000)
 
 /* ---------------- App State ---------------- */
 typedef struct {
@@ -139,7 +141,7 @@ typedef struct {
     PurrDisplay displays[PURR_MAX_DISPLAYS];
     int num_displays;
 
-    int tab; /* 0=Library, 1=Community, 2=Widgets, 3=Settings */
+    int tab; /* 0=Library, 1=Community, 2=Widgets, 3=Settings, 4=Presets */
     int win_w, win_h;
     bool maximized;
     bool running;
@@ -153,6 +155,26 @@ typedef struct {
     char search_buf[256];
     char w_search_buf[256];
     bool w_search_focused;
+    char p_name_buf[96];
+    bool p_name_focused;
+    char p_key_prev[64];
+    char p_key_next[64];
+    int p_bind_target; /* 0=none, 1=prev, 2=next */
+    GPtrArray *presets; /* PurrPreset* */
+    int preset_live_idx;
+    int preset_hov_idx;
+    GThread *preset_thr;
+    GCond preset_cond;
+    bool preset_thr_quit;
+    char preset_req_id[96];
+    uint64_t preset_req_seq;
+    uint64_t preset_done_seq;
+    bool preset_done_ok;
+    bool preset_done_reload;
+    char preset_done_err[160];
+    char preset_del_id[96];
+    uint64_t preset_mtime_ns;
+    uint64_t last_preset_poll_ns;
     bool caret_on;
     uint64_t last_caret_ns;
 
@@ -359,6 +381,12 @@ static cairo_surface_t *load_vec_icon(int idx, double cr_col, double cg_col, dou
                 cairo_line_to(cr, 12 + cos(a) * 9.2, 12 + sin(a) * 9.2);
                 cairo_stroke(cr);
             }
+            break;
+        case ICO_PRESETS:
+            cairo_set_line_width(cr, 1.6);
+            cairo_move_to(cr, 12, 4); cairo_line_to(cr, 20, 8.5); cairo_line_to(cr, 12, 13); cairo_line_to(cr, 4, 8.5); cairo_close_path(cr); cairo_stroke(cr);
+            cairo_move_to(cr, 4, 12.5); cairo_line_to(cr, 12, 17); cairo_line_to(cr, 20, 12.5); cairo_stroke(cr);
+            cairo_move_to(cr, 4, 16.5); cairo_line_to(cr, 12, 21); cairo_line_to(cr, 20, 16.5); cairo_stroke(cr);
             break;
         case ICO_PLUS:
             cairo_set_line_width(cr, 1.8);
@@ -811,7 +839,7 @@ static gpointer rmskin_import_worker(gpointer d) {
     if (ok) g_st.need_w_refresh = 1;
     g_st.need_redraw = 1;
     g_mutex_unlock(&g_st.lock);
-    post_toast(ok ? "Imported .rmskin widgets" : "Failed to unpack .rmskin");
+    post_toast(ok ? "Imported widget skin" : "Failed to import skin");
     return NULL;
 }
 
@@ -923,7 +951,7 @@ static bool pump_pending(void) {
         g_st.w_comm_installing = true;
         g_mutex_unlock(&g_st.lock);
         g_thread_unref(g_thread_new("rmskin_imp", rmskin_import_worker, p));
-        set_toast("Importing .rmskin widgets...");
+        set_toast("Importing widget skin...");
         dirty = true;
     }
     if (g_st.has_pending_folder) {
@@ -988,6 +1016,8 @@ static void draw_logo_mark(cairo_t *cr, double cx, double cy, double size, float
     }
 }
 
+static void draw_preset_widgets_overlay(cairo_t *cr, const PurrPreset *p, double bx, double by, double bw, double bh, double radius);
+
 static void render_clay(cairo_t *cr, Clay_RenderCommandArray cmds) {
     g_st.prev_dst_valid = false;
     PangoLayout *txt_layout = pango_cairo_create_layout(cr);
@@ -1037,6 +1067,14 @@ static void render_clay(cairo_t *cr, Clay_RenderCommandArray cmds) {
                     /* Record destination rect; main loop composites GPU SDL_Texture directly over UI texture */
                     g_st.prev_dst = (SDL_FRect){ bb.x, bb.y, bb.width, bb.height };
                     g_st.prev_dst_valid = true;
+                    break;
+                }
+                if ((uintptr_t)cmd->userData >= UD_PRESET_OV_BASE && g_st.presets) {
+                    int pidx = (int)((uintptr_t)cmd->userData - UD_PRESET_OV_BASE);
+                    if (pidx >= 0 && pidx < (int)g_st.presets->len) {
+                        const PurrPreset *pp = (const PurrPreset *)g_st.presets->pdata[pidx];
+                        draw_preset_widgets_overlay(cr, pp, bb.x, bb.y, bb.width, bb.height, 7.0);
+                    }
                     break;
                 }
                 cairo_surface_t *img = (cairo_surface_t *)id->imageData;
@@ -2835,6 +2873,498 @@ static void build_widgets_inspector(void) {
     if (toggle_row_pad("Click-through", &r->click_through, 50, true, true, 0, 32)) { purr_widgets_save(g_st.w_rows, g_st.w_edit); purr_widgets_sync_daemon(g_st.w_rows, g_st.w_edit); }
 }
 
+static void draw_preset_widgets_overlay(cairo_t *cr, const PurrPreset *p, double bx, double by, double bw, double bh, double radius) {
+    if (!p || p->num_widgets <= 0 || bw <= 1.0 || bh <= 1.0) return;
+    double ref_w = 1920.0, ref_h = 1080.0;
+    double sx = bw / ref_w, sy = bh / ref_h;
+    cairo_save(cr);
+    rrect(cr, bx, by, bw, bh, (Clay_CornerRadius){ (float)radius, (float)radius, (float)radius, (float)radius });
+    cairo_clip(cr);
+    for (int i = 0; i < p->num_widgets; i++) {
+        const PurrMiniWidget *mw = &p->widgets[i];
+        cairo_surface_t *wi = get_cached_img(mw->preview_path, mw->skin_path, "wprev", 420, 220);
+        if (!wi) continue;
+        double iw = (double)cairo_image_surface_get_width(wi);
+        double ih = (double)cairo_image_surface_get_height(wi);
+        if (iw <= 0 || ih <= 0) continue;
+        double scx = (mw->scale_x_pct > 0 ? mw->scale_x_pct : 100) / 100.0;
+        double scy = (mw->scale_y_pct > 0 ? mw->scale_y_pct : 100) / 100.0;
+        /* Preview PNGs are rendered at up to 420px wide; map proportionally onto 1920x1080 */
+        double dw = iw * scx * sx * 1.15;
+        double dh = ih * scy * sy * 1.15;
+        if (dw < 12.0) { double k = 12.0 / dw; dw *= k; dh *= k; }
+        double ox = (double)mw->x * sx;
+        double oy = (double)mw->y * sy;
+        const char *an = mw->anchor;
+        double dx = bx + ox, dy = by + oy;
+        if (strstr(an, "right"))  dx = bx + bw - dw - ox;
+        else if (strstr(an, "center") && !strstr(an, "left") && !strstr(an, "right")) dx = bx + (bw - dw) * 0.5 + ox;
+        else if (strcmp(an, "top_center") == 0 || strcmp(an, "bottom_center") == 0) dx = bx + (bw - dw) * 0.5 + ox;
+        if (strstr(an, "bottom")) dy = by + bh - dh - oy;
+        else if (strcmp(an, "center") == 0 || strcmp(an, "center_left") == 0 || strcmp(an, "center_right") == 0) dy = by + (bh - dh) * 0.5 + oy;
+        cairo_save(cr);
+        cairo_translate(cr, dx, dy);
+        cairo_scale(cr, dw / iw, dh / ih);
+        cairo_set_source_surface(cr, wi, 0, 0);
+        cairo_paint_with_alpha(cr, (double)mw->opacity_pct / 100.0);
+        cairo_restore(cr);
+    }
+    cairo_restore(cr);
+}
+
+/* ---------------- Presets Page (one-click Wallpaper + Widgets setups & keybinds) ---------------- */
+static void do_save_preset(void) {
+    char name[96];
+    g_strlcpy(name, g_st.p_name_buf, sizeof(name));
+    g_strstrip(name);
+    if (!name[0]) {
+        snprintf(name, sizeof(name), "Preset %u", g_st.presets ? (g_st.presets->len + 1) : 1);
+    }
+    char err[160] = "";
+    if (purr_presets_save_current(&g_st.cfg, g_st.w_rows, name, err, sizeof(err))) {
+        g_st.p_name_buf[0] = '\0';
+        purr_presets_load(g_st.presets);
+        g_st.preset_mtime_ns = purr_presets_mtime();
+        char msg[160]; snprintf(msg, sizeof(msg), "Saved preset \"%s\"", name);
+        set_toast(msg);
+    } else {
+        set_toast(err[0] ? err : "Could not save preset");
+    }
+}
+
+static gpointer preset_worker_fn(gpointer ud) {
+    (void)ud;
+    uint64_t seen_seq = 0;
+    for (;;) {
+        char req_id[96] = "";
+        uint64_t my_seq = 0;
+        g_mutex_lock(&g_st.lock);
+        while (!g_st.preset_thr_quit && g_st.preset_req_seq == seen_seq) {
+            g_cond_wait(&g_st.preset_cond, &g_st.lock);
+        }
+        if (g_st.preset_thr_quit) {
+            g_mutex_unlock(&g_st.lock);
+            return NULL;
+        }
+        g_strlcpy(req_id, g_st.preset_req_id, sizeof(req_id));
+        my_seq = g_st.preset_req_seq;
+        seen_seq = my_seq;
+        g_mutex_unlock(&g_st.lock);
+
+        if (!req_id[0]) continue;
+        PurrConfig wcfg;
+        purr_cfg_init(&wcfg);
+        purr_cfg_load(&wcfg);
+        GPtrArray *list = g_ptr_array_new_with_free_func(g_free);
+        purr_presets_load(list);
+        bool ok = false;
+        char err[160] = "";
+        for (guint i = 0; i < list->len; i++) {
+            const PurrPreset *p = (const PurrPreset *)list->pdata[i];
+            if (strcmp(p->id, req_id) == 0) {
+                ok = purr_presets_apply(&wcfg, NULL, p, err, sizeof(err));
+                break;
+            }
+        }
+        g_ptr_array_free(list, TRUE);
+        purr_cfg_free(&wcfg);
+
+        g_mutex_lock(&g_st.lock);
+        /* Only mark complete if no newer click superseded this switch */
+        if (my_seq == g_st.preset_req_seq) {
+            g_st.preset_done_seq = my_seq;
+            g_st.preset_done_ok = ok;
+            g_strlcpy(g_st.preset_done_err, err, sizeof(g_st.preset_done_err));
+            g_st.preset_done_reload = true;
+        }
+        g_mutex_unlock(&g_st.lock);
+    }
+}
+
+static void queue_preset_apply(const char *preset_id, const char *preset_name) {
+    if (!preset_id || !preset_id[0]) return;
+    /* Optimistically flip Active card immediately (0ms visual response, safe inside render loop) */
+    if (g_st.presets) {
+        for (guint i = 0; i < g_st.presets->len; i++) {
+            PurrPreset *it = (PurrPreset *)g_st.presets->pdata[i];
+            it->is_active = (strcmp(it->id, preset_id) == 0);
+        }
+    }
+    if (preset_name && preset_name[0]) {
+        char msg[160]; snprintf(msg, sizeof(msg), "Preset: %s", preset_name);
+        set_toast(msg);
+    }
+    g_mutex_lock(&g_st.lock);
+    g_strlcpy(g_st.preset_req_id, preset_id, sizeof(g_st.preset_req_id));
+    g_st.preset_req_seq++;
+    if (!g_st.preset_thr && !g_st.snapshot_mode) {
+        g_st.preset_thr = g_thread_new("purr-preset", preset_worker_fn, NULL);
+    }
+    g_cond_signal(&g_st.preset_cond);
+    g_mutex_unlock(&g_st.lock);
+}
+
+static bool queue_preset_cycle(int dir) {
+    if (!g_st.presets || g_st.presets->len == 0) return false;
+    int cur = -1;
+    for (guint i = 0; i < g_st.presets->len; i++) {
+        if (((PurrPreset *)g_st.presets->pdata[i])->is_active) { cur = (int)i; break; }
+    }
+    int n = (int)g_st.presets->len;
+    int next = (cur < 0) ? 0 : (((cur + (dir >= 0 ? 1 : -1)) % n + n) % n);
+    PurrPreset *p = (PurrPreset *)g_st.presets->pdata[next];
+    queue_preset_apply(p->id, p->name);
+    return true;
+}
+
+static void do_apply_preset(const PurrPreset *p) {
+    if (!p) return;
+    queue_preset_apply(p->id, p->name);
+}
+
+static bool is_mod_only_key(uint32_t key) {
+    return key == SDLK_LCTRL || key == SDLK_RCTRL ||
+           key == SDLK_LALT  || key == SDLK_RALT  ||
+           key == SDLK_LSHIFT || key == SDLK_RSHIFT ||
+           key == SDLK_LGUI  || key == SDLK_RGUI  ||
+           key == SDLK_CAPSLOCK;
+}
+
+static bool key_to_token(uint32_t key, char *out, size_t sz, bool *out_is_fn) {
+    if (out_is_fn) *out_is_fn = false;
+    if (key >= SDLK_F1 && key <= SDLK_F12) {
+        if (out_is_fn) *out_is_fn = true;
+        snprintf(out, sz, "F%u", (unsigned)((key - SDLK_F1) + 1));
+        return true;
+    }
+    switch (key) {
+        case SDLK_LEFT:     g_strlcpy(out, "Left", sz); return true;
+        case SDLK_RIGHT:    g_strlcpy(out, "Right", sz); return true;
+        case SDLK_UP:       g_strlcpy(out, "Up", sz); return true;
+        case SDLK_DOWN:     g_strlcpy(out, "Down", sz); return true;
+        case SDLK_PAGEUP:   g_strlcpy(out, "PageUp", sz); return true;
+        case SDLK_PAGEDOWN: g_strlcpy(out, "PageDown", sz); return true;
+        case SDLK_HOME:     g_strlcpy(out, "Home", sz); return true;
+        case SDLK_END:      g_strlcpy(out, "End", sz); return true;
+        case SDLK_INSERT:   g_strlcpy(out, "Insert", sz); return true;
+        case SDLK_TAB:      g_strlcpy(out, "Tab", sz); return true;
+        case SDLK_SPACE:    g_strlcpy(out, "Space", sz); return true;
+        default: break;
+    }
+    if (key >= 'a' && key <= 'z') { snprintf(out, sz, "%c", (int)(key - 'a' + 'A')); return true; }
+    if (key >= 'A' && key <= 'Z') { snprintf(out, sz, "%c", (int)key); return true; }
+    if (key >= 33 && key <= 126 && key != '+') { snprintf(out, sz, "%c", (int)key); return true; }
+    if (key == '+') { g_strlcpy(out, "Plus", sz); return true; }
+    return false;
+}
+
+static bool format_sdl_keybind(uint32_t key, uint32_t mod, char *out, size_t sz, bool *out_needs_mod) {
+    if (out_needs_mod) *out_needs_mod = false;
+    bool is_fn = false;
+    char tok[32];
+    if (!key_to_token(key, tok, sizeof(tok), &is_fn)) return false;
+    bool has_mod = ((mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_SHIFT | SDL_KMOD_GUI)) != 0);
+    if (!has_mod && !is_fn) {
+        if (out_needs_mod) *out_needs_mod = true;
+        return false;
+    }
+    out[0] = '\0';
+    if (mod & SDL_KMOD_GUI)   g_strlcat(out, "Super+", sz);
+    if (mod & SDL_KMOD_CTRL)  g_strlcat(out, "Ctrl+", sz);
+    if (mod & SDL_KMOD_ALT)   g_strlcat(out, "Alt+", sz);
+    if (mod & SDL_KMOD_SHIFT) g_strlcat(out, "Shift+", sz);
+    g_strlcat(out, tok, sz);
+    return true;
+}
+
+static bool match_sdl_keybind(const char *spec, uint32_t key, uint32_t mod) {
+    if (!spec || !spec[0] || is_mod_only_key(key)) return false;
+    bool w_ctrl = false, w_alt = false, w_shift = false, w_gui = false;
+    char w_key[32] = "";
+    const char *p = spec;
+    while (*p) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        const char *plus = strchr(p, '+');
+        char tok[32];
+        size_t tl = plus ? (size_t)(plus - p) : strlen(p);
+        if (tl >= sizeof(tok)) tl = sizeof(tok) - 1;
+        memcpy(tok, p, tl); tok[tl] = '\0';
+        g_strstrip(tok);
+        if (g_ascii_strcasecmp(tok, "Ctrl") == 0 || g_ascii_strcasecmp(tok, "Control") == 0 || g_ascii_strcasecmp(tok, "Primary") == 0) w_ctrl = true;
+        else if (g_ascii_strcasecmp(tok, "Alt") == 0) w_alt = true;
+        else if (g_ascii_strcasecmp(tok, "Shift") == 0) w_shift = true;
+        else if (g_ascii_strcasecmp(tok, "Super") == 0 || g_ascii_strcasecmp(tok, "Meta") == 0 || g_ascii_strcasecmp(tok, "GUI") == 0) w_gui = true;
+        else if (tok[0]) g_strlcpy(w_key, tok, sizeof(w_key));
+        if (!plus) break;
+        p = plus + 1;
+    }
+    if (!w_key[0]) return false;
+    if (w_ctrl  != ((mod & SDL_KMOD_CTRL) != 0)) return false;
+    if (w_alt   != ((mod & SDL_KMOD_ALT) != 0)) return false;
+    if (w_shift != ((mod & SDL_KMOD_SHIFT) != 0)) return false;
+    if (w_gui   != ((mod & SDL_KMOD_GUI) != 0)) return false;
+    char cur[32];
+    if (!key_to_token(key, cur, sizeof(cur), NULL)) return false;
+    return g_ascii_strcasecmp(cur, w_key) == 0;
+}
+
+static void build_presets_center(void) {
+    CLAY(CLAY_ID("PHdr"), {
+        .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) }, .padding = { 0, 108, 0, 0 }, .childGap = 10, .childAlignment = { CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_CENTER } },
+    }) {
+        CLAY(CLAY_ID("PTitCol"), { .layout = { .layoutDirection = CLAY_TOP_TO_BOTTOM, .childGap = 2 } }) {
+            CLAY_TEXT(CLAY_STRING("Presets"), { .fontId = 0, .fontSize = 20, .textColor = C_TEXT });
+            CLAY_TEXT(CLAY_STRING("Save wallpaper and widget setups to switch in one click."), { .fontId = 0, .fontSize = 12, .textColor = C_MUTED });
+        }
+        CLAY(CLAY_ID("PHdrSp"), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
+        CLAY(CLAY_ID("PNameBox"), {
+            .layout = { .sizing = { CLAY_SIZING_FIXED(200), CLAY_SIZING_FIXED(34) }, .padding = { 12, 12, 0, 0 }, .childAlignment = { CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_CENTER } },
+            .backgroundColor = C_CARD,
+            .cornerRadius = CLAY_CORNER_RADIUS(6),
+            .border = { .color = g_st.p_name_focused ? C_BORDER_HI : C_BORDER_CT, .width = { 1, 1, 1, 1 } },
+        }) {
+            if (g_st.m_clicked) {
+                g_st.p_name_focused = Clay_Hovered();
+                if (g_st.p_name_focused) {
+                    g_st.search_focused = false;
+                    g_st.w_search_focused = false;
+                    g_st.caret_on = true;
+                    g_st.last_caret_ns = SDL_GetTicksNS();
+                }
+                if (g_st.sdl_win) {
+                    if (g_st.p_name_focused || g_st.search_focused || g_st.w_search_focused) SDL_StartTextInput(g_st.sdl_win);
+                    else SDL_StopTextInput(g_st.sdl_win);
+                }
+            }
+            bool empty = (g_st.p_name_buf[0] == '\0');
+            if (empty) {
+                if (g_st.p_name_focused && g_st.caret_on) {
+                    CLAY(CLAY_ID("PCaretE"), { .layout = { .sizing = { CLAY_SIZING_FIXED(1.5f), CLAY_SIZING_FIXED(14) } }, .backgroundColor = C_TEXT }) {}
+                }
+                CLAY_TEXT(CLAY_STRING("Preset name…"), { .fontId = 0, .fontSize = 12, .textColor = C_MUTED });
+            } else {
+                CLAY_TEXT(cs(g_st.p_name_buf), { .fontId = 0, .fontSize = 12, .textColor = C_TEXT });
+                if (g_st.p_name_focused && g_st.caret_on) {
+                    CLAY(CLAY_ID("PCaret"), { .layout = { .sizing = { CLAY_SIZING_FIXED(1.5f), CLAY_SIZING_FIXED(14) } }, .backgroundColor = C_TEXT }) {}
+                }
+            }
+        }
+        CLAY(CLAY_ID("PSaveB"), {
+            .layout = { .padding = { 14, 14, 8, 8 } },
+            .backgroundColor = Clay_Hovered() ? (Clay_Color){ 226, 226, 227, 255 } : C_WHITE,
+            .cornerRadius = CLAY_CORNER_RADIUS(6),
+        }) {
+            if (Clay_Hovered() && g_st.m_clicked) do_save_preset();
+            CLAY_TEXT(CLAY_STRING("Save Current"), { .fontId = 1, .fontSize = 12, .textColor = C_DARK_TXT });
+        }
+    }
+
+    /* Keybind strip (click Prev/Next pill to record custom shortcut) */
+    CLAY(CLAY_ID("PKeys"), {
+        .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) }, .padding = { 14, 14, 9, 9 }, .childGap = 10, .childAlignment = { CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_CENTER } },
+        .backgroundColor = C_CARD,
+        .cornerRadius = CLAY_CORNER_RADIUS(8),
+        .border = { .color = C_BORDER, .width = { 1, 1, 1, 1 } },
+    }) {
+        CLAY_TEXT(CLAY_STRING("Cycle Keybinds"), { .fontId = 1, .fontSize = 12, .textColor = C_TEXT });
+        CLAY_TEXT(CLAY_STRING("Prev"), { .fontId = 0, .fontSize = 11, .textColor = C_MUTED });
+        bool rec_p = (g_st.p_bind_target == 1);
+        CLAY(CLAY_ID("PKPrev"), {
+            .layout = { .padding = { 10, 10, 4, 4 }, .childAlignment = { CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER } },
+            .backgroundColor = rec_p ? C_ACTIVE : (Clay_Hovered() ? C_HOVER : C_BG),
+            .cornerRadius = CLAY_CORNER_RADIUS(5),
+            .border = { .color = rec_p ? C_BORDER_HI : (Clay_Hovered() ? C_BORDER_HI : C_BORDER_CT), .width = { 1, 1, 1, 1 } },
+        }) {
+            if (Clay_Hovered() && g_st.m_clicked) {
+                g_st.p_name_focused = false;
+                g_st.search_focused = false;
+                g_st.w_search_focused = false;
+                if (g_st.sdl_win) SDL_StopTextInput(g_st.sdl_win);
+                g_st.p_bind_target = rec_p ? 0 : 1;
+                if (g_st.p_bind_target) set_toast("Press Prev shortcut (Esc to cancel)");
+            }
+            CLAY_TEXT(rec_p ? CLAY_STRING("Press keys…") : cs(g_st.p_key_prev),
+                      { .fontId = rec_p ? 1 : 0, .fontSize = 12, .textColor = rec_p ? C_WHITE : C_TEXT });
+        }
+        CLAY_TEXT(CLAY_STRING("Next"), { .fontId = 0, .fontSize = 11, .textColor = C_MUTED });
+        bool rec_n = (g_st.p_bind_target == 2);
+        CLAY(CLAY_ID("PKNext"), {
+            .layout = { .padding = { 10, 10, 4, 4 }, .childAlignment = { CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER } },
+            .backgroundColor = rec_n ? C_ACTIVE : (Clay_Hovered() ? C_HOVER : C_BG),
+            .cornerRadius = CLAY_CORNER_RADIUS(5),
+            .border = { .color = rec_n ? C_BORDER_HI : (Clay_Hovered() ? C_BORDER_HI : C_BORDER_CT), .width = { 1, 1, 1, 1 } },
+        }) {
+            if (Clay_Hovered() && g_st.m_clicked) {
+                g_st.p_name_focused = false;
+                g_st.search_focused = false;
+                g_st.w_search_focused = false;
+                if (g_st.sdl_win) SDL_StopTextInput(g_st.sdl_win);
+                g_st.p_bind_target = rec_n ? 0 : 2;
+                if (g_st.p_bind_target) set_toast("Press Next shortcut (Esc to cancel)");
+            }
+            CLAY_TEXT(rec_n ? CLAY_STRING("Press keys…") : cs(g_st.p_key_next),
+                      { .fontId = rec_n ? 1 : 0, .fontSize = 12, .textColor = rec_n ? C_WHITE : C_TEXT });
+        }
+        CLAY(CLAY_ID("PKSp"), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
+        CLAY(CLAY_ID("PBindB"), {
+            .layout = { .padding = { 12, 12, 5, 5 } },
+            .backgroundColor = Clay_Hovered() ? C_ACTIVE : C_CLEAR,
+            .cornerRadius = CLAY_CORNER_RADIUS(5),
+            .border = { .color = C_BORDER_CT, .width = { 1, 1, 1, 1 } },
+        }) {
+            if (Clay_Hovered() && g_st.m_clicked) {
+                g_st.p_bind_target = 0;
+                char msg[200] = "";
+                purr_presets_bind_global_keys(g_st.p_key_prev, g_st.p_key_next, msg, sizeof(msg));
+                g_st.preset_mtime_ns = purr_presets_mtime();
+                set_toast(msg);
+            }
+            CLAY_TEXT(CLAY_STRING("Bind Global Keys"), { .fontId = 0, .fontSize = 12, .textColor = C_TEXT });
+        }
+    }
+
+    CLAY(CLAY_ID("PScroll"), {
+        .layout = { .layoutDirection = CLAY_TOP_TO_BOTTOM, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_GROW(0) }, .childGap = 16 },
+        .clip = { .vertical = true, .childOffset = Clay_GetScrollOffset() },
+    }) {
+        if (!g_st.presets || g_st.presets->len == 0) {
+            CLAY(CLAY_ID("PEmpty"), {
+                .layout = { .layoutDirection = CLAY_TOP_TO_BOTTOM, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(200) }, .childGap = 8, .childAlignment = { CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER } },
+                .backgroundColor = C_CARD,
+                .cornerRadius = CLAY_CORNER_RADIUS(10),
+                .border = { .color = C_BORDER, .width = { 1, 1, 1, 1 } },
+            }) {
+                CLAY_TEXT(CLAY_STRING("No presets saved yet"), { .fontId = 1, .fontSize = 14, .textColor = C_TEXT });
+                CLAY_TEXT(CLAY_STRING("Type a name above and click Save Current to capture your wallpaper and active widgets."), { .fontId = 0, .fontSize = 12, .textColor = C_MUTED });
+            }
+        } else {
+            float avail = fmaxf(260.0f, (float)(g_st.win_w - 216 - 56));
+            int cols = (avail < 620.0f) ? 2 : 3;
+            int rows = ((int)g_st.presets->len + cols - 1) / cols;
+            float cw = fmaxf(180.0f, floorf((avail - (float)(cols - 1) * 16.0f) / (float)cols));
+            float ch = floorf(cw * 0.56f);
+            /* Determine which video preset card gets live GPU video playback */
+            int want_live = -1;
+            if (g_st.preset_hov_idx >= 0 && g_st.preset_hov_idx < (int)g_st.presets->len) {
+                PurrPreset *hp = (PurrPreset *)g_st.presets->pdata[g_st.preset_hov_idx];
+                if (strcmp(hp->kind, "video") == 0 && hp->media[0]) want_live = g_st.preset_hov_idx;
+            }
+            if (want_live < 0) {
+                for (int i = 0; i < (int)g_st.presets->len; i++) {
+                    PurrPreset *ap = (PurrPreset *)g_st.presets->pdata[i];
+                    if (ap->is_active && strcmp(ap->kind, "video") == 0 && ap->media[0]) { want_live = i; break; }
+                }
+            }
+            if (want_live < 0) {
+                for (int i = 0; i < (int)g_st.presets->len; i++) {
+                    PurrPreset *ap = (PurrPreset *)g_st.presets->pdata[i];
+                    if (strcmp(ap->kind, "video") == 0 && ap->media[0]) { want_live = i; break; }
+                }
+            }
+            g_st.preset_live_idx = want_live;
+            if (!g_st.snapshot_mode) {
+                if (want_live >= 0) {
+                    PurrPreset *lp = (PurrPreset *)g_st.presets->pdata[want_live];
+                    prev_sync_target(lp->media, NULL);
+                } else {
+                    prev_sync_target(NULL, NULL);
+                }
+            }
+            int next_hov = -1;
+            for (int r = 0; r < rows; r++) {
+                CLAY(CLAY_IDI("PR", r), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) }, .childGap = 16 } }) {
+                    for (int c = 0; c < cols; c++) {
+                        int idx = r * cols + c;
+                        if (idx >= (int)g_st.presets->len) break;
+                        PurrPreset *p = (PurrPreset *)g_st.presets->pdata[idx];
+                        const char *jk = strcmp(p->kind, "video") == 0 ? "vthumb" : NULL;
+                        cairo_surface_t *img = p->thumb[0] ? get_cached_img(p->thumb, p->media, jk, 480, 280) : NULL;
+                        bool is_live_card = (idx == want_live && !g_st.snapshot_mode);
+                        CLAY(CLAY_IDI("PC", idx), {
+                            .layout = { .layoutDirection = CLAY_TOP_TO_BOTTOM, .sizing = { CLAY_SIZING_FIXED(cw), CLAY_SIZING_FIT(0) }, .padding = { 10, 10, 10, 12 }, .childGap = 8 },
+                            .backgroundColor = C_CARD,
+                            .cornerRadius = CLAY_CORNER_RADIUS(10),
+                            .border = { .color = p->is_active ? C_BORDER_HI : C_BORDER, .width = { 1, 1, 1, 1 } },
+                        }) {
+                            if (Clay_Hovered()) next_hov = idx;
+                            CLAY(CLAY_IDI("PCImg", idx), {
+                                .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(ch) }, .childAlignment = { CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER } },
+                                .backgroundColor = C_BG,
+                                .cornerRadius = CLAY_CORNER_RADIUS(7),
+                            }) {
+                                if (Clay_Hovered() && g_st.m_clicked && !p->is_active) do_apply_preset(p);
+                                if (img) {
+                                    CLAY(CLAY_IDI("PCImI", idx), {
+                                        .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_GROW(0) } },
+                                        .cornerRadius = CLAY_CORNER_RADIUS(7),
+                                        .image = { .imageData = img },
+                                    }) {}
+                                } else if (p->thumb[0]) {
+                                    CLAY(CLAY_IDI("PCImS", idx), {
+                                        .layout = { .sizing = { CLAY_SIZING_FIXED(20), CLAY_SIZING_FIXED(20) } },
+                                        .image = { .imageData = g_st.logo },
+                                        .userData = UD_SPINNER_DIM,
+                                    }) {}
+                                } else {
+                                    CLAY_TEXT(CLAY_STRING("No Preview"), { .fontId = 0, .fontSize = 11, .textColor = C_MUTED });
+                                }
+                                /* Anchor slot for GPU live video playback (active/hovered video preset) */
+                                if (is_live_card) {
+                                    CLAY(CLAY_IDI("PCVid", idx), {
+                                        .floating = { .attachTo = CLAY_ATTACH_TO_PARENT, .attachPoints = { CLAY_ATTACH_POINT_LEFT_TOP, CLAY_ATTACH_POINT_LEFT_TOP } },
+                                        .layout = { .sizing = { CLAY_SIZING_FIXED(cw - 20.0f), CLAY_SIZING_FIXED(ch) } },
+                                        .image = { .imageData = g_st.logo },
+                                        .userData = UD_PREV_VIDEO,
+                                    }) {}
+                                }
+                                /* Miniature widgets overlay rendered at saved desktop positions/anchors */
+                                if (p->num_widgets > 0) {
+                                    CLAY(CLAY_IDI("PCOv", idx), {
+                                        .floating = { .attachTo = CLAY_ATTACH_TO_PARENT, .attachPoints = { CLAY_ATTACH_POINT_LEFT_TOP, CLAY_ATTACH_POINT_LEFT_TOP } },
+                                        .layout = { .sizing = { CLAY_SIZING_FIXED(cw - 20.0f), CLAY_SIZING_FIXED(ch) } },
+                                        .image = { .imageData = g_st.logo },
+                                        .userData = (void *)(UD_PRESET_OV_BASE + (uintptr_t)idx),
+                                    }) {}
+                                }
+                            }
+                            CLAY(CLAY_IDI("PCMeta", idx), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) }, .childGap = 8, .childAlignment = { CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_CENTER } } }) {
+                                CLAY(CLAY_IDI("PCTxt", idx), { .layout = { .layoutDirection = CLAY_TOP_TO_BOTTOM, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) }, .childGap = 2 } }) {
+                                    CLAY_TEXT(cs(p->name), { .fontId = 1, .fontSize = 13, .textColor = C_TEXT });
+                                    CLAY_TEXT(cf("%d widget%s · %s", p->widget_count, p->widget_count == 1 ? "" : "s",
+                                                 g_ascii_strcasecmp(p->arrangement, "span") == 0 ? "Span" : (g_ascii_strcasecmp(p->arrangement, "duplicate") == 0 ? "Duplicate" : "Per display")),
+                                              { .fontId = 0, .fontSize = 11, .textColor = C_MUTED });
+                                }
+                                CLAY(CLAY_IDI("PCDel", idx), {
+                                    .layout = { .padding = { 8, 8, 5, 5 } },
+                                    .backgroundColor = Clay_Hovered() ? C_DANGER_BG : C_CLEAR,
+                                    .cornerRadius = CLAY_CORNER_RADIUS(5),
+                                    .border = { .color = Clay_Hovered() ? C_DANGER_BD : C_BORDER_CT, .width = { 1, 1, 1, 1 } },
+                                }) {
+                                    if (Clay_Hovered() && g_st.m_clicked) {
+                                        g_strlcpy(g_st.preset_del_id, p->id, sizeof(g_st.preset_del_id));
+                                    }
+                                    CLAY_TEXT(CLAY_STRING("Delete"), { .fontId = 0, .fontSize = 11, .textColor = Clay_Hovered() ? C_DANGER_TX : C_MUTED });
+                                }
+                                CLAY(CLAY_IDI("PCLoad", idx), {
+                                    .layout = { .padding = { 12, 12, 5, 5 } },
+                                    .backgroundColor = p->is_active ? C_ACTIVE : (Clay_Hovered() ? (Clay_Color){ 226, 226, 227, 255 } : C_WHITE),
+                                    .cornerRadius = CLAY_CORNER_RADIUS(5),
+                                }) {
+                                    if (Clay_Hovered() && g_st.m_clicked) do_apply_preset(p);
+                                    CLAY_TEXT(p->is_active ? CLAY_STRING("Active") : CLAY_STRING("Load"),
+                                              { .fontId = 1, .fontSize = 11, .textColor = p->is_active ? C_TEXT : C_DARK_TXT });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            g_st.preset_hov_idx = next_hov;
+        }
+    }
+}
+
 /* ---------------- Settings Page (exact orig_settings.png & orig_settings_bot.png) ---------------- */
 static void build_settings_center(void) {
     CLAY(CLAY_ID("SScroll"), {
@@ -3000,22 +3530,27 @@ static Clay_RenderCommandArray build_ui(float dt) {
                     CLAY_TEXT(CLAY_STRING("Wallpaper Studio"), { .fontId = 0, .fontSize = 11, .textColor = C_MUTED });
                 }
             }
-            const char *nlabels[4] = { "Library", "Community", "Widgets", "Settings" };
-            int nicos[4] = { ICO_LIBRARY, ICO_COMMUNITY, ICO_WIDGETS, ICO_SETTINGS };
-            for (int i = 0; i < 4; i++) {
-                bool a = (g_st.tab == i);
+            const char *nlabels[5] = { "Library", "Community", "Widgets", "Presets", "Settings" };
+            int ntabs[5] = { 0, 1, 2, 4, 3 };
+            int nicos[5] = { ICO_LIBRARY, ICO_COMMUNITY, ICO_WIDGETS, ICO_PRESETS, ICO_SETTINGS };
+            for (int i = 0; i < 5; i++) {
+                int ti = ntabs[i];
+                bool a = (g_st.tab == ti);
                 CLAY(CLAY_IDI("Nav", i), {
                     .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(34) }, .padding = { 10, 10, 0, 0 }, .childGap = 10, .childAlignment = { CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_CENTER } },
                     .backgroundColor = a ? C_ACTIVE : (Clay_Hovered() ? C_HOVER : C_CLEAR),
                     .cornerRadius = CLAY_CORNER_RADIUS(6),
                 }) {
                     if (Clay_Hovered() && g_st.m_clicked) {
-                        if (g_st.tab != i) prev_stop();
-                        g_st.tab = i;
+                        if (g_st.tab != ti) prev_stop();
+                        g_st.tab = ti;
                         g_st.disp_menu_open = false;
                         g_st.anchor_menu_open = false;
-                        if (i == 1 && !g_st.disc_loaded) { g_st.disc_loaded = true; start_disc_fetch(false); }
-                        if (i == 2) purr_widgets_load(g_st.w_rows, &g_st.w_edit);
+                        g_st.p_name_focused = false;
+                        g_st.p_bind_target = 0;
+                        if (ti == 1 && !g_st.disc_loaded) { g_st.disc_loaded = true; start_disc_fetch(false); }
+                        if (ti == 2) purr_widgets_load(g_st.w_rows, &g_st.w_edit);
+                        if (ti == 4) purr_presets_load(g_st.presets);
                     }
                     cairo_surface_t *ic = a ? g_st.icons_hi[nicos[i]] : g_st.icons_dim[nicos[i]];
                     if (ic) CLAY(CLAY_IDI("NI", i), { .layout = { .sizing = { CLAY_SIZING_FIXED(16), CLAY_SIZING_FIXED(16) } }, .image = { .imageData = ic } }) {}
@@ -3056,6 +3591,7 @@ static Clay_RenderCommandArray build_ui(float dt) {
                 if (g_st.tab == 0) build_library_center();
                 else if (g_st.tab == 1) build_community_center();
                 else if (g_st.tab == 2) build_widgets_center();
+                else if (g_st.tab == 4) build_presets_center();
                 else build_settings_center();
             }
 
@@ -3361,6 +3897,7 @@ int main(int argc, char **argv) {
     curl_global_init(CURL_GLOBAL_DEFAULT);
     memset(&g_st, 0, sizeof(g_st));
     g_mutex_init(&g_st.lock);
+    g_cond_init(&g_st.preset_cond);
     purr_cfg_init(&g_st.cfg);
     purr_cfg_load(&g_st.cfg);
     purr_taste_init();
@@ -3369,10 +3906,39 @@ int main(int argc, char **argv) {
         if (strcmp(argv[i], "--restore") == 0) {
             purr_run_restore(&g_st.cfg);
             purr_taste_free();
-    purr_cfg_free(&g_st.cfg);
+            purr_cfg_free(&g_st.cfg);
             g_mutex_clear(&g_st.lock);
             curl_global_cleanup();
             return 0;
+        } else if (strcmp(argv[i], "--preset-next") == 0 || strcmp(argv[i], "--preset-prev") == 0) {
+            int dir = (strcmp(argv[i], "--preset-next") == 0) ? 1 : -1;
+            char pname[96] = "";
+            bool ok = purr_presets_cycle(&g_st.cfg, NULL, dir, pname, sizeof(pname));
+            if (ok) printf("Loaded preset: %s\n", pname);
+            purr_taste_free();
+            purr_cfg_free(&g_st.cfg);
+            g_mutex_clear(&g_st.lock);
+            curl_global_cleanup();
+            return ok ? 0 : 1;
+        } else if (strcmp(argv[i], "--preset-apply") == 0 && i + 1 < argc) {
+            const char *want = argv[i + 1];
+            GPtrArray *pl = g_ptr_array_new_with_free_func(g_free);
+            purr_presets_load(pl);
+            bool ok = false;
+            for (guint j = 0; j < pl->len; j++) {
+                PurrPreset *p = (PurrPreset *)pl->pdata[j];
+                if (g_ascii_strcasecmp(p->name, want) == 0 || strcmp(p->id, want) == 0) {
+                    char err[160] = "";
+                    ok = purr_presets_apply(&g_st.cfg, NULL, p, err, sizeof(err));
+                    break;
+                }
+            }
+            g_ptr_array_free(pl, TRUE);
+            purr_taste_free();
+            purr_cfg_free(&g_st.cfg);
+            g_mutex_clear(&g_st.lock);
+            curl_global_cleanup();
+            return ok ? 0 : 1;
         }
     }
 
@@ -3395,6 +3961,9 @@ int main(int argc, char **argv) {
     g_st.disc_items = g_ptr_array_new_with_free_func(g_free);
     g_st.w_rows = g_ptr_array_new_with_free_func(g_free);
     g_st.w_comm_items = g_ptr_array_new_with_free_func(g_free);
+    g_st.presets = g_ptr_array_new_with_free_func(g_free);
+    g_st.preset_live_idx = -1;
+    g_st.preset_hov_idx = -1;
     g_st.asset_pool = g_thread_pool_new(asset_pool_fn, NULL, 4, FALSE, NULL);
     g_st.surf_cache = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, surf_destroy_cb);
     g_st.inflight = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
@@ -3408,6 +3977,9 @@ int main(int argc, char **argv) {
     g_st.lib_sel = g_st.lib_items->len > 0 ? 0 : -1;
     purr_widgets_load(g_st.w_rows, &g_st.w_edit);
     g_st.w_sel = g_st.w_rows->len > 0 ? 0 : -1;
+    purr_presets_load(g_st.presets);
+    purr_presets_load_keys(g_st.p_key_prev, sizeof(g_st.p_key_prev), g_st.p_key_next, sizeof(g_st.p_key_next));
+    g_st.preset_mtime_ns = purr_presets_mtime();
     g_st.paused = purr_ipc_is_any_paused();
 
     uint64_t mem_sz = Clay_MinMemorySize();
@@ -3434,6 +4006,8 @@ int main(int argc, char **argv) {
                 char err[256] = "";
                 purr_widgets_fetch_comm(g_st.w_comm_items, err, sizeof(err));
                 g_st.wc_sel = g_st.w_comm_items->len > 0 ? 0 : -1;
+            } else if (strcmp(snap_tab, "presets") == 0) {
+                g_st.tab = 4;
             } else if (strcmp(snap_tab, "settings") == 0) {
                 g_st.tab = 3;
             } else if (strcmp(snap_tab, "settings_bot") == 0) {
@@ -3464,6 +4038,13 @@ int main(int argc, char **argv) {
         if (g_getenv("PURRALLAX_DEBUG")) fprintf(stderr, "SDL3 renderer: %s\n", SDL_GetRendererName(ren));
         SDL_Texture *prev_tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, PREV_W, PREV_H);
         SDL_SetTextureBlendMode(prev_tex, SDL_BLENDMODE_BLEND);
+#ifndef _WIN32
+        SDL_Texture *preset_ov_tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, 420, 236);
+        SDL_SetTextureBlendMode(preset_ov_tex, SDL_BLENDMODE_BLEND);
+        cairo_surface_t *preset_ov_surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 420, 236);
+        cairo_t *preset_ov_cr = cairo_create(preset_ov_surf);
+        int last_preset_ov_idx = -1;
+#endif
 #ifdef _WIN32
         SDL_Texture *tex = NULL;
         cairo_surface_t *surf = NULL;
@@ -3493,8 +4074,8 @@ int main(int argc, char **argv) {
             bool animating = !is_min && (!g_st.splash_done || g_st.applying || g_st.toast_t > 0.0f ||
                               g_st.disc_fetching || g_st.w_comm_fetching || g_st.w_comm_installing ||
                               g_st.prev_loading || g_st.dl_active || has_inflight);
-            bool input_focused = !is_min && (g_st.search_focused || g_st.w_search_focused);
-            bool previewing = !is_min && (g_st.prev_has_frame && (g_st.tab == 0 || (g_st.tab == 1 && g_st.disc_sel >= 0)));
+            bool input_focused = !is_min && (g_st.search_focused || g_st.w_search_focused || g_st.p_name_focused);
+            bool previewing = !is_min && (g_st.prev_has_frame && (g_st.tab == 0 || (g_st.tab == 1 && g_st.disc_sel >= 0) || (g_st.tab == 4 && g_st.preset_live_idx >= 0)));
             SDL_Event ev;
             int wait_to = is_min ? 500 : ((previewing || motion_pending) ? 33 : (input_focused ? 120 : 250));
             int got_ev = animating ? SDL_PollEvent(&ev) : SDL_WaitEventTimeout(&ev, wait_to);
@@ -3527,17 +4108,62 @@ int main(int argc, char **argv) {
                 else if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN && ev.button.button == SDL_BUTTON_LEFT) { g_st.m_down = true; g_st.m_clicked = true; dirty = true; motion_pending = false; }
                 else if (ev.type == SDL_EVENT_MOUSE_BUTTON_UP && ev.button.button == SDL_BUTTON_LEFT) { g_st.m_down = false; dirty = true; motion_pending = false; }
                 else if (ev.type == SDL_EVENT_MOUSE_WHEEL) { g_st.wheel_y += ev.wheel.y * 28.0f; dirty = true; }
-                else if (ev.type == SDL_EVENT_WINDOW_EXPOSED || ev.type == SDL_EVENT_WINDOW_FOCUS_GAINED) { dirty = true; force_paint = true; }
+                else if (ev.type == SDL_EVENT_WINDOW_EXPOSED || ev.type == SDL_EVENT_WINDOW_FOCUS_GAINED) {
+                    dirty = true; force_paint = true;
+                    g_st.last_preset_poll_ns = 0; /* immediately sync external keybind switches */
+                }
                 else if (ev.type == SDL_EVENT_TEXT_INPUT) {
-                    char *buf = g_st.search_focused ? g_st.search_buf : (g_st.w_search_focused ? g_st.w_search_buf : NULL);
+                    char *buf = g_st.search_focused ? g_st.search_buf
+                              : (g_st.w_search_focused ? g_st.w_search_buf
+                              : (g_st.p_name_focused ? g_st.p_name_buf : NULL));
+                    size_t cap = g_st.p_name_focused ? sizeof(g_st.p_name_buf) : 256;
                     if (buf) {
                         size_t l = strlen(buf), tl = strlen(ev.text.text);
-                        if (l + tl + 1 < 256) strcat(buf, ev.text.text);
+                        if (l + tl + 1 < cap) strcat(buf, ev.text.text);
                         g_st.caret_on = true; g_st.last_caret_ns = now_ns;
                         dirty = true;
                     }
-                } else if (ev.type == SDL_EVENT_KEY_DOWN && (g_st.search_focused || g_st.w_search_focused)) {
-                    char *buf = g_st.search_focused ? g_st.search_buf : g_st.w_search_buf;
+                } else if (ev.type == SDL_EVENT_KEY_DOWN && g_st.p_bind_target != 0) {
+                    if (ev.key.key == SDLK_ESCAPE) {
+                        g_st.p_bind_target = 0;
+                        set_toast("Keybind recording cancelled");
+                    } else if (!is_mod_only_key(ev.key.key)) {
+                        char combo[64] = "";
+                        bool needs_mod = false;
+                        if (format_sdl_keybind(ev.key.key, ev.key.mod, combo, sizeof(combo), &needs_mod)) {
+                            if (g_st.p_bind_target == 1) g_strlcpy(g_st.p_key_prev, combo, sizeof(g_st.p_key_prev));
+                            else g_strlcpy(g_st.p_key_next, combo, sizeof(g_st.p_key_next));
+                            purr_presets_save_keys(g_st.p_key_prev, g_st.p_key_next);
+                            char msg[180];
+                            if (purr_presets_global_keys_registered()) {
+                                char bmsg[160] = "";
+                                if (purr_presets_bind_global_keys(g_st.p_key_prev, g_st.p_key_next, bmsg, sizeof(bmsg)))
+                                    g_strlcpy(msg, bmsg, sizeof(msg));
+                                else
+                                    snprintf(msg, sizeof(msg), "Saved %s (click Bind Global Keys to sync)", combo);
+                            } else {
+                                snprintf(msg, sizeof(msg), "Set %s keybind: %s (click Bind Global Keys to apply system-wide)",
+                                         g_st.p_bind_target == 1 ? "Prev" : "Next", combo);
+                            }
+                            g_st.preset_mtime_ns = purr_presets_mtime();
+                            g_st.p_bind_target = 0;
+                            set_toast(msg);
+                        } else if (needs_mod) {
+                            set_toast("Include Ctrl, Alt, Shift, or Super (or F1-F12)");
+                        }
+                    }
+                    dirty = true;
+                } else if (ev.type == SDL_EVENT_KEY_DOWN &&
+                           (match_sdl_keybind(g_st.p_key_next, ev.key.key, ev.key.mod) ||
+                            match_sdl_keybind(g_st.p_key_prev, ev.key.key, ev.key.mod))) {
+                    int dir = match_sdl_keybind(g_st.p_key_next, ev.key.key, ev.key.mod) ? 1 : -1;
+                    if (!queue_preset_cycle(dir)) {
+                        set_toast("Save a preset first to cycle");
+                    }
+                    dirty = true;
+                } else if (ev.type == SDL_EVENT_KEY_DOWN && (g_st.search_focused || g_st.w_search_focused || g_st.p_name_focused)) {
+                    char *buf = g_st.search_focused ? g_st.search_buf
+                              : (g_st.w_search_focused ? g_st.w_search_buf : g_st.p_name_buf);
                     if (ev.key.key == SDLK_BACKSPACE) {
                         size_t l = strlen(buf);
                         if (l > 0) buf[l - 1] = '\0';
@@ -3547,9 +4173,12 @@ int main(int argc, char **argv) {
                         g_ptr_array_set_size(g_st.disc_items, 0);
                         start_disc_fetch(false);
                         dirty = true;
+                    } else if ((ev.key.key == SDLK_RETURN || ev.key.key == SDLK_KP_ENTER) && g_st.p_name_focused) {
+                        do_save_preset();
+                        dirty = true;
                     }
                 } else if (ev.type == SDL_EVENT_KEY_DOWN && ev.key.key == SDLK_DELETE &&
-                           !g_st.search_focused && !g_st.w_search_focused &&
+                           !g_st.search_focused && !g_st.w_search_focused && !g_st.p_name_focused &&
                            g_st.tab == 2 && g_st.w_tab == 0 &&
                            g_st.w_sel >= 0 && g_st.w_sel < (int)g_st.w_rows->len) {
                     PurrWidgetRow *wr = (PurrWidgetRow *)g_st.w_rows->pdata[g_st.w_sel];
@@ -3574,6 +4203,53 @@ int main(int argc, char **argv) {
                     dirty = true; force_paint = true;
                 }
                 got_ev = SDL_PollEvent(&ev);
+            }
+
+            /* Deferred preset delete (safe outside build_ui loop) */
+            if (g_st.preset_del_id[0]) {
+                purr_presets_delete(g_st.preset_del_id);
+                g_st.preset_del_id[0] = '\0';
+                purr_presets_load(g_st.presets);
+                g_st.preset_mtime_ns = purr_presets_mtime();
+                set_toast("Deleted preset");
+                dirty = true; force_paint = true;
+            }
+            /* Reconcile completed async preset apply on UI thread */
+            bool p_reload = false, p_ok = true;
+            char p_err[160] = "";
+            g_mutex_lock(&g_st.lock);
+            if (g_st.preset_done_reload) {
+                p_reload = true;
+                p_ok = g_st.preset_done_ok;
+                g_strlcpy(p_err, g_st.preset_done_err, sizeof(p_err));
+                g_st.preset_done_reload = false;
+            }
+            g_mutex_unlock(&g_st.lock);
+            if (p_reload) {
+                purr_cfg_load(&g_st.cfg);
+                purr_widgets_load(g_st.w_rows, &g_st.w_edit);
+                g_st.preset_mtime_ns = purr_presets_mtime();
+                g_st.paused = purr_ipc_is_any_paused();
+                if (!p_ok) set_toast(p_err[0] ? p_err : "Could not load preset");
+                dirty = true; force_paint = true;
+            }
+            /* Sync external preset switches (e.g. global keybind invoking --preset-next) */
+            if (now_ns - g_st.last_preset_poll_ns >= 250000000ULL) {
+                g_st.last_preset_poll_ns = now_ns;
+                bool pending_local = false;
+                g_mutex_lock(&g_st.lock);
+                pending_local = (g_st.preset_req_seq != g_st.preset_done_seq);
+                g_mutex_unlock(&g_st.lock);
+                uint64_t mt = purr_presets_mtime();
+                if (!pending_local && mt != 0 && mt != g_st.preset_mtime_ns) {
+                    g_st.preset_mtime_ns = mt;
+                    purr_presets_load(g_st.presets);
+                    purr_presets_load_keys(g_st.p_key_prev, sizeof(g_st.p_key_prev), g_st.p_key_next, sizeof(g_st.p_key_next));
+                    purr_cfg_load(&g_st.cfg);
+                    purr_widgets_load(g_st.w_rows, &g_st.w_edit);
+                    g_st.paused = purr_ipc_is_any_paused();
+                    dirty = true; force_paint = true;
+                }
             }
 
             /* Coalesce hover mouse-motion checks to <=30 Hz so sweeping the pointer never burns CPU */
@@ -3627,6 +4303,20 @@ int main(int argc, char **argv) {
                     purr_win_hw_end(ren, cr);
                 }
 #else
+                if (g_st.tab == 4 && g_st.preset_live_idx >= 0 && g_st.preset_live_idx < (int)g_st.presets->len &&
+                    (force_paint || last_preset_ov_idx != g_st.preset_live_idx)) {
+                    last_preset_ov_idx = g_st.preset_live_idx;
+                    cairo_save(preset_ov_cr);
+                    cairo_set_operator(preset_ov_cr, CAIRO_OPERATOR_CLEAR);
+                    cairo_paint(preset_ov_cr);
+                    cairo_set_operator(preset_ov_cr, CAIRO_OPERATOR_OVER);
+                    draw_preset_widgets_overlay(preset_ov_cr, (const PurrPreset *)g_st.presets->pdata[g_st.preset_live_idx], 0, 0, 420, 236, 7.0);
+                    cairo_restore(preset_ov_cr);
+                    cairo_surface_flush(preset_ov_surf);
+                    SDL_UpdateTexture(preset_ov_tex, NULL, cairo_image_surface_get_data(preset_ov_surf), cairo_image_surface_get_stride(preset_ov_surf));
+                } else if (g_st.tab != 4) {
+                    last_preset_ov_idx = -1;
+                }
                 if (force_paint || ch != last_cmd_hash) {
                     last_cmd_hash = ch;
                     render_clay(cr, cmds);
@@ -3635,12 +4325,16 @@ int main(int argc, char **argv) {
                     SDL_RenderTexture(ren, tex, NULL, NULL);
                     if (g_st.prev_dst_valid && g_st.prev_has_frame && g_st.splash_done) {
                         SDL_RenderTexture(ren, prev_tex, NULL, &g_st.prev_dst);
+                        if (g_st.tab == 4 && g_st.preset_live_idx >= 0)
+                            SDL_RenderTexture(ren, preset_ov_tex, NULL, &g_st.prev_dst);
                     }
                     SDL_RenderPresent(ren);
                 } else if (prev_dirty && g_st.prev_dst_valid && g_st.prev_has_frame && g_st.splash_done) {
                     /* No UI visual change from mouse motion; composite preview frame only! */
                     SDL_RenderTexture(ren, tex, NULL, NULL);
                     SDL_RenderTexture(ren, prev_tex, NULL, &g_st.prev_dst);
+                    if (g_st.tab == 4 && g_st.preset_live_idx >= 0)
+                        SDL_RenderTexture(ren, preset_ov_tex, NULL, &g_st.prev_dst);
                     SDL_RenderPresent(ren);
                 }
 #endif
@@ -3658,6 +4352,8 @@ int main(int argc, char **argv) {
                 /* Fast GPU-only preview frame composite: ZERO Cairo redraw, ZERO 4MB upload! */
                 SDL_RenderTexture(ren, tex, NULL, NULL);
                 SDL_RenderTexture(ren, prev_tex, NULL, &g_st.prev_dst);
+                if (g_st.tab == 4 && g_st.preset_live_idx >= 0)
+                    SDL_RenderTexture(ren, preset_ov_tex, NULL, &g_st.prev_dst);
                 SDL_RenderPresent(ren);
 #endif
             }
@@ -3669,12 +4365,19 @@ int main(int argc, char **argv) {
         cairo_destroy(cr);
         SDL_DestroyTexture(prev_tex); SDL_DestroyRenderer(ren); SDL_DestroyWindow(g_st.sdl_win);
 #else
+        cairo_destroy(preset_ov_cr); cairo_surface_destroy(preset_ov_surf);
+        SDL_DestroyTexture(preset_ov_tex);
         cairo_destroy(cr); cairo_surface_destroy(surf);
         SDL_DestroyTexture(prev_tex); SDL_DestroyTexture(tex); SDL_DestroyRenderer(ren); SDL_DestroyWindow(g_st.sdl_win);
 #endif
         SDL_Quit();
     }
 
+    g_mutex_lock(&g_st.lock);
+    g_st.preset_thr_quit = true;
+    g_cond_signal(&g_st.preset_cond);
+    g_mutex_unlock(&g_st.lock);
+    if (g_st.preset_thr) { g_thread_join(g_st.preset_thr); g_st.preset_thr = NULL; }
     prev_stop();
     if (g_st.asset_pool) g_thread_pool_free(g_st.asset_pool, TRUE, TRUE);
     if (g_st.prev_surf) cairo_surface_destroy(g_st.prev_surf);
@@ -3685,6 +4388,7 @@ int main(int argc, char **argv) {
     if (g_st.pending_disc) g_ptr_array_free(g_st.pending_disc, TRUE);
     if (g_st.pending_wcomm) g_ptr_array_free(g_st.pending_wcomm, TRUE);
     g_mutex_unlock(&g_st.lock);
+    g_cond_clear(&g_st.preset_cond);
     g_mutex_clear(&g_st.lock);
     for (int i = 0; i < ICO_COUNT; i++) {
         if (g_st.icons_dim[i]) cairo_surface_destroy(g_st.icons_dim[i]);

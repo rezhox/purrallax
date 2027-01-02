@@ -170,6 +170,12 @@ class PurrallaxWallpaperService : WallpaperService() {
         override fun onSharedPreferenceChanged(sp: SharedPreferences?, key: String?) {
             when (key) {
                 "applied_uri", "video_uri" -> {
+                    // Never disturb an already-applied home screen wallpaper when video_uri
+                    // changes solely for the Live Wallpaper Picker preview (or cancel rollback).
+                    if (!isPreview && key == "video_uri" &&
+                        !prefs.getString("applied_uri", null).isNullOrBlank()) {
+                        return
+                    }
                     val next = selectedVideoUri()?.toString()
                     if (next != currentUri || next != renderedUri || !running.get()) {
                         renderedUri = null
@@ -303,6 +309,11 @@ class PurrallaxWallpaperService : WallpaperService() {
                 codec = MediaCodec.createDecoderByType(mime)
                 codec.configure(format, surface, null, 0)
                 codec.start()
+                // Preserve aspect ratio with hardware center-crop so portrait/landscape videos
+                // never stretch vertically to fill the WallpaperService surface.
+                try {
+                    codec.setVideoScalingMode(MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING)
+                } catch (_: Throwable) {}
 
                 val info = MediaCodec.BufferInfo()
                 var lastRenderNs = 0L
@@ -335,7 +346,11 @@ class PurrallaxWallpaperService : WallpaperService() {
                     }
 
                     val outIdx = codec.dequeueOutputBuffer(info, outWaitUs)
-                    if (outIdx >= 0) {
+                    if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        try {
+                            codec.setVideoScalingMode(MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING)
+                        } catch (_: Throwable) {}
+                    } else if (outIdx >= 0) {
                         val isOutEos = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
                         if (singleFrameOnly) {
                             if (surface.isValid && info.size > 0) {
@@ -392,6 +407,9 @@ class PurrallaxWallpaperService : WallpaperService() {
                             // Clean hardware decoder flush before looping (required on MediaTek c2.mtk.*)
                             extractor.seekTo(0, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
                             codec.flush()
+                            try {
+                                codec.setVideoScalingMode(MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING)
+                            } catch (_: Throwable) {}
                             inputEos = false
                             firstPtsUs = -1L
                             startNs = 0L

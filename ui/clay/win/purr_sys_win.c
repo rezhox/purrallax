@@ -1791,3 +1791,145 @@ bool purr_taste_top_query(char *out, size_t sz) {
 }
 
 int purr_taste_total_events(void) { return g_taste_events; }
+
+/* ---------------- Wallpaper + Widget Presets (Windows) ---------------- */
+static void win_presets_paths(char *ini_out, size_t isz, char *dir_out, size_t dsz) {
+    char cdir[512] = ""; purr_sys_get_paths(cdir, sizeof(cdir), NULL, 0, NULL, 0);
+    if (ini_out && isz) snprintf(ini_out, isz, "%s\\presets.ini", cdir);
+    if (dir_out && dsz) {
+        snprintf(dir_out, dsz, "%s\\presets", cdir);
+        wchar_t wd[512]; u8_to_w(dir_out, wd, ARRAYSIZE(wd));
+        CreateDirectoryW(wd, NULL);
+    }
+}
+
+static void win_preset_slug(const char *name, char *out, size_t sz) {
+    size_t j = 0;
+    for (size_t i = 0; name && name[i] && j + 1 < sz; i++) {
+        unsigned char c = (unsigned char)name[i];
+        if (isalnum(c)) out[j++] = (char)tolower(c);
+        else if ((c == ' ' || c == '-' || c == '_') && j > 0 && out[j - 1] != '_') out[j++] = '_';
+    }
+    while (j > 0 && out[j - 1] == '_') j--;
+    out[j] = '\0';
+    if (!out[0]) scopy(out, sz, "preset");
+}
+
+void purr_presets_load(GPtrArray *out_presets) {
+    g_ptr_array_set_size(out_presets, 0);
+    char ip[640], pd[640]; win_presets_paths(ip, sizeof(ip), pd, sizeof(pd));
+    wchar_t wi[640]; u8_to_w(ip, wi, ARRAYSIZE(wi));
+    wchar_t active_w[96] = L"";
+    GetPrivateProfileStringW(L"__meta", L"active", L"", active_w, ARRAYSIZE(active_w), wi);
+    char active[96] = ""; w_to_u8(active_w, active, sizeof(active));
+    wchar_t secs[4096] = L"";
+    DWORD sn = GetPrivateProfileSectionNamesW(secs, ARRAYSIZE(secs), wi);
+    if (sn == 0) return;
+    for (wchar_t *s = secs; *s; s += wcslen(s) + 1) {
+        if (wcscmp(s, L"__meta") == 0) continue;
+        PurrPreset *p = g_new0(PurrPreset, 1);
+        w_to_u8(s, p->id, sizeof(p->id));
+        wchar_t buf[1024] = L"";
+        GetPrivateProfileStringW(s, L"name", s, buf, ARRAYSIZE(buf), wi); w_to_u8(buf, p->name, sizeof(p->name));
+        GetPrivateProfileStringW(s, L"media", L"", buf, ARRAYSIZE(buf), wi); w_to_u8(buf, p->media, sizeof(p->media));
+        GetPrivateProfileStringW(s, L"depth", L"", buf, ARRAYSIZE(buf), wi); w_to_u8(buf, p->depth, sizeof(p->depth));
+        GetPrivateProfileStringW(s, L"kind", L"video", buf, ARRAYSIZE(buf), wi); w_to_u8(buf, p->kind, sizeof(p->kind));
+        GetPrivateProfileStringW(s, L"fit", L"fill", buf, ARRAYSIZE(buf), wi); w_to_u8(buf, p->fit, sizeof(p->fit));
+        GetPrivateProfileStringW(s, L"arrangement", L"per_display", buf, ARRAYSIZE(buf), wi); w_to_u8(buf, p->arrangement, sizeof(p->arrangement));
+        GetPrivateProfileStringW(s, L"widgets_file", L"", buf, ARRAYSIZE(buf), wi); w_to_u8(buf, p->widgets_file, sizeof(p->widgets_file));
+        p->widget_count = GetPrivateProfileIntW(s, L"widget_count", 0, wi);
+        p->is_active = (strcmp(p->id, active) == 0);
+        g_ptr_array_add(out_presets, p);
+    }
+}
+
+bool purr_presets_save_current(const PurrConfig *cfg, GPtrArray *w_rows, const char *name, char *err, size_t err_sz) {
+    if (!cfg || !name || !name[0]) { if (err && err_sz) scopy(err, err_sz, "Enter a preset name"); return false; }
+    char ip[640], pd[640]; win_presets_paths(ip, sizeof(ip), pd, sizeof(pd));
+    char id[96]; win_preset_slug(name, id, sizeof(id));
+    char wdst[640]; snprintf(wdst, sizeof(wdst), "%s\\%s.cfg", pd, id);
+    wchar_t wsrc[640], wd[640]; get_widgets_cfg_w(wsrc, ARRAYSIZE(wsrc)); u8_to_w(wdst, wd, ARRAYSIZE(wd));
+    CopyFileW(wsrc, wd, FALSE);
+    int wc = 0;
+    if (w_rows) for (guint i = 0; i < w_rows->len; i++) if (((const PurrWidgetRow *)w_rows->pdata[i])->enabled) wc++;
+    wchar_t wi[640], ws[96], vb[1024];
+    u8_to_w(ip, wi, ARRAYSIZE(wi)); u8_to_w(id, ws, ARRAYSIZE(ws));
+    WritePrivateProfileStringW(L"__meta", L"active", ws, wi);
+    u8_to_w(name, vb, ARRAYSIZE(vb)); WritePrivateProfileStringW(ws, L"name", vb, wi);
+    u8_to_w(cfg->last_media, vb, ARRAYSIZE(vb)); WritePrivateProfileStringW(ws, L"media", vb, wi);
+    u8_to_w(cfg->last_depth, vb, ARRAYSIZE(vb)); WritePrivateProfileStringW(ws, L"depth", vb, wi);
+    u8_to_w(cfg->last_kind, vb, ARRAYSIZE(vb)); WritePrivateProfileStringW(ws, L"kind", vb, wi);
+    u8_to_w(cfg->fit, vb, ARRAYSIZE(vb)); WritePrivateProfileStringW(ws, L"fit", vb, wi);
+    u8_to_w(cfg->arrangement, vb, ARRAYSIZE(vb)); WritePrivateProfileStringW(ws, L"arrangement", vb, wi);
+    u8_to_w(wdst, vb, ARRAYSIZE(vb)); WritePrivateProfileStringW(ws, L"widgets_file", vb, wi);
+    _snwprintf_s(vb, ARRAYSIZE(vb), _TRUNCATE, L"%d", wc); WritePrivateProfileStringW(ws, L"widget_count", vb, wi);
+    return true;
+}
+
+bool purr_presets_apply(PurrConfig *cfg, GPtrArray *w_rows, const PurrPreset *p, char *err, size_t err_sz) {
+    if (!cfg || !p) return false;
+    char ip[640], pd[640]; win_presets_paths(ip, sizeof(ip), pd, sizeof(pd));
+    wchar_t wi[640], ws[96]; u8_to_w(ip, wi, ARRAYSIZE(wi)); u8_to_w(p->id, ws, ARRAYSIZE(ws));
+    if (p->widgets_file[0]) {
+        wchar_t wsrc[640], wdst[640]; u8_to_w(p->widgets_file, wsrc, ARRAYSIZE(wsrc)); get_widgets_cfg_w(wdst, ARRAYSIZE(wdst));
+        CopyFileW(wsrc, wdst, FALSE);
+    }
+    if (w_rows) { bool em = false; purr_widgets_load(w_rows, &em); purr_widgets_sync_daemon(w_rows, false); }
+    bool ok = true;
+    if (p->media[0]) ok = purr_apply_item(cfg, p->media, p->depth, p->kind, p->display_connector, err, err_sz);
+    WritePrivateProfileStringW(L"__meta", L"active", ws, wi);
+    return ok;
+}
+
+bool purr_presets_delete(const char *id) {
+    if (!id || !id[0]) return false;
+    char ip[640], pd[640]; win_presets_paths(ip, sizeof(ip), pd, sizeof(pd));
+    wchar_t wi[640], ws[96]; u8_to_w(ip, wi, ARRAYSIZE(wi)); u8_to_w(id, ws, ARRAYSIZE(ws));
+    WritePrivateProfileStringW(ws, NULL, NULL, wi);
+    return true;
+}
+
+bool purr_presets_cycle(PurrConfig *cfg, GPtrArray *w_rows, int dir, char *out_name, size_t out_sz) {
+    GPtrArray *list = g_ptr_array_new_with_free_func(g_free);
+    purr_presets_load(list);
+    if (list->len == 0) { g_ptr_array_free(list, TRUE); return false; }
+    int cur = -1;
+    for (guint i = 0; i < list->len; i++) if (((PurrPreset *)list->pdata[i])->is_active) { cur = (int)i; break; }
+    int n = (int)list->len;
+    int next = (cur < 0) ? 0 : (((cur + (dir >= 0 ? 1 : -1)) % n + n) % n);
+    PurrPreset *p = (PurrPreset *)list->pdata[next];
+    char err[160] = "";
+    bool ok = purr_presets_apply(cfg, w_rows, p, err, sizeof(err));
+    if (ok && out_name && out_sz) scopy(out_name, out_sz, p->name);
+    g_ptr_array_free(list, TRUE);
+    return ok;
+}
+
+void purr_presets_load_keys(char *prev_out, size_t psz, char *next_out, size_t nsz) {
+    char ip[640], pd[640]; win_presets_paths(ip, sizeof(ip), pd, sizeof(pd));
+    wchar_t wi[640]; u8_to_w(ip, wi, ARRAYSIZE(wi));
+    wchar_t buf[64] = L"";
+    GetPrivateProfileStringW(L"__meta", L"key_prev", L"Super+Alt+[", buf, ARRAYSIZE(buf), wi);
+    if (prev_out && psz) { w_to_u8(buf, prev_out, psz); if (!prev_out[0]) scopy(prev_out, psz, "Super+Alt+["); }
+    GetPrivateProfileStringW(L"__meta", L"key_next", L"Super+Alt+]", buf, ARRAYSIZE(buf), wi);
+    if (next_out && nsz) { w_to_u8(buf, next_out, nsz); if (!next_out[0]) scopy(next_out, nsz, "Super+Alt+]"); }
+}
+
+void purr_presets_save_keys(const char *prev_bind, const char *next_bind) {
+    char ip[640], pd[640]; win_presets_paths(ip, sizeof(ip), pd, sizeof(pd));
+    wchar_t wi[640], vb[64]; u8_to_w(ip, wi, ARRAYSIZE(wi));
+    if (prev_bind && prev_bind[0]) { u8_to_w(prev_bind, vb, ARRAYSIZE(vb)); WritePrivateProfileStringW(L"__meta", L"key_prev", vb, wi); }
+    if (next_bind && next_bind[0]) { u8_to_w(next_bind, vb, ARRAYSIZE(vb)); WritePrivateProfileStringW(L"__meta", L"key_next", vb, wi); }
+}
+
+bool purr_presets_global_keys_registered(void) { return false; }
+
+uint64_t purr_presets_mtime(void) { return 0; }
+
+bool purr_presets_bind_global_keys(const char *prev_bind, const char *next_bind, char *msg, size_t msg_sz) {
+    const char *pb = (prev_bind && prev_bind[0]) ? prev_bind : "Super+Alt+[";
+    const char *nb = (next_bind && next_bind[0]) ? next_bind : "Super+Alt+]";
+    purr_presets_save_keys(pb, nb);
+    if (msg && msg_sz) snprintf(msg, msg_sz, "Saved %s / %s (active inside Studio)", pb, nb);
+    return true;
+}

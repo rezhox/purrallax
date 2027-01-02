@@ -105,6 +105,7 @@ class MainActivity : Activity() {
     private var heroVideoView: VideoView? = null
     private var pendingApplyUri: String? = null
     private var prevAppliedUri: String? = null
+    private var wasActiveBeforePicker = false
     private var awaitingPickerResult = false
 
     private var commPage = 1
@@ -521,11 +522,11 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        val fromPicker = awaitingPickerResult
-        awaitingPickerResult = false
-        syncAppliedStatus(showToast = fromPicker, fromCancel = false)
-        // Re-check shortly after return: some OEM skins commit wallpaperInfo asynchronously
-        ui.postDelayed({ syncAppliedStatus(showToast = false, fromCancel = false) }, 350L)
+        if (!awaitingPickerResult) {
+            syncAppliedStatus(showToast = false, resultCode = null)
+            // Re-check shortly after return: some OEM skins commit wallpaperInfo asynchronously
+            ui.postDelayed({ syncAppliedStatus(showToast = false, resultCode = null) }, 350L)
+        }
         if (currentTab == "library") {
             heroVideoView?.let { v ->
                 try { v.start() } catch (_: Exception) {}
@@ -549,49 +550,87 @@ class MainActivity : Activity() {
     private var lastKnownActive: Boolean? = null
     private var lastKnownAppliedUri: String? = null
 
-    private fun syncAppliedStatus(showToast: Boolean, fromCancel: Boolean = false) {
+    private fun restorePendingPreviewUri() {
+        val restore = prevAppliedUri
+        if (!restore.isNullOrBlank()) prefs.edit().putString("video_uri", restore).apply()
+        else prefs.edit().remove("video_uri").apply()
+    }
+
+    private fun commitPendingWallpaper(pending: String, showToast: Boolean) {
+        prefs.edit()
+            .putString("applied_uri", pending)
+            .putString("video_uri", pending)
+            .commit()
+        Uri.parse(pending).path?.let { promoteLibraryName(File(it).name) }
+        pendingApplyUri = null
+        prevAppliedUri = null
+        wasActiveBeforePicker = false
+        if (showToast) Toast.makeText(this, "Wallpaper applied", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun syncAppliedStatus(showToast: Boolean, resultCode: Int? = null) {
         val active = isPurrallaxActive()
         val pending = pendingApplyUri
         var changed = false
-        if (active) {
-            if (!pending.isNullOrBlank()) {
-                // Commit the newly selected wallpaper whenever Purrallax is active after
-                // returning from the system picker (many Android OEM pickers return
-                // RESULT_CANCELED even when the user taps "Set wallpaper").
-                if (fromCancel && prevAppliedUri.isNullOrBlank()) {
-                    // Fresh activation somehow active without previous URI — commit pending!
+
+        if (!pending.isNullOrBlank()) {
+            when (resultCode) {
+                RESULT_OK -> {
+                    if (active) {
+                        commitPendingWallpaper(pending, showToast)
+                        changed = true
+                    } else {
+                        // Some OEMs update wallpaperInfo slightly after returning RESULT_OK
+                        ui.postDelayed({
+                            if (pendingApplyUri == pending && isPurrallaxActive()) {
+                                commitPendingWallpaper(pending, showToast)
+                                lastKnownActive = true
+                                lastKnownAppliedUri = pending
+                                if (currentTab == "library") renderLibrary()
+                            } else if (pendingApplyUri == pending) {
+                                restorePendingPreviewUri()
+                                pendingApplyUri = null
+                                prevAppliedUri = null
+                                wasActiveBeforePicker = false
+                                if (showToast) Toast.makeText(this, "Not applied — live wallpaper was not set", Toast.LENGTH_SHORT).show()
+                            }
+                        }, 350L)
+                    }
                 }
-                prefs.edit()
-                    .putString("applied_uri", pending)
-                    .putString("video_uri", pending)
-                    .commit()
-                Uri.parse(pending).path?.let { promoteLibraryName(File(it).name) }
-                pendingApplyUri = null
-                prevAppliedUri = null
-                if (showToast) Toast.makeText(this, "Wallpaper applied", Toast.LENGTH_SHORT).show()
-                changed = true
-            } else {
-                val chosen = prefs.getString("applied_uri", null)?.takeIf { it.isNotBlank() }
-                    ?: prefs.getString("video_uri", null)?.takeIf { it.isNotBlank() }
-                if (!chosen.isNullOrBlank() && prefs.getString("applied_uri", null) != chosen) {
-                    prefs.edit().putString("applied_uri", chosen).putString("video_uri", chosen).commit()
-                    changed = true
+                RESULT_CANCELED -> {
+                    if (!wasActiveBeforePicker && active) {
+                        // Fresh activation: some OEM pickers return RESULT_CANCELED even on Set
+                        commitPendingWallpaper(pending, showToast)
+                        changed = true
+                    } else {
+                        // User pressed Back / Cancel (or already had Purrallax active): DO NOT apply!
+                        restorePendingPreviewUri()
+                        pendingApplyUri = null
+                        prevAppliedUri = null
+                        wasActiveBeforePicker = false
+                        if (showToast) Toast.makeText(this, "Cancelled — kept current wallpaper", Toast.LENGTH_SHORT).show()
+                        changed = true
+                    }
+                }
+                null -> {
+                    // Background/onResume check without a picker resultCode:
+                    // only commit if this was a fresh activation and OS now reports Purrallax active.
+                    if (!wasActiveBeforePicker && active) {
+                        commitPendingWallpaper(pending, showToast)
+                        changed = true
+                    } else if (!active) {
+                        restorePendingPreviewUri()
+                        pendingApplyUri = null
+                        prevAppliedUri = null
+                        wasActiveBeforePicker = false
+                    }
                 }
             }
-        } else {
-            if (!prefs.getString("applied_uri", null).isNullOrBlank()) {
-                prefs.edit().remove("applied_uri").apply()
-                changed = true
-            }
-            if (!pending.isNullOrBlank() && (showToast || fromCancel)) {
-                val restore = prevAppliedUri
-                if (!restore.isNullOrBlank()) prefs.edit().putString("video_uri", restore).apply()
-                pendingApplyUri = null
-                prevAppliedUri = null
-                if (showToast) Toast.makeText(this, "Not applied — live wallpaper was not set", Toast.LENGTH_SHORT).show()
-                changed = true
-            }
+        } else if (!active && !prefs.getString("applied_uri", null).isNullOrBlank()) {
+            prefs.edit().remove("applied_uri").apply()
+            changed = true
         }
+
         val curApplied = prefs.getString("applied_uri", null)
         if (lastKnownActive != active || lastKnownAppliedUri != curApplied) {
             lastKnownActive = active
@@ -797,6 +836,28 @@ class MainActivity : Activity() {
             layoutParams = FrameLayout.LayoutParams(MATCH, MATCH)
             alpha = 0f
         }
+        var lastVidW = 0
+        var lastVidH = 0
+        fun applyPreviewCenterCrop(viewW: Int, viewH: Int) {
+            if (lastVidW <= 0 || lastVidH <= 0 || viewW <= 0 || viewH <= 0) return
+            val srcRatio = lastVidW.toFloat() / lastVidH.toFloat()
+            val dstRatio = viewW.toFloat() / viewH.toFloat()
+            val sx: Float
+            val sy: Float
+            if (srcRatio > dstRatio) {
+                sx = srcRatio / dstRatio
+                sy = 1f
+            } else {
+                sx = 1f
+                sy = dstRatio / srcRatio
+            }
+            val m = android.graphics.Matrix()
+            m.setScale(sx, sy, viewW / 2f, viewH / 2f)
+            tv.setTransform(m)
+        }
+        tv.addOnLayoutChangeListener { _, l, t, r, b, _, _, _, _ ->
+            applyPreviewCenterCrop(r - l, b - t)
+        }
         fun startWith(uri: Uri, st: SurfaceTexture) {
             if (released) return
             try {
@@ -811,6 +872,13 @@ class MainActivity : Activity() {
                     setVolume(0f, 0f)
                     setSurface(surf)
                     setDataSource(this@MainActivity, uri)
+                    setOnVideoSizeChangedListener { _, vw, vh ->
+                        if (!released && vw > 0 && vh > 0) {
+                            lastVidW = vw
+                            lastVidH = vh
+                            applyPreviewCenterCrop(tv.width, tv.height)
+                        }
+                    }
                     setOnInfoListener { _, what, _ ->
                         if (what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START && !released) {
                             loader?.stop()
@@ -1091,8 +1159,29 @@ class MainActivity : Activity() {
         Toast.makeText(this, "Applying wallpaper…", Toast.LENGTH_SHORT).show()
         io.execute {
             try {
-                val bmp = BitmapFactory.decodeFile(file.absolutePath)
+                val raw = BitmapFactory.decodeFile(file.absolutePath)
                     ?: throw IllegalStateException("Could not decode image")
+                val dm = resources.displayMetrics
+                val targetRatio = dm.widthPixels.toFloat() / dm.heightPixels.toFloat().coerceAtLeast(1f)
+                val srcRatio = raw.width.toFloat() / raw.height.toFloat().coerceAtLeast(1f)
+                val bmp = if (kotlin.math.abs(srcRatio - targetRatio) > 0.02f) {
+                    val cropW: Int
+                    val cropH: Int
+                    if (srcRatio > targetRatio) {
+                        cropH = raw.height
+                        cropW = (raw.height * targetRatio).toInt().coerceIn(1, raw.width)
+                    } else {
+                        cropW = raw.width
+                        cropH = (raw.width / targetRatio).toInt().coerceIn(1, raw.height)
+                    }
+                    val ox = (raw.width - cropW) / 2
+                    val oy = (raw.height - cropH) / 2
+                    val c = Bitmap.createBitmap(raw, ox, oy, cropW, cropH)
+                    if (c !== raw) raw.recycle()
+                    c
+                } else {
+                    raw
+                }
                 WallpaperManager.getInstance(this).setBitmap(bmp)
                 val uri = Uri.fromFile(file).toString()
                 promoteLibraryName(file.name)
@@ -1169,9 +1258,11 @@ class MainActivity : Activity() {
     private fun applyWallpaperUri(uri: String) {
         // Always open the system Live Wallpaper Picker so the user can preview & confirm
         // before replacing an already active wallpaper.
+        wasActiveBeforePicker = isPurrallaxActive()
         prevAppliedUri = prefs.getString("applied_uri", null)
         pendingApplyUri = uri
         awaitingPickerResult = true
+        // Only update video_uri (preview engine reads video_uri; active home engine keeps applied_uri).
         prefs.edit().putString("video_uri", uri).commit()
         try {
             startActivityForResult(
@@ -1184,11 +1275,11 @@ class MainActivity : Activity() {
                 REQ_SET_WALLPAPER,
             )
         } catch (_: Exception) {
-            val restore = prevAppliedUri
-            if (!restore.isNullOrBlank()) prefs.edit().putString("video_uri", restore).apply()
+            restorePendingPreviewUri()
             awaitingPickerResult = false
             pendingApplyUri = null
             prevAppliedUri = null
+            wasActiveBeforePicker = false
             Toast.makeText(this, "Live wallpaper picker unavailable", Toast.LENGTH_SHORT).show()
         }
     }
@@ -1802,7 +1893,7 @@ class MainActivity : Activity() {
             importLocalVideoToLibrary(uri)
         } else if (requestCode == REQ_SET_WALLPAPER) {
             awaitingPickerResult = false
-            syncAppliedStatus(showToast = true, fromCancel = (resultCode == RESULT_CANCELED))
+            syncAppliedStatus(showToast = true, resultCode = resultCode)
         }
     }
 
