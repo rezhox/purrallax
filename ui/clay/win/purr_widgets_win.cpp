@@ -2725,6 +2725,9 @@ static void exec_single_rm_bang(WinWidget *w, const std::string &raw_cmd) {
     auto args = tokenize_bang_args(raw_cmd);
     if (args.empty()) return;
     std::string op = lower_s(args[0]);
+    if (op.rfind("!rainmeter", 0) == 0 && op.size() > 10)
+        op = "!" + op.substr(10);
+    if (op == "!pluginbang") op = "!commandmeasure";
     if (op == "!setvariable" && args.size() >= 3) {
         std::string ev = eval_bang_value(w, args[2]);
         if (!(ev.size() >= 2 && ev.front() == '[' && ev.back() == ']')) {
@@ -2735,6 +2738,7 @@ static void exec_single_rm_bang(WinWidget *w, const std::string &raw_cmd) {
         std::string ev = eval_bang_value(w, args[3]);
         std::string target = (args.size() >= 5) ? w->skin.subst(args[4]) : w->skin_path;
         for (char &c : target) if (c == '/') c = '\\';
+        if (target.find("..") != std::string::npos) return;
         if (target.find(':') == std::string::npos && !target.empty() && target[0] != '\\')
             target = w->skin.ini_dir + "\\" + target;
         WritePrivateProfileStringW(u8w(args[1]).c_str(), u8w(args[2]).c_str(),
@@ -2828,6 +2832,15 @@ static void exec_single_rm_bang(WinWidget *w, const std::string &raw_cmd) {
                 rm_lua_call_func((RmLuaCtx *)ms->lua_ctx, marg.c_str());
                 return;
             }
+        }
+        std::string mc = lower_s(marg);
+        if (mc == "openbin") {
+            ShellExecuteW(nullptr, L"open", L"shell:RecycleBinFolder", nullptr, nullptr, SW_SHOWNORMAL);
+            return;
+        }
+        if (mc == "emptybin") {
+            SHEmptyRecycleBinW(nullptr, nullptr, SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND);
+            return;
         }
         int ma = parse_media_click_action(marg.empty() ? mname : marg);
         if (ma >= 1 && ma <= 5) { g_ww_sys.invoke_media_action(ma); Sleep(60); g_ww_sys.sample_media(); }

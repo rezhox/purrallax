@@ -2,6 +2,7 @@
 // Sandboxed Conky Cairo + Lua 5.4.7 draw-hook bridge for Purrallax (Linux).
 #define _GNU_SOURCE
 #include "conky_cairo_lua.h"
+#include "rm_draw2d.h"
 
 #include "lua/lauxlib.h"
 #include "lua/lua.h"
@@ -18,7 +19,9 @@
 struct ConkyLuaCtx {
     lua_State *L;
     char hook[64];
+    char base_dir[1024];
     cairo_t *active_cr;
+    RmDraw2DOps ops;
     const RmMetrics *active_metrics;
 };
 
@@ -29,94 +32,171 @@ static void ck_hook_limit(lua_State *L, lua_Debug *ar) {
     luaL_error(L, "conky lua draw hook exceeded instruction limit");
 }
 
-static cairo_t *cur_cr(void) {
-    return g_cur_ctx ? g_cur_ctx->active_cr : NULL;
+static RmDraw2DOps *cur_ops(void) {
+    return (g_cur_ctx && g_cur_ctx->ops.ctx) ? &g_cur_ctx->ops : NULL;
 }
 
-// --- Conky surface/context shims mapped straight onto Purrallax's active cairo_t ---
+/* Cairo RmDraw2DOps backend (Linux) */
+static void c2d_save(void *c) { cairo_save((cairo_t *)c); }
+static void c2d_restore(void *c) { cairo_restore((cairo_t *)c); }
+static void c2d_new_path(void *c) { cairo_new_path((cairo_t *)c); }
+static void c2d_close_path(void *c) { cairo_close_path((cairo_t *)c); }
+static void c2d_stroke(void *c) { cairo_stroke((cairo_t *)c); }
+static void c2d_stroke_preserve(void *c) { cairo_stroke_preserve((cairo_t *)c); }
+static void c2d_fill(void *c) { cairo_fill((cairo_t *)c); }
+static void c2d_fill_preserve(void *c) { cairo_fill_preserve((cairo_t *)c); }
+static void c2d_translate(void *c, double x, double y) { cairo_translate((cairo_t *)c, x, y); }
+static void c2d_rotate(void *c, double a) { cairo_rotate((cairo_t *)c, a); }
+static void c2d_scale(void *c, double sx, double sy) { cairo_scale((cairo_t *)c, sx, sy); }
+static void c2d_rgba(void *c, double r, double g, double b, double a) { cairo_set_source_rgba((cairo_t *)c, r, g, b, a); }
+static void c2d_lw(void *c, double w) { cairo_set_line_width((cairo_t *)c, w); }
+static void c2d_cap(void *c, int cap) {
+    cairo_line_cap_t cc = (cap == RM_LINE_CAP_ROUND) ? CAIRO_LINE_CAP_ROUND
+                        : (cap == RM_LINE_CAP_SQUARE ? CAIRO_LINE_CAP_SQUARE : CAIRO_LINE_CAP_BUTT);
+    cairo_set_line_cap((cairo_t *)c, cc);
+}
+static void c2d_arc(void *c, double x, double y, double r, double a0, double a1) { cairo_arc((cairo_t *)c, x, y, r, a0, a1); }
+static void c2d_arc_neg(void *c, double x, double y, double r, double a0, double a1) { cairo_arc_negative((cairo_t *)c, x, y, r, a0, a1); }
+static void c2d_move_to(void *c, double x, double y) { cairo_move_to((cairo_t *)c, x, y); }
+static void c2d_line_to(void *c, double x, double y) { cairo_line_to((cairo_t *)c, x, y); }
+static void c2d_curve_to(void *c, double x1, double y1, double x2, double y2, double x3, double y3) {
+    cairo_curve_to((cairo_t *)c, x1, y1, x2, y2, x3, y3);
+}
+static void c2d_rect(void *c, double x, double y, double w, double h) { cairo_rectangle((cairo_t *)c, x, y, w, h); }
+static void c2d_font(void *c, const char *fam, int sl, int wt) {
+    cairo_select_font_face((cairo_t *)c, fam,
+                           sl ? CAIRO_FONT_SLANT_ITALIC : CAIRO_FONT_SLANT_NORMAL,
+                           wt ? CAIRO_FONT_WEIGHT_BOLD : CAIRO_FONT_WEIGHT_NORMAL);
+}
+static void c2d_fsize(void *c, double sz) { cairo_set_font_size((cairo_t *)c, sz); }
+static void c2d_text(void *c, const char *s) {
+    cairo_show_text((cairo_t *)c, s);
+    cairo_new_path((cairo_t *)c);
+}
+
+static void init_cairo_ops(RmDraw2DOps *ops, cairo_t *cr) {
+    ops->ctx = cr;
+    ops->save = c2d_save;
+    ops->restore = c2d_restore;
+    ops->new_path = c2d_new_path;
+    ops->close_path = c2d_close_path;
+    ops->stroke = c2d_stroke;
+    ops->stroke_preserve = c2d_stroke_preserve;
+    ops->fill = c2d_fill;
+    ops->fill_preserve = c2d_fill_preserve;
+    ops->translate = c2d_translate;
+    ops->rotate = c2d_rotate;
+    ops->scale = c2d_scale;
+    ops->set_source_rgba = c2d_rgba;
+    ops->set_line_width = c2d_lw;
+    ops->set_line_cap = c2d_cap;
+    ops->arc = c2d_arc;
+    ops->arc_negative = c2d_arc_neg;
+    ops->move_to = c2d_move_to;
+    ops->line_to = c2d_line_to;
+    ops->curve_to = c2d_curve_to;
+    ops->rectangle = c2d_rect;
+    ops->select_font_face = c2d_font;
+    ops->set_font_size = c2d_fsize;
+    ops->show_text = c2d_text;
+}
+
+// --- Conky surface/context shims routed through shared RmDraw2DOps ---
 static int l_cairo_xlib_surface_create(lua_State *L) { lua_pushlightuserdata(L, (void *)1); return 1; }
 static int l_cairo_surface_destroy(lua_State *L) { (void)L; return 0; }
-static int l_cairo_create(lua_State *L) { lua_pushlightuserdata(L, cur_cr()); return 1; }
+static int l_cairo_create(lua_State *L) { lua_pushlightuserdata(L, cur_ops()); return 1; }
 static int l_cairo_destroy(lua_State *L) { (void)L; return 0; }
 
-// --- Core Cairo drawing bindings ---
-static int l_cairo_save(lua_State *L) { (void)L; if (cur_cr()) cairo_save(cur_cr()); return 0; }
-static int l_cairo_restore(lua_State *L) { (void)L; if (cur_cr()) cairo_restore(cur_cr()); return 0; }
-static int l_cairo_new_path(lua_State *L) { (void)L; if (cur_cr()) cairo_new_path(cur_cr()); return 0; }
-static int l_cairo_close_path(lua_State *L) { (void)L; if (cur_cr()) cairo_close_path(cur_cr()); return 0; }
-static int l_cairo_stroke(lua_State *L) { (void)L; if (cur_cr()) cairo_stroke(cur_cr()); return 0; }
-static int l_cairo_stroke_preserve(lua_State *L) { (void)L; if (cur_cr()) cairo_stroke_preserve(cur_cr()); return 0; }
-static int l_cairo_fill(lua_State *L) { (void)L; if (cur_cr()) cairo_fill(cur_cr()); return 0; }
-static int l_cairo_fill_preserve(lua_State *L) { (void)L; if (cur_cr()) cairo_fill_preserve(cur_cr()); return 0; }
+// --- Backend-agnostic 2D drawing bindings ---
+static int l_cairo_save(lua_State *L) { (void)L; RmDraw2DOps *o = cur_ops(); if (o) o->save(o->ctx); return 0; }
+static int l_cairo_restore(lua_State *L) { (void)L; RmDraw2DOps *o = cur_ops(); if (o) o->restore(o->ctx); return 0; }
+static int l_cairo_new_path(lua_State *L) { (void)L; RmDraw2DOps *o = cur_ops(); if (o) o->new_path(o->ctx); return 0; }
+static int l_cairo_close_path(lua_State *L) { (void)L; RmDraw2DOps *o = cur_ops(); if (o) o->close_path(o->ctx); return 0; }
+static int l_cairo_stroke(lua_State *L) { (void)L; RmDraw2DOps *o = cur_ops(); if (o) o->stroke(o->ctx); return 0; }
+static int l_cairo_stroke_preserve(lua_State *L) { (void)L; RmDraw2DOps *o = cur_ops(); if (o) o->stroke_preserve(o->ctx); return 0; }
+static int l_cairo_fill(lua_State *L) { (void)L; RmDraw2DOps *o = cur_ops(); if (o) o->fill(o->ctx); return 0; }
+static int l_cairo_fill_preserve(lua_State *L) { (void)L; RmDraw2DOps *o = cur_ops(); if (o) o->fill_preserve(o->ctx); return 0; }
 
 static int l_cairo_translate(lua_State *L) {
-    if (cur_cr()) cairo_translate(cur_cr(), luaL_optnumber(L, 2, 0), luaL_optnumber(L, 3, 0));
+    RmDraw2DOps *o = cur_ops();
+    if (o) o->translate(o->ctx, luaL_optnumber(L, 2, 0), luaL_optnumber(L, 3, 0));
     return 0;
 }
 static int l_cairo_rotate(lua_State *L) {
-    if (cur_cr()) cairo_rotate(cur_cr(), luaL_optnumber(L, 2, 0));
+    RmDraw2DOps *o = cur_ops();
+    if (o) o->rotate(o->ctx, luaL_optnumber(L, 2, 0));
     return 0;
 }
 static int l_cairo_scale(lua_State *L) {
-    if (cur_cr()) cairo_scale(cur_cr(), luaL_optnumber(L, 2, 1), luaL_optnumber(L, 3, 1));
+    RmDraw2DOps *o = cur_ops();
+    if (o) o->scale(o->ctx, luaL_optnumber(L, 2, 1), luaL_optnumber(L, 3, 1));
     return 0;
 }
 static int l_cairo_set_source_rgba(lua_State *L) {
-    if (cur_cr()) cairo_set_source_rgba(cur_cr(), luaL_optnumber(L, 2, 1), luaL_optnumber(L, 3, 1),
-                                        luaL_optnumber(L, 4, 1), luaL_optnumber(L, 5, 1));
+    RmDraw2DOps *o = cur_ops();
+    if (o) o->set_source_rgba(o->ctx, luaL_optnumber(L, 2, 1), luaL_optnumber(L, 3, 1),
+                              luaL_optnumber(L, 4, 1), luaL_optnumber(L, 5, 1));
     return 0;
 }
 static int l_cairo_set_source_rgb(lua_State *L) {
-    if (cur_cr()) cairo_set_source_rgb(cur_cr(), luaL_optnumber(L, 2, 1), luaL_optnumber(L, 3, 1),
-                                       luaL_optnumber(L, 4, 1));
+    RmDraw2DOps *o = cur_ops();
+    if (o) o->set_source_rgba(o->ctx, luaL_optnumber(L, 2, 1), luaL_optnumber(L, 3, 1),
+                              luaL_optnumber(L, 4, 1), 1.0);
     return 0;
 }
 static int l_cairo_set_line_width(lua_State *L) {
-    if (cur_cr()) cairo_set_line_width(cur_cr(), luaL_optnumber(L, 2, 1));
+    RmDraw2DOps *o = cur_ops();
+    if (o) o->set_line_width(o->ctx, luaL_optnumber(L, 2, 1));
     return 0;
 }
 static int l_cairo_set_line_cap(lua_State *L) {
-    if (cur_cr()) cairo_set_line_cap(cur_cr(), (cairo_line_cap_t)luaL_optinteger(L, 2, CAIRO_LINE_CAP_BUTT));
+    RmDraw2DOps *o = cur_ops();
+    if (o) o->set_line_cap(o->ctx, (int)luaL_optinteger(L, 2, RM_LINE_CAP_BUTT));
     return 0;
 }
 static int l_cairo_arc(lua_State *L) {
-    if (cur_cr()) cairo_arc(cur_cr(), luaL_optnumber(L, 2, 0), luaL_optnumber(L, 3, 0),
-                            luaL_optnumber(L, 4, 0), luaL_optnumber(L, 5, 0), luaL_optnumber(L, 6, 0));
+    RmDraw2DOps *o = cur_ops();
+    if (o) o->arc(o->ctx, luaL_optnumber(L, 2, 0), luaL_optnumber(L, 3, 0),
+                  luaL_optnumber(L, 4, 0), luaL_optnumber(L, 5, 0), luaL_optnumber(L, 6, 0));
     return 0;
 }
 static int l_cairo_arc_negative(lua_State *L) {
-    if (cur_cr()) cairo_arc_negative(cur_cr(), luaL_optnumber(L, 2, 0), luaL_optnumber(L, 3, 0),
-                                     luaL_optnumber(L, 4, 0), luaL_optnumber(L, 5, 0), luaL_optnumber(L, 6, 0));
+    RmDraw2DOps *o = cur_ops();
+    if (o) o->arc_negative(o->ctx, luaL_optnumber(L, 2, 0), luaL_optnumber(L, 3, 0),
+                           luaL_optnumber(L, 4, 0), luaL_optnumber(L, 5, 0), luaL_optnumber(L, 6, 0));
     return 0;
 }
 static int l_cairo_move_to(lua_State *L) {
-    if (cur_cr()) cairo_move_to(cur_cr(), luaL_optnumber(L, 2, 0), luaL_optnumber(L, 3, 0));
+    RmDraw2DOps *o = cur_ops();
+    if (o) o->move_to(o->ctx, luaL_optnumber(L, 2, 0), luaL_optnumber(L, 3, 0));
     return 0;
 }
 static int l_cairo_line_to(lua_State *L) {
-    if (cur_cr()) cairo_line_to(cur_cr(), luaL_optnumber(L, 2, 0), luaL_optnumber(L, 3, 0));
+    RmDraw2DOps *o = cur_ops();
+    if (o) o->line_to(o->ctx, luaL_optnumber(L, 2, 0), luaL_optnumber(L, 3, 0));
     return 0;
 }
 static int l_cairo_rectangle(lua_State *L) {
-    if (cur_cr()) cairo_rectangle(cur_cr(), luaL_optnumber(L, 2, 0), luaL_optnumber(L, 3, 0),
-                                  luaL_optnumber(L, 4, 0), luaL_optnumber(L, 5, 0));
+    RmDraw2DOps *o = cur_ops();
+    if (o) o->rectangle(o->ctx, luaL_optnumber(L, 2, 0), luaL_optnumber(L, 3, 0),
+                        luaL_optnumber(L, 4, 0), luaL_optnumber(L, 5, 0));
     return 0;
 }
 static int l_cairo_select_font_face(lua_State *L) {
-    if (cur_cr()) cairo_select_font_face(cur_cr(), luaL_optstring(L, 2, "Inter"),
-                                         (cairo_font_slant_t)luaL_optinteger(L, 3, CAIRO_FONT_SLANT_NORMAL),
-                                         (cairo_font_weight_t)luaL_optinteger(L, 4, CAIRO_FONT_WEIGHT_NORMAL));
+    RmDraw2DOps *o = cur_ops();
+    if (o) o->select_font_face(o->ctx, luaL_optstring(L, 2, "Inter"),
+                               (int)luaL_optinteger(L, 3, RM_FONT_SLANT_NORMAL),
+                               (int)luaL_optinteger(L, 4, RM_FONT_WEIGHT_NORMAL));
     return 0;
 }
 static int l_cairo_set_font_size(lua_State *L) {
-    if (cur_cr()) cairo_set_font_size(cur_cr(), luaL_optnumber(L, 2, 12));
+    RmDraw2DOps *o = cur_ops();
+    if (o) o->set_font_size(o->ctx, luaL_optnumber(L, 2, 12));
     return 0;
 }
 static int l_cairo_show_text(lua_State *L) {
-    if (cur_cr()) {
-        cairo_show_text(cur_cr(), luaL_optstring(L, 2, ""));
-        cairo_new_path(cur_cr());
-    }
+    RmDraw2DOps *o = cur_ops();
+    if (o) o->show_text(o->ctx, luaL_optstring(L, 2, ""));
     return 0;
 }
 
@@ -220,23 +300,119 @@ static const struct { const char *name; lua_CFunction fn; } CA_FNS[] = {
     { NULL, NULL }
 };
 
-ConkyLuaCtx *conky_lua_create(const char *script_path, const char *hook_name) {
-    if (!script_path || !script_path[0] || !hook_name || !hook_name[0]) return NULL;
-    if (strstr(script_path, "..") != NULL) return NULL;
-    FILE *fp = fopen(script_path, "rb");
-    if (!fp) return NULL;
+static int ck_run_script_file(lua_State *L, const char *path) {
+    if (!path || !path[0] || strstr(path, "..") != NULL) return -1;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return -1;
     fseek(fp, 0, SEEK_END);
     long sz = ftell(fp);
     fseek(fp, 0, SEEK_SET);
-    if (sz <= 0 || sz > 512 * 1024) { fclose(fp); return NULL; }
+    if (sz <= 0 || sz > 512 * 1024) { fclose(fp); return -1; }
     char *src = (char *)malloc((size_t)sz + 1);
-    if (!src) { fclose(fp); return NULL; }
+    if (!src) { fclose(fp); return -1; }
+    size_t n = fread(src, 1, (size_t)sz, fp);
+    fclose(fp);
+    src[n] = '\0';
+    lua_sethook(L, ck_hook_limit, LUA_MASKCOUNT, 400000);
+    int rc = luaL_dostring(L, src);
+    if (rc != LUA_OK) {
+        fprintf(stderr, "purrallax-widgets: conky lua load error (%s): %s\n", path, lua_tostring(L, -1));
+        lua_pop(L, 1);
+    }
+    free(src);
+    return rc == LUA_OK ? 0 : -1;
+}
+
+static int l_safe_require(lua_State *L) {
+    const char *mod = luaL_checkstring(L, 1);
+    if (!mod || !mod[0]) return 0;
+    if (strcmp(mod, "cairo") == 0 || strcmp(mod, "cairo_xlib") == 0) {
+        lua_pushboolean(L, 1);
+        return 1;
+    }
+    if (strstr(mod, "..") != NULL || mod[0] == '/' || mod[0] == '\\') {
+        return luaL_error(L, "sandboxed require blocked path: %s", mod);
+    }
+    /* Module cache in registry["_purr_loaded"] */
+    lua_getfield(L, LUA_REGISTRYINDEX, "_purr_loaded");
+    if (!lua_istable(L, -1)) {
+        lua_pop(L, 1);
+        lua_newtable(L);
+        lua_pushvalue(L, -1);
+        lua_setfield(L, LUA_REGISTRYINDEX, "_purr_loaded");
+    }
+    lua_getfield(L, -1, mod);
+    if (!lua_isnil(L, -1)) return 1;
+    lua_pop(L, 1);
+
+    const char *bdir = lua_tostring(L, lua_upvalueindex(1));
+    if (!bdir || !bdir[0]) { lua_pop(L, 1); return 0; }
+    char rel[512];
+    size_t j = 0;
+    for (size_t i = 0; mod[i] && j + 5 < sizeof(rel); i++) {
+        rel[j++] = (mod[i] == '.') ? '/' : mod[i];
+    }
+    rel[j] = '\0';
+    char full[1600];
+    snprintf(full, sizeof(full), "%s/%s.lua", bdir, rel);
+    FILE *fp = fopen(full, "rb");
+    if (!fp) {
+        snprintf(full, sizeof(full), "%s/%s", bdir, mod);
+        if (strlen(full) > 4 && strcmp(full + strlen(full) - 4, ".lua") == 0)
+            fp = fopen(full, "rb");
+    }
+    if (!fp) {
+        lua_pop(L, 1);
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+    fseek(fp, 0, SEEK_END);
+    long sz = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    if (sz <= 0 || sz > 512 * 1024) { fclose(fp); lua_pop(L, 1); return 0; }
+    char *src = (char *)malloc((size_t)sz + 1);
+    if (!src) { fclose(fp); lua_pop(L, 1); return 0; }
     size_t n = fread(src, 1, (size_t)sz, fp);
     fclose(fp);
     src[n] = '\0';
 
+    int load_rc = luaL_loadbuffer(L, src, n, full);
+    free(src);
+    if (load_rc != LUA_OK) {
+        return lua_error(L);
+    }
+    lua_sethook(L, ck_hook_limit, LUA_MASKCOUNT, 400000);
+    if (lua_pcall(L, 0, 1, 0) != LUA_OK) {
+        return lua_error(L);
+    }
+    if (lua_isnil(L, -1)) {
+        lua_pop(L, 1);
+        lua_pushboolean(L, 1);
+    }
+    lua_pushvalue(L, -1);
+    lua_setfield(L, -3, mod); /* cache[mod] = result */
+    lua_remove(L, -2);        /* remove cache table */
+    return 1;
+}
+
+ConkyLuaCtx *conky_lua_create(const char *script_paths, const char *hook_name) {
+    if (!script_paths || !script_paths[0] || !hook_name || !hook_name[0]) return NULL;
+
+    char list[4096];
+    snprintf(list, sizeof(list), "%s", script_paths);
+    char base_dir[1024] = "";
+    const char *sep = strchr(list, '|');
+    size_t flen = sep ? (size_t)(sep - list) : strlen(list);
+    if (flen < sizeof(base_dir)) {
+        memcpy(base_dir, list, flen);
+        base_dir[flen] = '\0';
+        char *sl = strrchr(base_dir, '/');
+        if (sl) *sl = '\0';
+        else base_dir[0] = '\0';
+    }
+
     lua_State *L = luaL_newstate();
-    if (!L) { free(src); return NULL; }
+    if (!L) return NULL;
     static const luaL_Reg safe_libs[] = {
         { LUA_GNAME, luaopen_base },
         { LUA_TABLIBNAME, luaopen_table },
@@ -249,8 +425,12 @@ ConkyLuaCtx *conky_lua_create(const char *script_path, const char *hook_name) {
         luaL_requiref(L, lib->name, lib->func, 1);
         lua_pop(L, 1);
     }
-    const char *blocked[] = { "dofile", "loadfile", "load", "require", NULL };
+    const char *blocked[] = { "dofile", "loadfile", "load", NULL };
     for (int i = 0; blocked[i]; i++) { lua_pushnil(L); lua_setglobal(L, blocked[i]); }
+    /* Provide sandboxed require() restricted strictly to the theme's own directory. */
+    lua_pushstring(L, base_dir);
+    lua_pushcclosure(L, l_safe_require, 1);
+    lua_setglobal(L, "require");
 
     for (int i = 0; CA_FNS[i].name; i++) {
         lua_pushcfunction(L, CA_FNS[i].fn);
@@ -263,18 +443,20 @@ ConkyLuaCtx *conky_lua_create(const char *script_path, const char *hook_name) {
     lua_pushinteger(L, CAIRO_FONT_WEIGHT_NORMAL);lua_setglobal(L, "CAIRO_FONT_WEIGHT_NORMAL");
     lua_pushinteger(L, CAIRO_FONT_WEIGHT_BOLD); lua_setglobal(L, "CAIRO_FONT_WEIGHT_BOLD");
 
-    lua_sethook(L, ck_hook_limit, LUA_MASKCOUNT, 400000);
-    if (luaL_dostring(L, src) != LUA_OK) {
-        fprintf(stderr, "purrallax-widgets: conky lua load error: %s\n", lua_tostring(L, -1));
+    int loaded = 0;
+    char *sp = NULL;
+    for (char *tok = strtok_r(list, "|", &sp); tok; tok = strtok_r(NULL, "|", &sp)) {
+        if (ck_run_script_file(L, tok) == 0) loaded++;
+    }
+    if (loaded == 0) {
         lua_close(L);
-        free(src);
         return NULL;
     }
-    free(src);
 
     ConkyLuaCtx *ctx = (ConkyLuaCtx *)calloc(1, sizeof(*ctx));
     if (!ctx) { lua_close(L); return NULL; }
     ctx->L = L;
+    snprintf(ctx->base_dir, sizeof(ctx->base_dir), "%s", base_dir);
     if (strncmp(hook_name, "conky_", 6) == 0)
         snprintf(ctx->hook, sizeof(ctx->hook), "%s", hook_name);
     else
@@ -291,6 +473,7 @@ void conky_lua_destroy(ConkyLuaCtx *ctx) {
 void conky_lua_draw(ConkyLuaCtx *ctx, cairo_t *cr, double w, double h, const RmMetrics *metrics) {
     if (!ctx || !ctx->L || !cr || !ctx->hook[0]) return;
     ctx->active_cr = cr;
+    init_cairo_ops(&ctx->ops, cr);
     ctx->active_metrics = metrics;
     g_cur_ctx = ctx;
 

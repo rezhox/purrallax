@@ -240,16 +240,19 @@ static int l_skin_bang(lua_State *L) {
     RmLuaCtx *ctx = get_ctx(L);
     int top = lua_gettop(L);
     if (!ctx || !ctx->bang_cb || top < 2) return 0;
-    char cmd[RM_MAX_STR] = "[";
+    char cmd[RM_MAX_LONG] = "[";
     size_t pos = 1;
-    for (int i = 2; i <= top && pos + 2 < sizeof(cmd); i++) {
+    for (int i = 2; i <= top && pos + 3 < sizeof(cmd); i++) {
         const char *part = lua_tostring(L, i);
         if (!part) continue;
         if (i > 2 && pos + 1 < sizeof(cmd)) cmd[pos++] = ' ';
+        int need_q = (i > 2 && strpbrk(part, " \t") != NULL && part[0] != '"');
+        if (need_q && pos + 1 < sizeof(cmd)) cmd[pos++] = '"';
         size_t n = strlen(part);
-        if (n >= sizeof(cmd) - pos - 2) n = sizeof(cmd) - pos - 2;
+        if (n >= sizeof(cmd) - pos - 3) n = sizeof(cmd) - pos - 3;
         memcpy(cmd + pos, part, n);
         pos += n;
+        if (need_q && pos + 1 < sizeof(cmd)) cmd[pos++] = '"';
     }
     if (pos + 1 < sizeof(cmd)) cmd[pos++] = ']';
     cmd[pos] = '\0';

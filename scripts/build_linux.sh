@@ -70,7 +70,7 @@ if pkg-config --exists wayland-client cairo pangocairo glib-2.0 gio-2.0 2>/dev/n
     widgets/lua/*.c \
     video_dmabuf/protocols/wlr-layer-shell-unstable-v1-protocol.c \
     video_dmabuf/protocols/xdg-shell-protocol.c \
-    $(pkg-config --cflags --libs wayland-client wayland-cursor cairo pangocairo glib-2.0 gio-2.0) -lm -pthread
+    $(pkg-config --cflags --libs wayland-client wayland-cursor cairo pangocairo fontconfig glib-2.0 gio-2.0) -lm -pthread
   strip bin/purrallax-widgets
 fi
 

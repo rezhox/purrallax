@@ -337,6 +337,11 @@ int32_t purr_shm_commit_ppm(const char *ppm_path) {
                 break;
             }
         }
+        /* Never fall back to Display 1 / all monitors when a pinned connector is absent. */
+        if (target_out_idx < 0) {
+            wl_shm_pool_destroy(pool);
+            return -13;
+        }
     }
     if (target_out_idx < 0 && g_monitor_idx >= 0 && g_monitor_idx < g_num_outs) {
         target_out_idx = g_monitor_idx;

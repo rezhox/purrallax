@@ -1264,7 +1264,10 @@ static void scan_skins_dir_rec(const char *base_root, const char *cur_dir, const
         char name[256]; w_to_u8(fd.cFileName, name, sizeof(name));
         char full[1024]; snprintf(full, sizeof(full), "%s\\%s", cur_dir, name);
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            if (!g_ascii_strcasecmp(name, "@Resources") || !g_ascii_strcasecmp(name, "Addons")) continue;
+            if (!g_ascii_strcasecmp(name, "@Resources") || !g_ascii_strcasecmp(name, "Addons") ||
+                !g_ascii_strcasecmp(name, "Layouts") || !g_ascii_strcasecmp(name, "Filler") ||
+                !g_ascii_strcasecmp(name, "Extra") || !g_ascii_strcasecmp(name, "Position Help") ||
+                !g_ascii_strcasecmp(name, "X,Y Position Help")) continue;
             scan_skins_dir_rec(base_root, full, name, default_group, is_user, depth_rem - 1, cfg_w, out_rows);
         } else if ((g_str_has_suffix(name, ".ini") || g_str_has_suffix(name, ".INI")) &&
                    g_ascii_strcasecmp(name, "RMSKIN.ini") != 0 &&

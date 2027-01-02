@@ -140,6 +140,7 @@ typedef struct {
     PurrConfig cfg;
     PurrDisplay displays[PURR_MAX_DISPLAYS];
     int num_displays;
+    uint64_t last_disp_poll_ns;
 
     int tab; /* 0=Library, 1=Community, 2=Widgets, 3=Settings, 4=Presets */
     int win_w, win_h;
@@ -1704,6 +1705,52 @@ static void prev_sync_target(const char *url, const char *fallback) {
     g_thread_unref(g_thread_new("lprev", prev_worker, pj));
 }
 
+static bool refresh_displays(bool sync_bg_on_change) {
+    PurrDisplay fresh[PURR_MAX_DISPLAYS];
+    int n = purr_displays_list(fresh, PURR_MAX_DISPLAYS);
+    bool changed = (n != g_st.num_displays);
+    if (!changed) {
+        for (int i = 0; i < n; i++) {
+            if (strcmp(fresh[i].connector, g_st.displays[i].connector) != 0 ||
+                fresh[i].primary != g_st.displays[i].primary ||
+                fresh[i].x != g_st.displays[i].x || fresh[i].y != g_st.displays[i].y ||
+                fresh[i].w != g_st.displays[i].w || fresh[i].h != g_st.displays[i].h) {
+                changed = true;
+                break;
+            }
+        }
+    }
+    if (changed) {
+        g_st.num_displays = n;
+        for (int i = 0; i < n; i++) g_st.displays[i] = fresh[i];
+        /* Reconcile active dropdown selection without wiping display_assignments! */
+        if (g_st.cfg.display_connector[0]) {
+            int found = -1;
+            for (int i = 0; i < n; i++) {
+                if (strcmp(g_st.displays[i].connector, g_st.cfg.display_connector) == 0) {
+                    found = i;
+                    break;
+                }
+            }
+            if (found >= 0) {
+                g_st.cfg.display_idx = found;
+            } else if (n > 0) {
+                g_st.cfg.display_idx = 0;
+                g_strlcpy(g_st.cfg.display_connector, g_st.displays[0].connector,
+                          sizeof(g_st.cfg.display_connector));
+                purr_cfg_write_display_conf(&g_st.cfg);
+            } else {
+                g_st.cfg.display_idx = -1;
+                g_st.cfg.display_connector[0] = '\0';
+            }
+        }
+        if (sync_bg_on_change && n > 0 && !g_st.snapshot_mode) {
+            purr_apply_multi_static_bg(&g_st.cfg);
+        }
+    }
+    return changed;
+}
+
 static void build_library_inspector(void) {
     PurrLibItem *sel = (g_st.lib_sel >= 0 && g_st.lib_sel < (int)g_st.lib_items->len)
         ? (PurrLibItem *)g_st.lib_items->pdata[g_st.lib_sel] : NULL;
@@ -1815,15 +1862,29 @@ static void build_library_inspector(void) {
             .cornerRadius = CLAY_CORNER_RADIUS(6),
             .border = { .color = g_st.disp_menu_open ? C_BORDER_HI : C_BORDER, .width = { 1, 1, 1, 1 } },
         }) {
-            if (Clay_Hovered() && g_st.m_clicked) g_st.disp_menu_open = !g_st.disp_menu_open;
+            if (Clay_Hovered() && g_st.m_clicked) {
+                g_st.disp_menu_open = !g_st.disp_menu_open;
+                if (g_st.disp_menu_open) refresh_displays(true);
+            }
             Clay_String dlbl = cs("All displays");
             if (g_st.cfg.display_connector[0]) {
-                char expected[32];
-                snprintf(expected, sizeof(expected), "Display %d", g_st.cfg.display_idx + 1);
-                if (strcmp(g_st.cfg.display_connector, expected) == 0)
-                    dlbl = cf("Display %d", g_st.cfg.display_idx + 1);
-                else
-                    dlbl = cf("Display %d \xC2\xB7 %s", g_st.cfg.display_idx + 1, g_st.cfg.display_connector);
+                int disp_pos = -1;
+                for (int i = 0; i < g_st.num_displays; i++) {
+                    if (strcmp(g_st.displays[i].connector, g_st.cfg.display_connector) == 0) {
+                        disp_pos = i;
+                        break;
+                    }
+                }
+                if (disp_pos >= 0) {
+                    char expected[32];
+                    snprintf(expected, sizeof(expected), "Display %d", disp_pos + 1);
+                    if (strcmp(g_st.cfg.display_connector, expected) == 0)
+                        dlbl = cf("Display %d", disp_pos + 1);
+                    else
+                        dlbl = cf("Display %d \xC2\xB7 %s", disp_pos + 1, g_st.cfg.display_connector);
+                } else {
+                    dlbl = cs("All displays");
+                }
             }
             CLAY_TEXT(dlbl, { .fontId = 0, .fontSize = 13, .textColor = C_TEXT });
             CLAY(CLAY_ID("IDispSp"), { .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
@@ -3972,7 +4033,8 @@ int main(int argc, char **argv) {
     g_st.measure_layout = pango_cairo_create_layout(g_st.measure_cr);
 
     init_icons();
-    g_st.num_displays = purr_displays_list(g_st.displays, PURR_MAX_DISPLAYS);
+    refresh_displays(false);
+    g_st.last_disp_poll_ns = SDL_GetTicksNS();
     purr_scan_library(&g_st.cfg, g_st.lib_items);
     g_st.lib_sel = g_st.lib_items->len > 0 ? 0 : -1;
     purr_widgets_load(g_st.w_rows, &g_st.w_edit);
@@ -4111,7 +4173,14 @@ int main(int argc, char **argv) {
                 else if (ev.type == SDL_EVENT_WINDOW_EXPOSED || ev.type == SDL_EVENT_WINDOW_FOCUS_GAINED) {
                     dirty = true; force_paint = true;
                     g_st.last_preset_poll_ns = 0; /* immediately sync external keybind switches */
+                    if (refresh_displays(true)) dirty = true;
                 }
+#ifndef _WIN32
+                else if (ev.type >= SDL_EVENT_DISPLAY_FIRST && ev.type <= SDL_EVENT_DISPLAY_LAST) {
+                    if (refresh_displays(true)) { dirty = true; force_paint = true; }
+                    g_st.last_disp_poll_ns = now_ns;
+                }
+#endif
                 else if (ev.type == SDL_EVENT_TEXT_INPUT) {
                     char *buf = g_st.search_focused ? g_st.search_buf
                               : (g_st.w_search_focused ? g_st.w_search_buf
@@ -4203,6 +4272,13 @@ int main(int argc, char **argv) {
                     dirty = true; force_paint = true;
                 }
                 got_ev = SDL_PollEvent(&ev);
+            }
+
+            /* Hotplug display refresh (500ms while dropdown open, 1.5s otherwise) */
+            uint64_t disp_interval = g_st.disp_menu_open ? 500000000ULL : 1500000000ULL;
+            if (!is_min && (now_ns - g_st.last_disp_poll_ns) >= disp_interval) {
+                g_st.last_disp_poll_ns = now_ns;
+                if (refresh_displays(true)) { dirty = true; force_paint = true; }
             }
 
             /* Deferred preset delete (safe outside build_ui loop) */

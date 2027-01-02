@@ -518,9 +518,21 @@ static void ck_parse_bar_dims(const char *arg, double def_h, double def_w, doubl
 }
 
 static void ck_translate_text(RmSkin *sk, const ConkyCfg *c) {
-    char *src = (char *)malloc(strlen(c->text) + 1);
+    size_t slen = strlen(c->text);
+    char *src = (char *)malloc(slen + 1);
     if (!src) return;
-    strcpy(src, c->text);
+    /* Strip Conky backslash line continuations (\\\n and \\\r\n) */
+    size_t di = 0;
+    for (size_t si = 0; si < slen; si++) {
+        if (c->text[si] == '\\' && (c->text[si + 1] == '\n' ||
+            (c->text[si + 1] == '\r' && c->text[si + 2] == '\n'))) {
+            if (c->text[si + 1] == '\r') si += 2;
+            else si += 1;
+            continue;
+        }
+        src[di++] = c->text[si];
+    }
+    src[di] = '\0';
 
     RmColor cur_col = c->default_color;
     char cur_font[96];
@@ -574,15 +586,21 @@ static void ck_translate_text(RmSkin *sk, const ConkyCfg *c) {
 
                 // Style / layout directives flush current text segment first
                 if (strcasecmp(name, "color") == 0 || (strncasecmp(name, "color", 5) == 0 && name[5] >= '0' && name[5] <= '9')) {
-                    ck_emit_text(sk, seg, seg_ms, seg_mc, cur_x, y, cur_font, cur_size,
-                                 cur_bold, cur_italic, cur_col, cur_align, content_w - c->pad_x, seg_autoscale, seg_dec, seg_pct);
+                    if (seg[0]) {
+                        ck_emit_text(sk, seg, seg_ms, seg_mc, cur_x, y, cur_font, cur_size,
+                                     cur_bold, cur_italic, cur_col, cur_align, content_w - c->pad_x, seg_autoscale, seg_dec, seg_pct);
+                        if (cur_align == RM_ALIGN_LEFT) cur_x += (double)strlen(seg) * cur_size * 0.56;
+                    }
                     seg[0] = '\0'; seg_mc = 0; seg_autoscale = 0; seg_dec = 0; seg_pct = 0;
                     if (name[5] >= '0' && name[5] <= '9') cur_col = c->palette[name[5] - '0'];
                     else if (arg[0]) ck_parse_color(arg, &cur_col);
                     else cur_col = c->default_color;
                 } else if (strcasecmp(name, "font") == 0) {
-                    ck_emit_text(sk, seg, seg_ms, seg_mc, cur_x, y, cur_font, cur_size,
-                                 cur_bold, cur_italic, cur_col, cur_align, content_w - c->pad_x, seg_autoscale, seg_dec, seg_pct);
+                    if (seg[0]) {
+                        ck_emit_text(sk, seg, seg_ms, seg_mc, cur_x, y, cur_font, cur_size,
+                                     cur_bold, cur_italic, cur_col, cur_align, content_w - c->pad_x, seg_autoscale, seg_dec, seg_pct);
+                        if (cur_align == RM_ALIGN_LEFT) cur_x += (double)strlen(seg) * cur_size * 0.56;
+                    }
                     seg[0] = '\0'; seg_mc = 0; seg_autoscale = 0; seg_dec = 0; seg_pct = 0;
                     if (arg[0]) ck_parse_font_full(arg, cur_font, sizeof(cur_font), &cur_size, &cur_bold, &cur_italic);
                     else { ck_copy(cur_font, sizeof(cur_font), c->default_font); cur_size = c->default_size; cur_bold = c->default_bold; cur_italic = c->default_italic; }
@@ -604,7 +622,9 @@ static void ck_translate_text(RmSkin *sk, const ConkyCfg *c) {
                     cur_x = c->pad_x + strtod(arg, NULL);
                     cur_align = RM_ALIGN_LEFT;
                 } else if (strcasecmp(name, "voffset") == 0) {
-                    y += strtod(arg, NULL);
+                    double dv = strtod(arg, NULL);
+                    if (dv < -4.0) dv = -4.0;
+                    y = fmax(c->pad_y, y + dv);
                 } else if (strcasecmp(name, "offset") == 0) {
                     cur_x += strtod(arg, NULL);
                 } else if (strcasecmp(name, "hr") == 0) {
@@ -631,6 +651,42 @@ static void ck_translate_text(RmSkin *sk, const ConkyCfg *c) {
                     const char *mn = ck_add_measure(sk, mk, mp, 0, 0, (mk == RM_M_DISK));
                     ck_emit_bar(sk, mn, cur_x, y + (line_h - bh) * 0.5, bw, bh, cur_col);
                     had_bar_only = 1;
+                } else if (strcasecmp(name, "image") == 0) {
+                    /* Support ${image path -p x,y -s WxH} cleanly inside skin directory */
+                    char ipath[RM_MAX_LONG] = "";
+                    double ix = cur_x, iy = y, iw = 0.0, ih = 0.0;
+                    char tmpa[256];
+                    ck_copy(tmpa, sizeof(tmpa), arg);
+                    char *sp = NULL;
+                    char *first = strtok_r(tmpa, " \t", &sp);
+                    if (first && first[0] && strstr(first, "..") == NULL) {
+                        if (first[0] == '~' && first[1] == '/') {
+                            const char *home = getenv("HOME");
+                            if (home && home[0]) snprintf(ipath, sizeof(ipath), "%s%s", home, first + 1);
+                        } else {
+                            rm_resolve_path(sk->skin_dir, first, ipath, sizeof(ipath));
+                        }
+                        char *tok = NULL;
+                        while ((tok = strtok_r(NULL, " \t", &sp)) != NULL) {
+                            if (strcmp(tok, "-p") == 0) {
+                                char *pv = strtok_r(NULL, " \t", &sp);
+                                if (pv) { ix = strtod(pv, NULL); const char *cm = strchr(pv, ','); if (cm) iy = strtod(cm + 1, NULL); }
+                            } else if (strcmp(tok, "-s") == 0) {
+                                char *sv = strtok_r(NULL, " \t", &sp);
+                                if (sv) { iw = strtod(sv, NULL); const char *xm = strpbrk(sv, "xX"); if (xm) ih = strtod(xm + 1, NULL); }
+                            }
+                        }
+                        if (ipath[0] && sk->num_meters < RM_MAX_METERS) {
+                            RmMeter *im = ck_new_meter(sk, RM_T_IMAGE, ix, iy);
+                            if (im) {
+                                ck_copy(im->image_path, sizeof(im->image_path), ipath);
+                                if (iw > 0.0) { im->w = iw; im->has_w = 1; }
+                                if (ih > 0.0) { im->h = ih; im->has_h = 1; }
+                                im->image_alpha = 1.0;
+                                content_w = fmax(content_w, ix + iw + c->pad_x);
+                            }
+                        }
+                    }
                 } else if (strncasecmp(name, "exec", 4) == 0 || strncasecmp(name, "texec", 5) == 0) {
                     ck_add_unsup(sk, "Conky ${exec*} blocked (sandboxed)");
                     ck_append(seg, sizeof(seg), "[sandboxed]");
@@ -706,6 +762,33 @@ static void ck_translate_text(RmSkin *sk, const ConkyCfg *c) {
                         snprintf(ph, sizeof(ph), "%%%d", seg_mc);
                         ck_append(seg, sizeof(seg), ph);
                     }
+                }
+            } else if (p[0] == '$' && isalpha((unsigned char)p[1])) {
+                /* Bare Conky variable like $mem, $memmax, $cpu, $uptime, $kernel */
+                char name[64];
+                size_t ni = 0;
+                p++;
+                while ((isalnum((unsigned char)*p) || *p == '_') && ni + 1 < sizeof(name))
+                    name[ni++] = *p++;
+                name[ni] = '\0';
+                const char *mn = NULL;
+                if (strcasecmp(name, "mem") == 0) { mn = ck_add_measure(sk, RM_M_RAM, NULL, 0, 0, 0); seg_autoscale = 1; }
+                else if (strcasecmp(name, "memmax") == 0) { mn = ck_add_measure(sk, RM_M_RAM, NULL, 0, 1, 0); seg_autoscale = 1; }
+                else if (strcasecmp(name, "memperc") == 0) { mn = ck_add_measure(sk, RM_M_RAM, NULL, 0, 0, 1); seg_pct = 1; }
+                else if (strcasecmp(name, "cpu") == 0) { mn = ck_add_measure(sk, RM_M_CPU, NULL, 0, 0, 0); }
+                else if (strcasecmp(name, "uptime") == 0 || strcasecmp(name, "uptime_short") == 0) { mn = ck_add_measure(sk, RM_M_UPTIME, NULL, 0, 0, 0); }
+                else if (strcasecmp(name, "nodename") == 0) { mn = ck_add_measure(sk, RM_M_SYSINFO, "HOSTNAME", 0, 0, 0); }
+                else if (strcasecmp(name, "kernel") == 0) { mn = ck_add_measure(sk, RM_M_SYSINFO, "KERNEL", 0, 0, 0); }
+                else if (strcasecmp(name, "sysname") == 0) { mn = ck_add_measure(sk, RM_M_SYSINFO, "SYSNAME", 0, 0, 0); }
+                else if (strcasecmp(name, "machine") == 0) { mn = ck_add_measure(sk, RM_M_SYSINFO, "MACHINE", 0, 0, 0); }
+                if (mn && seg_mc < 4) {
+                    seg_ms[seg_mc++] = mn;
+                    char ph[8];
+                    snprintf(ph, sizeof(ph), "%%%d", seg_mc);
+                    ck_append(seg, sizeof(seg), ph);
+                } else {
+                    ck_append_ch(seg, sizeof(seg), '$');
+                    ck_append(seg, sizeof(seg), name);
                 }
             } else {
                 ck_append_ch(seg, sizeof(seg), *p++);
@@ -794,7 +877,18 @@ int conky_load_skin(const char *path, int screen_w, int screen_h, RmSkin *out) {
 
     ck_translate_text(out, &cfg);
     if (cfg.lua_load[0] && cfg.lua_hook[0]) {
-        rm_resolve_path(out->skin_dir, cfg.lua_load, out->conky_lua_script, sizeof(out->conky_lua_script));
+        /* Support Conky space-separated multiple Lua files (e.g. "settings.lua start.lua"). */
+        char list[RM_MAX_LONG];
+        ck_copy(list, sizeof(list), cfg.lua_load);
+        out->conky_lua_script[0] = '\0';
+        char *sp = NULL;
+        for (char *tok = strtok_r(list, " \t", &sp); tok; tok = strtok_r(NULL, " \t", &sp)) {
+            if (!tok[0] || strstr(tok, "..") != NULL) continue;
+            char resolved[RM_MAX_LONG];
+            rm_resolve_path(out->skin_dir, tok, resolved, sizeof(resolved));
+            if (out->conky_lua_script[0]) ck_append(out->conky_lua_script, sizeof(out->conky_lua_script), "|");
+            ck_append(out->conky_lua_script, sizeof(out->conky_lua_script), resolved);
+        }
         ck_copy(out->conky_lua_hook, sizeof(out->conky_lua_hook), cfg.lua_hook);
     }
     return 0;

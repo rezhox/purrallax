@@ -15,6 +15,7 @@
 #include <cairo/cairo.h>
 #include <ctype.h>
 #include <dirent.h>
+#include <fontconfig/fontconfig.h>
 #include <gio/gio.h>
 #include <glib.h>
 #include <ifaddrs.h>
@@ -48,7 +49,7 @@
 #include "../video_dmabuf/protocols/wlr-layer-shell-unstable-v1-client-protocol.h"
 #include "../video_dmabuf/protocols/xdg-shell-client-protocol.h"
 
-#define MAX_WIDGETS 32
+#define MAX_WIDGETS 96
 #define SNAP_GRID 16
 #define SHM_SLOTS 2
 
@@ -173,6 +174,7 @@ static int64_t g_next_chameleon_ms = 0;
 static int64_t g_next_top_ms = 0;
 static int64_t g_next_watch_ms = 0;
 static GDBusConnection *g_dbus = NULL;
+static void register_skin_fonts(const RmSkin *sk);
 static void execute_rm_action(WidgetInst *w, const char *action);
 static void run_measure_conditions(WidgetInst *w);
 static void sync_audio_collector(void);
@@ -328,7 +330,11 @@ static void load_conf(void) {
         if (nf < 12) continue;
 
         WidgetInst *w = &g_widgets[count++];
-        memset(w, 0, sizeof(*w));
+        w->loaded = 0;
+        w->next_update_ms = 0;
+        w->fade_start_ms = 0;
+        w->fade_alpha = 1.0;
+        w->box_x = w->box_y = w->box_w = w->box_h = 0.0;
         copy_cstr(w->id, sizeof(w->id), fields[0]);
         w->enabled = atoi(fields[1]) != 0;
         w->x = atoi(fields[2]);
@@ -354,6 +360,7 @@ static void load_conf(void) {
 
         if (w->enabled && rm_load_skin(w->skin_path, g_win_w, g_win_h, &w->skin) == 0) {
             w->loaded = 1;
+            register_skin_fonts(&w->skin);
             int unchanged = 0;
             for (int pi = 0; pi < prev_n; pi++) {
                 if (strcmp(prev_w[pi].id, w->id) == 0 &&
@@ -882,8 +889,154 @@ typedef struct {
     int string_index;
 } WpJob;
 
+static char g_font_dirs[64][RM_MAX_LONG];
+static int g_num_font_dirs = 0;
+
+static void register_font_dir_once(const char *dir) {
+    if (!dir || !dir[0] || strstr(dir, "..") != NULL) return;
+    struct stat st;
+    if (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) return;
+    for (int i = 0; i < g_num_font_dirs; i++) {
+        if (strcmp(g_font_dirs[i], dir) == 0) return;
+    }
+    if (g_num_font_dirs < 64) {
+        copy_cstr(g_font_dirs[g_num_font_dirs++], RM_MAX_LONG, dir);
+        FcConfigAppFontAddDir(FcConfigGetCurrent(), (const FcChar8 *)dir);
+    }
+}
+
+static void register_skin_fonts(const RmSkin *sk) {
+    if (!sk) return;
+    char d[RM_MAX_LONG];
+    if (sk->root_config_path[0]) {
+        char root[RM_MAX_LONG];
+        copy_cstr(root, sizeof(root), sk->root_config_path);
+        size_t rl = strlen(root);
+        while (rl > 1 && root[rl - 1] == '/') root[--rl] = '\0';
+        snprintf(d, sizeof(d), "%s/@Resources/Fonts", root);
+        register_font_dir_once(d);
+    }
+    if (sk->skin_dir[0]) {
+        snprintf(d, sizeof(d), "%s/Fonts", sk->skin_dir);
+        register_font_dir_once(d);
+    }
+}
+
+static void seed_weather_mocks(RmSkin *sk) {
+    if (!sk) return;
+    int has_weather = 0;
+    for (int i = 0; i < sk->num_measures; i++) {
+        const RmMeasure *m = &sk->measures[i];
+        if (m->kind == RM_M_WEBPARSER &&
+            (strcasestr(m->wp_url, "weather") || strcasestr(m->name, "Weather") ||
+             strcasestr(m->name, "City") || strcasestr(m->name, "Country") ||
+             strcasestr(m->name, "Temp") || strcasestr(m->name, "Condition") ||
+             strcasestr(m->name, "Description") || strcasestr(m->name, "Icon"))) {
+            has_weather = 1;
+            break;
+        }
+    }
+    if (!has_weather) return;
+    for (int i = 0; i < sk->num_measures; i++) {
+        RmMeasure *m = &sk->measures[i];
+        if (m->kind != RM_M_WEBPARSER || m->wp_result[0]) continue;
+        if (strcasestr(m->name, "City") || strcasestr(m->name, "Location")) copy_cstr(m->wp_result, sizeof(m->wp_result), "Tokyo");
+        else if (strcasestr(m->name, "Country")) copy_cstr(m->wp_result, sizeof(m->wp_result), "Japan");
+        else if (strcasestr(m->name, "Icon")) copy_cstr(m->wp_result, sizeof(m->wp_result), "partly_cloudy_day");
+        else if (strcasestr(m->name, "Desc") || strcasestr(m->name, "Cond")) copy_cstr(m->wp_result, sizeof(m->wp_result), "Partly Cloudy");
+        else if (strcasestr(m->name, "Fahrenheit") || strcasestr(m->name, "TempF")) copy_cstr(m->wp_result, sizeof(m->wp_result), "72");
+        else if (strcasestr(m->name, "Celsius") || strcasestr(m->name, "TempC") || strcasestr(m->name, "Temp")) copy_cstr(m->wp_result, sizeof(m->wp_result), "22");
+        else if (strcasestr(m->name, "High") || strcasestr(m->name, "Max")) copy_cstr(m->wp_result, sizeof(m->wp_result), "25");
+        else if (strcasestr(m->name, "Low") || strcasestr(m->name, "Min")) copy_cstr(m->wp_result, sizeof(m->wp_result), "17");
+        else if (strcasestr(m->name, "Humid")) copy_cstr(m->wp_result, sizeof(m->wp_result), "58%");
+        else if (strcasestr(m->name, "Wind")) copy_cstr(m->wp_result, sizeof(m->wp_result), "12 km/h");
+    }
+}
+
+static int is_dead_weather_url(const char *url) {
+    if (!url || !url[0]) return 0;
+    return strcasestr(url, "yahoo.com/news/weather") != NULL ||
+           strcasestr(url, "wxdata.weather.com") != NULL ||
+           strcasestr(url, "weather.com/wx/today") != NULL;
+}
+
+static void populate_live_weather_from_wttr(int widx) {
+    char *argv[] = {
+        "/usr/bin/curl", "--silent", "--location", "--max-time", "8",
+        "--max-filesize", "524288", "--proto", "=https", "--proto-redir", "=https",
+        "https://wttr.in/?format=%l|%C|%t|%f|%h|%w", NULL
+    };
+    gchar *out = NULL; gint status = 0;
+    if (!g_spawn_sync(NULL, argv, NULL, G_SPAWN_STDERR_TO_DEV_NULL, NULL, NULL,
+                      &out, NULL, &status, NULL) || status != 0 || !out) {
+        g_free(out);
+        return;
+    }
+    g_strstrip(out);
+    char **parts = g_strsplit(out, "|", 6);
+    g_free(out);
+    if (!parts || g_strv_length(parts) < 3) {
+        if (parts) g_strfreev(parts);
+        return;
+    }
+    const char *loc = parts[0] ? parts[0] : "";
+    const char *desc = parts[1] ? parts[1] : "Clear";
+    const char *temp_s = parts[2] ? parts[2] : "22";
+    const char *hum = (g_strv_length(parts) > 4 && parts[4]) ? parts[4] : "";
+    const char *wind = (g_strv_length(parts) > 5 && parts[5]) ? parts[5] : "";
+    char city[128] = "", country[128] = "";
+    const char *comma = strchr(loc, ',');
+    if (comma) {
+        size_t cl = (size_t)(comma - loc);
+        if (cl >= sizeof(city)) cl = sizeof(city) - 1;
+        memcpy(city, loc, cl); city[cl] = '\0';
+        g_strstrip(city);
+        copy_cstr(country, sizeof(country), comma + 1);
+        g_strstrip(country);
+    } else {
+        copy_cstr(city, sizeof(city), loc[0] ? loc : "Local");
+        copy_cstr(country, sizeof(country), "");
+    }
+    int temp_c = atoi(temp_s);
+    if (strchr(temp_s, 'F') || strchr(temp_s, 'f')) temp_c = (int)round((temp_c - 32) * 5.0 / 9.0);
+    int temp_f = (int)round(temp_c * 9.0 / 5.0 + 32.0);
+    const char *icon = "clear_day";
+    if (strcasestr(desc, "rain") || strcasestr(desc, "drizzle") || strcasestr(desc, "shower")) icon = "rain";
+    else if (strcasestr(desc, "snow") || strcasestr(desc, "blizzard")) icon = "snow";
+    else if (strcasestr(desc, "sleet")) icon = "sleet";
+    else if (strcasestr(desc, "fog") || strcasestr(desc, "mist") || strcasestr(desc, "haze")) icon = "fog";
+    else if (strcasestr(desc, "wind")) icon = "wind";
+    else if (strcasestr(desc, "partly") || strcasestr(desc, "scattered")) icon = "partly_cloudy_day";
+    else if (strcasestr(desc, "cloud") || strcasestr(desc, "overcast")) icon = "cloudy";
+
+    pthread_mutex_lock(&g_wp_mtx);
+    if (widx >= 0 && widx < g_num_widgets && g_widgets[widx].loaded) {
+        RmSkin *sk = &g_widgets[widx].skin;
+        for (int j = 0; j < sk->num_measures; j++) {
+            RmMeasure *m = &sk->measures[j];
+            if (m->kind != RM_M_WEBPARSER) continue;
+            if (strcasestr(m->name, "City") || strcasestr(m->name, "Location")) copy_cstr(m->wp_result, sizeof(m->wp_result), city);
+            else if (strcasestr(m->name, "Country")) copy_cstr(m->wp_result, sizeof(m->wp_result), country);
+            else if (strcasestr(m->name, "Icon")) copy_cstr(m->wp_result, sizeof(m->wp_result), icon);
+            else if (strcasestr(m->name, "Desc") || strcasestr(m->name, "Cond")) copy_cstr(m->wp_result, sizeof(m->wp_result), desc);
+            else if (strcasestr(m->name, "Fahrenheit") || strcasestr(m->name, "TempF")) snprintf(m->wp_result, sizeof(m->wp_result), "%d", temp_f);
+            else if (strcasestr(m->name, "Celsius") || strcasestr(m->name, "TempC") || strcasestr(m->name, "Temp")) snprintf(m->wp_result, sizeof(m->wp_result), "%d", temp_c);
+            else if (strcasestr(m->name, "Humid") && hum[0]) copy_cstr(m->wp_result, sizeof(m->wp_result), hum);
+            else if (strcasestr(m->name, "Wind") && wind[0]) copy_cstr(m->wp_result, sizeof(m->wp_result), wind);
+        }
+        g_dirty = 1;
+    }
+    pthread_mutex_unlock(&g_wp_mtx);
+    g_strfreev(parts);
+}
+
 static void *wp_worker(void *arg) {
     WpJob *job = (WpJob *)arg;
+    if (is_dead_weather_url(job->url)) {
+        populate_live_weather_from_wttr(job->widget_idx);
+        free(job);
+        return NULL;
+    }
     // Strict HTTPS-only fetch with hard timeout and size cap; never executes shell code.
     if (strncmp(job->url, "https://", 8) == 0 && !strpbrk(job->url, " \t\r\n'\"`;|&$")) {
         char *argv[] = {
@@ -1445,25 +1598,28 @@ static void format_meter_text(const RmSkin *skin, const RmMeter *mt, char *out, 
     if (mt->str_case) rm_apply_str_case(out, mt->str_case);
 }
 
-static double resolve_coord(const char *expr, double prev_start, double prev_size, double fallback) {
+static double resolve_coord(const RmSkin *sk, const char *expr, double prev_start, double prev_size, double fallback) {
     if (!expr || !expr[0]) return fallback;
     size_t len = strlen(expr);
     char last = expr[len - 1];
     if (last == 'r' || last == 'R') {
-        char num[48];
+        char num[64];
         copy_cstr(num, sizeof(num), expr);
         num[len - 1] = '\0';
-        double off = rm_eval_expr(num, NULL);
+        double off = rm_eval_expr(num, sk);
         return (last == 'r') ? (prev_start + off) : (prev_start + prev_size + off);
     }
-    return rm_eval_expr(expr, NULL);
+    return rm_eval_expr(expr, sk);
 }
 
 static double measure_fraction(const RmSkin *skin, const RmMeter *mt) {
     if (mt->num_measures <= 0) return 0.0;
     const RmMeasure *m = rm_find_measure(skin, mt->measure_names[0]);
     if (!m) return 0.0;
-    double range = m->max_val - m->min_val;
+    double max_v = m->max_val;
+    if (!m->max_value_set && m->kind == RM_M_CALC && strcasestr(m->formula, "MeasureAudio") != NULL)
+        max_v = 1.0;
+    double range = max_v - m->min_val;
     if (range <= 1e-9) return 0.0;
     double f = (m->num_val - m->min_val) / range;
     if (f < 0.0) f = 0.0;
@@ -1482,6 +1638,35 @@ static double skin_var_double(const RmSkin *sk, const char *name, double fb) {
 }
 
 static int g_cond_guard = 0;
+static int g_in_init_script = 0;
+static int g_in_preview = 0;
+
+static int try_run_helper_init_skin(WidgetInst *parent, const char *ini_path) {
+    if (!parent || !ini_path || !ini_path[0] || g_in_init_script) return 0;
+    if (!strcasestr(ini_path, "/init/") && !strcasestr(ini_path, "Initialize")) return 0;
+    static RmSkin helper;
+    if (rm_load_skin(ini_path, g_win_w, g_win_h, &helper) != 0) return 0;
+    /* Copy parent's live variables so helper scripts (e.g. Rotate.lua) read live Config/BarCount/BarWidth */
+    for (int vi = 0; vi < parent->skin.num_vars; vi++) {
+        rm_set_var(&helper, parent->skin.vars[vi].key, parent->skin.vars[vi].val);
+    }
+    int ran = 0;
+    g_in_init_script = 1;
+    for (int mi = 0; mi < helper.num_measures; mi++) {
+        RmMeasure *ms = &helper.measures[mi];
+        if (ms->kind == RM_M_SCRIPT && ms->script_path[0]) {
+            RmLuaCtx *ctx = rm_lua_create(ms->script_path, &helper, lua_bang_bridge, parent);
+            if (ctx) {
+                rm_lua_call_init(ctx);
+                rm_lua_destroy(ctx);
+                ran = 1;
+            }
+        }
+    }
+    g_in_init_script = 0;
+    return ran;
+}
+
 static void run_measure_conditions(WidgetInst *w) {
     if (!w || !w->loaded || g_cond_guard) return;
     g_cond_guard = 1;
@@ -1510,10 +1695,472 @@ static void run_measure_conditions(WidgetInst *w) {
     g_cond_guard = 0;
 }
 
+static void mpris_action(int kind, double seek_frac);
+static void recycle_action_linux(int empty_bin) {
+    if (!empty_bin) {
+        char *av[] = { "xdg-open", "trash:///", NULL };
+        g_spawn_async(NULL, av, NULL, (GSpawnFlags)(G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL),
+                      NULL, NULL, NULL, NULL);
+        return;
+    }
+    const char *xd = g_get_user_data_dir();
+    if (!xd || !xd[0]) return;
+    const char *subs[2] = { "Trash/files", "Trash/info" };
+    for (int s = 0; s < 2; s++) {
+        char dp[768];
+        snprintf(dp, sizeof(dp), "%s/%s", xd, subs[s]);
+        GDir *d = g_dir_open(dp, 0, NULL);
+        if (!d) continue;
+        const gchar *name;
+        while ((name = g_dir_read_name(d)) != NULL) {
+            char full[1024];
+            snprintf(full, sizeof(full), "%s/%s", dp, name);
+            gchar *rm[] = { "rm", "-rf", full, NULL };
+            g_spawn_sync(NULL, rm, NULL, (GSpawnFlags)(G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL),
+                         NULL, NULL, NULL, NULL, NULL, NULL);
+        }
+        g_dir_close(d);
+    }
+    g_next_trash_ms = 0;
+}
+
+static void propagate_var_to_siblings_linux(const WidgetInst *src, const char *key, const char *val) {
+    if (!src || !src->skin.root_config_path[0] || !key || !key[0]) return;
+    for (int i = 0; i < g_num_widgets; i++) {
+        WidgetInst *sib = &g_widgets[i];
+        if (!sib->loaded || sib == src) continue;
+        if (strcmp(sib->skin.root_config_path, src->skin.root_config_path) != 0) continue;
+        rm_set_var(&sib->skin, key, val);
+        rm_update_skin(&sib->skin, &g_metrics, g_win_w, g_win_h);
+    }
+}
+
+static void resolve_rm_config_ini(const WidgetInst *w, const char *cfg_arg, const char *ini_arg, char *out, size_t out_sz) {
+    out[0] = '\0';
+    if (!w || !ini_arg || !ini_arg[0]) return;
+    char root[RM_MAX_LONG];
+    copy_cstr(root, sizeof(root), w->skin.root_config_path[0] ? w->skin.root_config_path : w->skin.skin_dir);
+    size_t rl = strlen(root);
+    while (rl > 1 && root[rl - 1] == '/') root[--rl] = '\0';
+
+    char rel[RM_MAX_LONG];
+    copy_cstr(rel, sizeof(rel), cfg_arg ? cfg_arg : "");
+    for (char *q = rel; *q; q++) if (*q == '\\') *q = '/';
+    char *rp = rel;
+    while (*rp == '/') rp++;
+    size_t rel_len = strlen(rp);
+    while (rel_len > 0 && rp[rel_len - 1] == '/') rp[--rel_len] = '\0';
+
+    const char *rn = w->skin.root_config;
+    const char *sub = rp;
+    if (rn[0] && strcasecmp(rp, rn) == 0) {
+        sub = "";
+    } else if (rn[0] && strncasecmp(rp, rn, strlen(rn)) == 0 && rp[strlen(rn)] == '/') {
+        sub = rp + strlen(rn) + 1;
+    } else {
+        const char *sl = strchr(rp, '/');
+        if (sl) sub = sl + 1;
+    }
+    if (strstr(sub, "..") || strstr(ini_arg, "..")) return;
+
+    char ini_norm[RM_MAX_STR];
+    copy_cstr(ini_norm, sizeof(ini_norm), ini_arg);
+    for (char *q = ini_norm; *q; q++) if (*q == '\\') *q = '/';
+
+    if (sub[0]) snprintf(out, out_sz, "%s/%s/%s", root, sub, ini_norm);
+    else snprintf(out, out_sz, "%s/%s", root, ini_norm);
+    if (access(out, R_OK) == 0) return;
+
+    /* Fallback: sibling skin inside SKINSPATH */
+    const char *sp = rm_get_var(&w->skin, "SKINSPATH");
+    if (sp && sp[0] && rp[0] && !strstr(rp, "..")) {
+        char sp_clean[RM_MAX_LONG];
+        copy_cstr(sp_clean, sizeof(sp_clean), sp);
+        size_t sl = strlen(sp_clean);
+        while (sl > 1 && sp_clean[sl - 1] == '/') sp_clean[--sl] = '\0';
+        snprintf(out, out_sz, "%s/%s/%s", sp_clean, rp, ini_norm);
+        if (access(out, R_OK) == 0) return;
+    }
+    out[0] = '\0';
+}
+
+static void reload_widget_inst(WidgetInst *w) {
+    if (!w || !w->enabled) return;
+    free_skin_lua(&w->skin);
+    if (rm_load_skin(w->skin_path, g_win_w, g_win_h, &w->skin) == 0) {
+        w->loaded = 1;
+        rm_update_skin(&w->skin, &g_metrics, g_win_w, g_win_h);
+        if (w->skin.on_refresh_action[0]) execute_rm_action(w, w->skin.on_refresh_action);
+        run_measure_conditions(w);
+        sync_audio_collector();
+        g_dirty = 1; g_input_dirty = 1;
+    }
+}
+
+static void exec_single_rm_bang(WidgetInst *w, const char *raw_cmd) {
+    if (!w || !raw_cmd || !raw_cmd[0]) return;
+    while (*raw_cmd == ' ' || *raw_cmd == '\t') raw_cmd++;
+    if (*raw_cmd != '!') return;
+
+    // Quote-aware tokenizer (up to 6 tokens for !WriteKeyValue Sec Key Val File)
+    char toks[6][RM_MAX_STR];
+    memset(toks, 0, sizeof(toks));
+    int nt = 0;
+    const char *q = raw_cmd + 1;
+    while (*q && nt < 6) {
+        while (*q == ' ' || *q == '\t') q++;
+        if (!*q) break;
+        char delim = 0;
+        if (*q == '"' || *q == '\'') delim = *q++;
+        size_t len = 0;
+        while (*q && (delim ? (*q != delim) : (*q != ' ' && *q != '\t')) && len + 1 < sizeof(toks[0]))
+            toks[nt][len++] = *q++;
+        toks[nt][len] = '\0';
+        if (delim && *q == delim) q++;
+        nt++;
+    }
+    if (nt == 0 || !toks[0][0]) return;
+
+    // Legacy Rainmeter 1.x bang compatibility (!RainmeterShowMeter -> !ShowMeter, !RainmeterPluginBang -> !CommandMeasure)
+    const char *bang = toks[0];
+    if (strncasecmp(bang, "Rainmeter", 9) == 0 && bang[9] != '\0') bang += 9;
+    const char *arg1 = (nt > 1) ? toks[1] : "";
+    const char *arg2 = (nt > 2) ? toks[2] : "";
+    const char *arg3 = (nt > 3) ? toks[3] : "";
+    const char *arg4 = (nt > 4) ? toks[4] : "";
+
+    char bang_mapped[64];
+    if (strcasecmp(bang, "PluginBang") == 0) {
+        copy_cstr(bang_mapped, sizeof(bang_mapped), "CommandMeasure");
+        bang = bang_mapped;
+    }
+
+    if (strcasecmp(bang, "ShowMeter") == 0) {
+        rm_set_meter_hidden(&w->skin, arg1, 0);
+        g_dirty = 1; g_input_dirty = 1;
+    } else if (strcasecmp(bang, "HideMeter") == 0) {
+        rm_set_meter_hidden(&w->skin, arg1, 1);
+        g_dirty = 1; g_input_dirty = 1;
+    } else if (strcasecmp(bang, "ToggleMeter") == 0) {
+        rm_set_meter_hidden(&w->skin, arg1, -1);
+        g_dirty = 1; g_input_dirty = 1;
+    } else if (strcasecmp(bang, "ShowMeterGroup") == 0) {
+        rm_set_group_hidden(&w->skin, arg1, 0);
+        g_dirty = 1; g_input_dirty = 1;
+    } else if (strcasecmp(bang, "HideMeterGroup") == 0) {
+        rm_set_group_hidden(&w->skin, arg1, 1);
+        g_dirty = 1; g_input_dirty = 1;
+    } else if (strcasecmp(bang, "ToggleMeterGroup") == 0) {
+        rm_set_group_hidden(&w->skin, arg1, -1);
+        g_dirty = 1; g_input_dirty = 1;
+    } else if (strcasecmp(bang, "SetVariable") == 0 && arg1[0]) {
+        char val_ev[RM_MAX_STR];
+        if (arg2[0] == '(') {
+            double nv = rm_eval_expr(arg2, &w->skin);
+            if (fabs(nv - round(nv)) < 1e-6) snprintf(val_ev, sizeof(val_ev), "%.0f", round(nv));
+            else snprintf(val_ev, sizeof(val_ev), "%.4g", nv);
+        } else {
+            copy_cstr(val_ev, sizeof(val_ev), arg2);
+        }
+        rm_set_var(&w->skin, arg1, val_ev);
+        rm_update_skin(&w->skin, &g_metrics, g_win_w, g_win_h);
+        g_dirty = 1;
+    } else if (strcasecmp(bang, "WriteKeyValue") == 0 && arg1[0] && arg2[0]) {
+        char val_ev[RM_MAX_STR];
+        if (arg3[0] == '(') {
+            double nv = rm_eval_expr(arg3, &w->skin);
+            if (fabs(nv - round(nv)) < 1e-6) snprintf(val_ev, sizeof(val_ev), "%.0f", round(nv));
+            else snprintf(val_ev, sizeof(val_ev), "%.4g", nv);
+        } else {
+            copy_cstr(val_ev, sizeof(val_ev), arg3);
+        }
+        char target[RM_MAX_LONG];
+        if (arg4[0]) {
+            char norm[RM_MAX_LONG];
+            copy_cstr(norm, sizeof(norm), arg4);
+            for (char *s = norm; *s; s++) if (*s == '\\') *s = '/';
+            if (strstr(norm, "..") != NULL) return;
+            rm_resolve_path(w->skin.skin_dir, norm, target, sizeof(target));
+            /* Refuse writes outside skin root config directory */
+            const char *root = w->skin.root_config_path[0] ? w->skin.root_config_path : w->skin.skin_dir;
+            if (strncmp(target, root, strlen(root)) != 0) return;
+        } else {
+            copy_cstr(target, sizeof(target), w->skin_path);
+        }
+        if (rm_write_key_value_file(target, arg1, arg2, val_ev) == 0 && strcasecmp(arg1, "Variables") == 0) {
+            rm_set_var(&w->skin, arg2, val_ev);
+            propagate_var_to_siblings_linux(w, arg2, val_ev);
+            rm_update_skin(&w->skin, &g_metrics, g_win_w, g_win_h);
+            g_dirty = 1;
+        }
+    } else if (strcasecmp(bang, "SetOption") == 0 && arg1[0] && arg2[0]) {
+        RmMeasure *ms = rm_find_measure_mut(&w->skin, arg1);
+        if (ms) {
+            if (strcasecmp(arg2, "Formula") == 0) {
+                copy_cstr(ms->formula, sizeof(ms->formula), arg3);
+            } else if (strcasecmp(arg2, "String") == 0) {
+                copy_cstr(ms->str_val, sizeof(ms->str_val), arg3);
+            }
+        }
+        RmMeter *mt = rm_find_meter_mut(&w->skin, arg1);
+        if (mt) {
+            if (strcasecmp(arg2, "Text") == 0) copy_cstr(mt->text, sizeof(mt->text), arg3);
+            else if (strcasecmp(arg2, "FontColor") == 0) rm_parse_color(arg3, &mt->font_color);
+            else if (strcasecmp(arg2, "SolidColor") == 0) {
+                if (rm_parse_color(arg3, &mt->solid_color) == 0) mt->has_solid = 1;
+            } else if (strcasecmp(arg2, "Hidden") == 0) mt->hidden = atoi(arg3) != 0;
+            else if (strcasecmp(arg2, "Group") == 0) copy_cstr(mt->group, sizeof(mt->group), arg3);
+            else if (strcasecmp(arg2, "ImageName") == 0) {
+                rm_resolve_path(w->skin.skin_dir, arg3, mt->image_path, sizeof(mt->image_path));
+                copy_cstr(mt->image_expr, sizeof(mt->image_expr), arg3);
+            } else if (strcasecmp(arg2, "ImageTint") == 0) {
+                if (rm_parse_color(arg3, &mt->image_tint) == 0) mt->has_tint = 1;
+            } else if (strcasecmp(arg2, "ImageAlpha") == 0) {
+                mt->image_alpha = atof(arg3) / 255.0;
+            } else if (strcasecmp(arg2, "X") == 0) {
+                copy_cstr(mt->x_expr, sizeof(mt->x_expr), arg3);
+                mt->has_x = 1;
+            } else if (strcasecmp(arg2, "Y") == 0) {
+                copy_cstr(mt->y_expr, sizeof(mt->y_expr), arg3);
+                mt->has_y = 1;
+            } else if (strcasecmp(arg2, "W") == 0) {
+                mt->w = rm_eval_expr(arg3, &w->skin);
+                mt->has_w = 1;
+            } else if (strcasecmp(arg2, "H") == 0) {
+                mt->h = rm_eval_expr(arg3, &w->skin);
+                mt->has_h = 1;
+            } else if (strcasecmp(arg2, "BarColor") == 0) {
+                rm_parse_color(arg3, &mt->bar_color);
+                mt->has_bar_color = 1;
+            } else if (strcasecmp(arg2, "BarOrientation") == 0) {
+                mt->bar_vertical = (strcasecmp(arg3, "Vertical") == 0);
+            } else if (strcasecmp(arg2, "LineColor") == 0) {
+                rm_parse_color(arg3, &mt->line_color);
+                rm_parse_color(arg3, &mt->line_colors[0]);
+            } else if (strcasecmp(arg2, "Angle") == 0) {
+                mt->angle = rm_eval_expr(arg3, &w->skin);
+            } else if (strcasecmp(arg2, "StringEffect") == 0) {
+                if (strcasecmp(arg3, "Border") == 0) mt->string_effect = 2;
+                else if (strcasecmp(arg3, "Shadow") == 0) mt->string_effect = 1;
+                else mt->string_effect = 0;
+            }
+        }
+        if (ms || mt) {
+            if (!g_in_init_script) rm_update_skin(&w->skin, &g_metrics, g_win_w, g_win_h);
+            g_dirty = 1;
+        }
+    } else if (strcasecmp(bang, "SetOptionGroup") == 0 && arg1[0] && arg2[0]) {
+        for (int mi = 0; mi < w->skin.num_meters; mi++) {
+            RmMeter *mt = &w->skin.meters[mi];
+            if (!mt->group[0] || !strcasestr(mt->group, arg1)) continue;
+            if (strcasecmp(arg2, "Text") == 0) copy_cstr(mt->text, sizeof(mt->text), arg3);
+            else if (strcasecmp(arg2, "FontColor") == 0) rm_parse_color(arg3, &mt->font_color);
+            else if (strcasecmp(arg2, "Hidden") == 0) mt->hidden = atoi(arg3) != 0;
+            else if (strcasecmp(arg2, "Group") == 0) copy_cstr(mt->group, sizeof(mt->group), arg3);
+            else if (strcasecmp(arg2, "X") == 0) { copy_cstr(mt->x_expr, sizeof(mt->x_expr), arg3); mt->has_x = 1; }
+            else if (strcasecmp(arg2, "Y") == 0) { copy_cstr(mt->y_expr, sizeof(mt->y_expr), arg3); mt->has_y = 1; }
+            else if (strcasecmp(arg2, "W") == 0) { mt->w = rm_eval_expr(arg3, &w->skin); mt->has_w = 1; }
+            else if (strcasecmp(arg2, "H") == 0) { mt->h = rm_eval_expr(arg3, &w->skin); mt->has_h = 1; }
+            else if (strcasecmp(arg2, "BarColor") == 0) { rm_parse_color(arg3, &mt->bar_color); mt->has_bar_color = 1; }
+            else if (strcasecmp(arg2, "BarOrientation") == 0) { mt->bar_vertical = (strcasecmp(arg3, "Vertical") == 0); }
+            else if (strcasecmp(arg2, "SolidColor") == 0) {
+                if (rm_parse_color(arg3, &mt->solid_color) == 0) mt->has_solid = 1;
+            } else if (strcasecmp(arg2, "ImageTint") == 0) {
+                if (rm_parse_color(arg3, &mt->image_tint) == 0) mt->has_tint = 1;
+            }
+        }
+        if (!g_in_init_script) rm_update_skin(&w->skin, &g_metrics, g_win_w, g_win_h);
+        g_dirty = 1;
+    } else if (strcasecmp(bang, "CommandMeasure") == 0 && arg1[0]) {
+        char mname[128], marg[192] = "";
+        if (arg2[0]) {
+            copy_cstr(mname, sizeof(mname), arg1);
+            copy_cstr(marg, sizeof(marg), arg2);
+        } else {
+            const char *sp = strchr(arg1, ' ');
+            if (sp) {
+                size_t ml = (size_t)(sp - arg1);
+                if (ml >= sizeof(mname)) ml = sizeof(mname) - 1;
+                memcpy(mname, arg1, ml); mname[ml] = '\0';
+                while (*sp == ' ') sp++;
+                copy_cstr(marg, sizeof(marg), sp);
+            } else {
+                copy_cstr(mname, sizeof(mname), arg1);
+            }
+        }
+        const RmMeasure *ms = rm_find_measure(&w->skin, mname);
+        if (ms && ms->is_input_text) {
+            int widx = (int)(w - g_widgets);
+            int midx = (int)(ms - w->skin.measures);
+            if (widx >= 0 && widx < g_num_widgets && midx >= 0 && midx < w->skin.num_measures) {
+                g_input_active = 1;
+                g_input_w = widx;
+                g_input_ms = midx;
+                copy_cstr(g_input_buf, sizeof(g_input_buf), ms->input_default);
+                g_dirty = 1;
+                g_input_dirty = 1;
+            }
+        } else if (ms && ms->lua_ctx && marg[0]) {
+            rm_lua_call_func((RmLuaCtx *)ms->lua_ctx, marg);
+            rm_update_skin(&w->skin, &g_metrics, g_win_w, g_win_h);
+            run_measure_conditions(w);
+            g_dirty = 1; g_input_dirty = 1;
+        } else if (strcasecmp(marg, "OpenBin") == 0) {
+            recycle_action_linux(0);
+        } else if (strcasecmp(marg, "EmptyBin") == 0) {
+            recycle_action_linux(1);
+        } else if (strncasecmp(marg, "SetPosition", 11) == 0) {
+            double pct = atof(marg + 11) / 100.0;
+            mpris_action(7, pct);
+        } else if (strcasecmp(marg, "PlayPause") == 0) {
+            mpris_action(3, 0.0);
+        } else if (strcasecmp(marg, "Play") == 0) {
+            mpris_action(4, 0.0);
+        } else if (strcasecmp(marg, "Pause") == 0) {
+            mpris_action(5, 0.0);
+        } else if (strcasecmp(marg, "Stop") == 0) {
+            mpris_action(6, 0.0);
+        } else if (strcasecmp(marg, "Next") == 0) {
+            mpris_action(2, 0.0);
+        } else if (strcasecmp(marg, "Previous") == 0) {
+            mpris_action(1, 0.0);
+        }
+    } else if (strcasecmp(bang, "DeactivateConfig") == 0) {
+        if (g_in_init_script || g_in_preview) return;
+        w->enabled = 0;
+        w->loaded = 0;
+        free_skin_lua(&w->skin);
+        save_conf();
+        g_dirty = 1; g_input_dirty = 1;
+    } else if ((strcasecmp(bang, "ActivateConfig") == 0 || strcasecmp(bang, "ToggleConfig") == 0) && arg1[0] && arg2[0]) {
+        char next_ini[RM_MAX_LONG];
+        resolve_rm_config_ini(w, arg1, arg2, next_ini, sizeof(next_ini));
+        if (next_ini[0]) {
+            if (try_run_helper_init_skin(w, next_ini)) return;
+            if (g_in_preview || g_in_init_script) return;
+            int found = -1;
+            for (int i = 0; i < g_num_widgets; i++) {
+                if (strcmp(g_widgets[i].skin_path, next_ini) == 0) { found = i; break; }
+            }
+            int tab_switch = (strcasecmp(w->skin_path, next_ini) != 0 &&
+                              strcasestr(w->skin_path, "/Settings/") != NULL &&
+                              strcasestr(next_ini, "/Settings/") != NULL);
+            if (found >= 0) {
+                WidgetInst *tw = &g_widgets[found];
+                int new_en = (strcasecmp(bang, "ToggleConfig") == 0) ? (!tw->enabled) : 1;
+                if (tab_switch && new_en) { tw->x = w->x; tw->y = w->y; }
+                tw->enabled = new_en;
+                if (new_en) {
+                    tw->fade_start_ms = mono_ms();
+                    tw->fade_alpha = 0.0;
+                    reload_widget_inst(tw);
+                } else {
+                    tw->loaded = 0;
+                    free_skin_lua(&tw->skin);
+                }
+            } else if (g_num_widgets < MAX_WIDGETS) {
+                WidgetInst *tw = &g_widgets[g_num_widgets++];
+                memset(tw, 0, sizeof(*tw));
+                static int s_cfg_idx = 0;
+                snprintf(tw->id, sizeof(tw->id), "rm_%d_%s", ++s_cfg_idx, w->skin.root_config[0] ? w->skin.root_config : "skin");
+                copy_cstr(tw->skin_path, sizeof(tw->skin_path), next_ini);
+                tw->enabled = 1;
+                tw->x = tab_switch ? w->x : (64 + (s_cfg_idx % 4) * 56);
+                tw->y = tab_switch ? w->y : (64 + (s_cfg_idx % 4) * 44);
+                copy_cstr(tw->anchor, sizeof(tw->anchor), "top_left");
+                tw->opacity_pct = 100;
+                tw->scale_pct = tw->scale_x_pct = tw->scale_y_pct = 100;
+                tw->fade_start_ms = mono_ms();
+                tw->fade_alpha = 0.0;
+                reload_widget_inst(tw);
+            }
+            if (tab_switch) {
+                w->enabled = 0;
+                w->loaded = 0;
+                free_skin_lua(&w->skin);
+            }
+            save_conf();
+            g_dirty = 1; g_input_dirty = 1;
+        }
+    } else if (strcasecmp(bang, "UpdateMeter") == 0 || strcasecmp(bang, "UpdateMeasure") == 0 ||
+               strcasecmp(bang, "Redraw") == 0 || strcasecmp(bang, "Update") == 0) {
+        rm_update_skin(&w->skin, &g_metrics, g_win_w, g_win_h);
+        run_measure_conditions(w);
+        g_dirty = 1;
+    } else if (strcasecmp(bang, "RefreshApp") == 0) {
+        for (int i = 0; i < g_num_widgets; i++) reload_widget_inst(&g_widgets[i]);
+    } else if (strcasecmp(bang, "RefreshGroup") == 0 && arg1[0]) {
+        for (int i = 0; i < g_num_widgets; i++) {
+            if (g_widgets[i].loaded && g_widgets[i].skin.group[0] && strcasestr(g_widgets[i].skin.group, arg1))
+                reload_widget_inst(&g_widgets[i]);
+        }
+    } else if (strcasecmp(bang, "Refresh") == 0) {
+        if (arg1[0]) {
+            for (int i = 0; i < g_num_widgets; i++) {
+                if (g_widgets[i].loaded &&
+                    (strcasestr(g_widgets[i].skin.current_config, arg1) || strcasestr(g_widgets[i].id, arg1)))
+                    reload_widget_inst(&g_widgets[i]);
+            }
+        } else {
+            reload_widget_inst(w);
+        }
+    }
+}
+
 static void execute_rm_action(WidgetInst *w, const char *action) {
     if (!w || !action || !action[0]) return;
     char buf[RM_MAX_STR];
     rm_expand_measures(&w->skin, action, buf, sizeof(buf));
+
+    // Intercept Windows RainRGB4.exe color-picker addons natively on Linux
+    if (strcasestr(buf, "RainRGB")) {
+        char var_name[64] = "", file_arg[RM_MAX_LONG] = "";
+        const char *vn = strcasestr(buf, "VarName=");
+        if (vn) {
+            vn += 8;
+            size_t i = 0;
+            while (vn[i] && vn[i] != '"' && vn[i] != ' ' && vn[i] != ']' && i + 1 < sizeof(var_name)) {
+                var_name[i] = vn[i]; i++;
+            }
+            var_name[i] = '\0';
+        }
+        const char *fn = strcasestr(buf, "FileName=");
+        if (fn) {
+            fn += 9;
+            size_t i = 0;
+            while (fn[i] && fn[i] != '"' && fn[i] != ']' && i + 1 < sizeof(file_arg)) {
+                file_arg[i] = fn[i] == '\\' ? '/' : fn[i]; i++;
+            }
+            file_arg[i] = '\0';
+        }
+        if (var_name[0] && file_arg[0] && !strstr(file_arg, "..")) {
+            char resolved[RM_MAX_LONG];
+            rm_resolve_path(w->skin.skin_dir, file_arg, resolved, sizeof(resolved));
+            const char *root = w->skin.root_config_path[0] ? w->skin.root_config_path : w->skin.skin_dir;
+            if (strncmp(resolved, root, strlen(root)) == 0) {
+                /* Cycle through curated minimalist accent palette cleanly without spawning Windows .exe */
+                static const char *palette[6] = {
+                    "255,255,255", "180,210,255", "255,140,80", "110,235,215", "245,195,120", "255,115,145"
+                };
+                static int p_idx = 0;
+                const char *cur = rm_get_var(&w->skin, var_name);
+                for (int k = 0; k < 6; k++) {
+                    if (cur && strcmp(cur, palette[k]) == 0) { p_idx = (k + 1) % 6; break; }
+                }
+                const char *next_col = palette[p_idx];
+                p_idx = (p_idx + 1) % 6;
+                if (rm_write_key_value_file(resolved, "Variables", var_name, next_col) == 0) {
+                    rm_set_var(&w->skin, var_name, next_col);
+                    propagate_var_to_siblings_linux(w, var_name, next_col);
+                    for (int i = 0; i < g_num_widgets; i++) {
+                        if (g_widgets[i].loaded && strcmp(g_widgets[i].skin.root_config_path, w->skin.root_config_path) == 0)
+                            reload_widget_inst(&g_widgets[i]);
+                    }
+                }
+            }
+        }
+        return;
+    }
 
     // Extract safe https:// or http:// URLs (never invokes a shell)
     const char *url = strcasestr(buf, "https://");
@@ -1531,134 +2178,38 @@ static void execute_rm_action(WidgetInst *w, const char *action) {
         return;
     }
 
-    // Parse [!Bang arg1 arg2 ...] tokens safely
+    // Handle bare legacy "!Execute [!Rainmeter...]" or bracket-delimited "[!Bang ...]"
     const char *p = buf;
-    while ((p = strchr(p, '!')) != NULL) {
-        char bang[64] = "";
-        char arg1[128] = "";
-        char arg2[192] = "";
-        char arg3[192] = "";
-        char seg[RM_MAX_STR];
-        const char *end = strchr(p, ']');
-        size_t sl = end ? (size_t)(end - p) : strlen(p);
-        if (sl >= sizeof(seg)) sl = sizeof(seg) - 1;
-        memcpy(seg, p, sl);
-        seg[sl] = '\0';
-
-        // Simple quote-aware tokenizer
-        char *q = seg + 1;
-        char *dsts[4] = { bang, arg1, arg2, arg3 };
-        size_t dsz[4] = { sizeof(bang), sizeof(arg1), sizeof(arg2), sizeof(arg3) };
-        int di = 0;
-        while (*q && di < 4) {
-            while (*q == ' ' || *q == '\t') q++;
-            if (!*q) break;
-            char delim = 0;
-            if (*q == '"' || *q == '\'') { delim = *q++; }
-            size_t len = 0;
-            while (*q && (delim ? (*q != delim) : (*q != ' ' && *q != '\t')) && len + 1 < dsz[di])
-                dsts[di][len++] = *q++;
-            dsts[di][len] = '\0';
-            if (delim && *q == delim) q++;
-            di++;
+    int ran_bracket = 0;
+    while (*p) {
+        const char *ob = strchr(p, '[');
+        if (!ob) break;
+        int depth = 1;
+        const char *cb = ob + 1;
+        while (*cb && depth > 0) {
+            if (*cb == '[') depth++;
+            else if (*cb == ']') depth--;
+            if (depth > 0) cb++;
         }
-
-        if (strcasecmp(bang, "ShowMeter") == 0) {
-            rm_set_meter_hidden(&w->skin, arg1, 0);
-            g_dirty = 1; g_input_dirty = 1;
-        } else if (strcasecmp(bang, "HideMeter") == 0) {
-            rm_set_meter_hidden(&w->skin, arg1, 1);
-            g_dirty = 1; g_input_dirty = 1;
-        } else if (strcasecmp(bang, "ToggleMeter") == 0) {
-            rm_set_meter_hidden(&w->skin, arg1, -1);
-            g_dirty = 1; g_input_dirty = 1;
-        } else if (strcasecmp(bang, "ShowMeterGroup") == 0) {
-            rm_set_group_hidden(&w->skin, arg1, 0);
-            g_dirty = 1; g_input_dirty = 1;
-        } else if (strcasecmp(bang, "HideMeterGroup") == 0) {
-            rm_set_group_hidden(&w->skin, arg1, 1);
-            g_dirty = 1; g_input_dirty = 1;
-        } else if (strcasecmp(bang, "ToggleMeterGroup") == 0) {
-            rm_set_group_hidden(&w->skin, arg1, -1);
-            g_dirty = 1; g_input_dirty = 1;
-        } else if (strcasecmp(bang, "SetVariable") == 0 && arg1[0]) {
-            rm_set_var(&w->skin, arg1, arg2);
-            rm_update_skin(&w->skin, &g_metrics, g_win_w, g_win_h);
-            g_dirty = 1;
-        } else if (strcasecmp(bang, "SetOption") == 0 && arg1[0] && arg2[0]) {
-            RmMeter *mt = rm_find_meter_mut(&w->skin, arg1);
-            if (mt) {
-                if (strcasecmp(arg2, "Text") == 0) copy_cstr(mt->text, sizeof(mt->text), arg3);
-                else if (strcasecmp(arg2, "FontColor") == 0) rm_parse_color(arg3, &mt->font_color);
-                else if (strcasecmp(arg2, "SolidColor") == 0) {
-                    if (rm_parse_color(arg3, &mt->solid_color) == 0) mt->has_solid = 1;
-                } else if (strcasecmp(arg2, "Hidden") == 0) mt->hidden = atoi(arg3) != 0;
-                else if (strcasecmp(arg2, "ImageTint") == 0) {
-                    if (rm_parse_color(arg3, &mt->image_tint) == 0) mt->has_tint = 1;
-                } else if (strcasecmp(arg2, "ImageAlpha") == 0) {
-                    mt->image_alpha = atof(arg3) / 255.0;
-                } else if (strcasecmp(arg2, "X") == 0) {
-                    copy_cstr(mt->x_expr, sizeof(mt->x_expr), arg3);
-                    mt->has_x = 1;
-                } else if (strcasecmp(arg2, "Y") == 0) {
-                    copy_cstr(mt->y_expr, sizeof(mt->y_expr), arg3);
-                    mt->has_y = 1;
-                } else if (strcasecmp(arg2, "W") == 0) {
-                    mt->w = rm_eval_expr(arg3, &w->skin);
-                    mt->has_w = 1;
-                } else if (strcasecmp(arg2, "H") == 0) {
-                    mt->h = rm_eval_expr(arg3, &w->skin);
-                    mt->has_h = 1;
-                } else if (strcasecmp(arg2, "BarColor") == 0) {
-                    rm_parse_color(arg3, &mt->bar_color);
-                } else if (strcasecmp(arg2, "LineColor") == 0) {
-                    rm_parse_color(arg3, &mt->line_color);
-                    rm_parse_color(arg3, &mt->line_colors[0]);
-                } else if (strcasecmp(arg2, "Angle") == 0) {
-                    mt->angle = rm_eval_expr(arg3, &w->skin);
-                } else if (strcasecmp(arg2, "StringEffect") == 0) {
-                    if (strcasecmp(arg3, "Border") == 0) mt->string_effect = 2;
-                    else if (strcasecmp(arg3, "Shadow") == 0) mt->string_effect = 1;
-                    else mt->string_effect = 0;
-                }
-                rm_update_skin(&w->skin, &g_metrics, g_win_w, g_win_h);
-                g_dirty = 1;
+        if (depth == 0) {
+            char inner[RM_MAX_STR];
+            size_t il = (size_t)(cb - (ob + 1));
+            if (il >= sizeof(inner)) il = sizeof(inner) - 1;
+            memcpy(inner, ob + 1, il);
+            inner[il] = '\0';
+            char *t = inner;
+            while (*t == ' ' || *t == '\t') t++;
+            if (t[0] == '!') {
+                ran_bracket = 1;
+                exec_single_rm_bang(w, t);
             }
-        } else if (strcasecmp(bang, "CommandMeasure") == 0 && arg1[0] && arg2[0]) {
-            const RmMeasure *ms = rm_find_measure(&w->skin, arg1);
-            if (ms && ms->is_input_text) {
-                int widx = (int)(w - g_widgets);
-                int midx = (int)(ms - w->skin.measures);
-                if (widx >= 0 && widx < g_num_widgets && midx >= 0 && midx < w->skin.num_measures) {
-                    g_input_active = 1;
-                    g_input_w = widx;
-                    g_input_ms = midx;
-                    copy_cstr(g_input_buf, sizeof(g_input_buf), ms->input_default);
-                    g_dirty = 1;
-                    g_input_dirty = 1;
-                }
-            } else if (ms && ms->lua_ctx) {
-                rm_lua_call_func((RmLuaCtx *)ms->lua_ctx, arg2);
-                rm_update_skin(&w->skin, &g_metrics, g_win_w, g_win_h);
-                run_measure_conditions(w);
-                g_dirty = 1; g_input_dirty = 1;
-            }
-        } else if (strcasecmp(bang, "UpdateMeter") == 0 || strcasecmp(bang, "UpdateMeasure") == 0 ||
-                   strcasecmp(bang, "Redraw") == 0 || strcasecmp(bang, "Update") == 0) {
-            rm_update_skin(&w->skin, &g_metrics, g_win_w, g_win_h);
-            run_measure_conditions(w);
-            g_dirty = 1;
-        } else if (strcasecmp(bang, "Refresh") == 0 || strcasecmp(bang, "RefreshGroup") == 0) {
-            free_skin_lua(&w->skin);
-            if (rm_load_skin(w->skin_path, g_win_w, g_win_h, &w->skin) == 0) {
-                rm_update_skin(&w->skin, &g_metrics, g_win_w, g_win_h);
-                if (w->skin.on_refresh_action[0]) execute_rm_action(w, w->skin.on_refresh_action);
-                run_measure_conditions(w);
-                sync_audio_collector();
-                g_dirty = 1; g_input_dirty = 1;
-            }
-        }
-        p = end ? (end + 1) : (p + 1);
+            p = cb + 1;
+        } else break;
+    }
+    if (!ran_bracket) {
+        const char *bang = strchr(buf, '!');
+        if (bang && strncasecmp(bang, "!Execute", 8) != 0)
+            exec_single_rm_bang(w, bang);
     }
 }
 
@@ -1770,7 +2321,7 @@ static int parse_shape_args(const char *s, const RmSkin *sk, double *args, int m
     return n;
 }
 
-static void draw_shape_spec(cairo_t *cr, const RmSkin *sk, const char *spec, double ox, double oy, double *out_w, double *out_h) {
+static void draw_shape_spec(cairo_t *cr, const RmSkin *sk, const RmMeter *mt, const char *spec, double ox, double oy, double *out_w, double *out_h) {
     if (!spec || !spec[0]) return;
     char buf[RM_MAX_LONG];
     rm_expand_measures(sk, spec, buf, sizeof(buf));
@@ -1781,7 +2332,9 @@ static void draw_shape_spec(cairo_t *cr, const RmSkin *sk, const char *spec, dou
     int has_fill = 0;
     int has_grad = 0;
     double grad_angle = 0.0;
-    RmColor gcol1 = { 1, 1, 1, 1 }, gcol2 = { 0.5, 0.5, 0.5, 1 };
+    RmColor gcols[6];
+    double gpos[6];
+    int ngstops = 0;
     RmColor stroke = { 1, 1, 1, 0.2 };
     double stroke_w = 0.0;
     double rot_deg = 0.0;
@@ -1799,6 +2352,40 @@ static void draw_shape_spec(cairo_t *cr, const RmSkin *sk, const char *spec, dou
             is_line = (parse_shape_args(tok + 4, sk, vals, 4) >= 4);
         } else if (strncasecmp(tok, "Arc", 3) == 0) {
             is_arc = (parse_shape_args(tok + 3, sk, vals, 6) >= 4);
+        } else if (strncasecmp(tok, "Fill LinearGradient ", 20) == 0) {
+            char gname[64];
+            copy_cstr(gname, sizeof(gname), tok + 20);
+            size_t gl = strlen(gname);
+            while (gl > 0 && (gname[gl - 1] == ' ' || gname[gl - 1] == '\t')) gname[--gl] = '\0';
+            const char *gspec = NULL;
+            if (mt) {
+                for (int gi = 0; gi < mt->num_grads; gi++) {
+                    if (strcasecmp(mt->grad_names[gi], gname) == 0) { gspec = mt->grad_specs[gi]; break; }
+                }
+            }
+            if (gspec && gspec[0]) {
+                char gb[RM_MAX_STR];
+                copy_cstr(gb, sizeof(gb), gspec);
+                char *gs = NULL;
+                int first = 1;
+                for (char *gt = strtok_r(gb, "|", &gs); gt; gt = strtok_r(NULL, "|", &gs)) {
+                    while (*gt == ' ' || *gt == '\t') gt++;
+                    if (first) {
+                        grad_angle = rm_eval_expr(gt, sk) * M_PI / 180.0;
+                        has_grad = 1;
+                        first = 0;
+                    } else if (ngstops < 6) {
+                        char *semi = strchr(gt, ';');
+                        if (semi) {
+                            *semi = '\0';
+                            if (rm_parse_color(gt, &gcols[ngstops]) == 0) {
+                                gpos[ngstops] = fmin(1.0, fmax(0.0, strtod(semi + 1, NULL)));
+                                ngstops++;
+                            }
+                        }
+                    }
+                }
+            }
         } else if (strncasecmp(tok, "LinearGradient", 14) == 0) {
             has_grad = 1;
             grad_angle = rm_eval_expr(tok + 14, sk) * M_PI / 180.0;
@@ -1810,15 +2397,16 @@ static void draw_shape_spec(cairo_t *cr, const RmSkin *sk, const char *spec, dou
             stroke_w = rm_eval_expr(tok + 11, sk);
         } else if (strncasecmp(tok, "Rotate", 6) == 0) {
             rot_deg = rm_eval_expr(tok + 6, sk);
-        } else if (has_grad && strchr(tok, ';')) {
+        } else if (has_grad && strchr(tok, ';') && ngstops < 6) {
             char cbuf[96];
             copy_cstr(cbuf, sizeof(cbuf), tok);
             char *semi = strchr(cbuf, ';');
             if (semi) {
                 *semi = '\0';
-                double pos = strtod(semi + 1, NULL);
-                if (pos < 0.5) rm_parse_color(cbuf, &gcol1);
-                else rm_parse_color(cbuf, &gcol2);
+                if (rm_parse_color(cbuf, &gcols[ngstops]) == 0) {
+                    gpos[ngstops] = fmin(1.0, fmax(0.0, strtod(semi + 1, NULL)));
+                    ngstops++;
+                }
             }
         }
     }
@@ -1832,13 +2420,17 @@ static void draw_shape_spec(cairo_t *cr, const RmSkin *sk, const char *spec, dou
 
     if (is_rect) {
         round_rect(cr, ox + vals[0], oy + vals[1], vals[2], vals[3], vals[4]);
-        if (has_grad) {
+        if (has_grad && ngstops >= 2) {
+            double cx = ox + vals[0] + vals[2] * 0.5;
+            double cy = oy + vals[1] + vals[3] * 0.5;
+            double ca = cos(grad_angle), sa = sin(grad_angle);
+            double rad = 0.5 * (fabs(vals[2] * ca) + fabs(vals[3] * sa));
             cairo_pattern_t *pat = cairo_pattern_create_linear(
-                ox + vals[0], oy + vals[1],
-                ox + vals[0] + cos(grad_angle) * vals[2],
-                oy + vals[1] + sin(grad_angle) * vals[3]);
-            cairo_pattern_add_color_stop_rgba(pat, 0.0, gcol1.r, gcol1.g, gcol1.b, gcol1.a);
-            cairo_pattern_add_color_stop_rgba(pat, 1.0, gcol2.r, gcol2.g, gcol2.b, gcol2.a);
+                cx - ca * rad, cy - sa * rad,
+                cx + ca * rad, cy + sa * rad);
+            for (int si = 0; si < ngstops; si++) {
+                cairo_pattern_add_color_stop_rgba(pat, gpos[si], gcols[si].r, gcols[si].g, gcols[si].b, gcols[si].a);
+            }
             cairo_set_source(cr, pat);
             if (stroke_w > 0) cairo_fill_preserve(cr);
             else cairo_fill(cr);
@@ -1932,8 +2524,8 @@ static void layout_and_draw_skin(cairo_t *cr, WidgetInst *w, int draw) {
         RmMeter *mt = &sk->meters[i];
         if (mt->hidden) continue;
 
-        double mx = resolve_coord(mt->x_expr, prev_x, prev_w, 0.0);
-        double my = resolve_coord(mt->y_expr, prev_y, prev_h, 0.0);
+        double mx = resolve_coord(sk, mt->x_expr, prev_x, prev_w, 0.0);
+        double my = resolve_coord(sk, mt->y_expr, prev_y, prev_h, 0.0);
         double mw = mt->w;
         double mh = mt->h;
 
@@ -1945,11 +2537,11 @@ static void layout_and_draw_skin(cairo_t *cr, WidgetInst *w, int draw) {
                     if (!mt->shape_specs[si][0]) continue;
                     double this_sw = 0, this_sh = 0;
                     if (draw) {
-                        draw_shape_spec(cr, sk, mt->shape_specs[si], mx, my, &this_sw, &this_sh);
+                        draw_shape_spec(cr, sk, mt, mt->shape_specs[si], mx, my, &this_sw, &this_sh);
                     } else {
                         cairo_save(cr);
                         cairo_push_group(cr);
-                        draw_shape_spec(cr, sk, mt->shape_specs[si], mx, my, &this_sw, &this_sh);
+                        draw_shape_spec(cr, sk, mt, mt->shape_specs[si], mx, my, &this_sw, &this_sh);
                         cairo_pattern_destroy(cairo_pop_group(cr));
                         cairo_restore(cr);
                     }
@@ -2079,7 +2671,11 @@ static void layout_and_draw_skin(cairo_t *cr, WidgetInst *w, int draw) {
                 int is_audio = 0;
                 if (mt->num_measures > 0) {
                     const RmMeasure *m = rm_find_measure(sk, mt->measure_names[0]);
-                    if (m && m->kind == RM_M_AUDIO) is_audio = 1;
+                    if (m && (m->kind == RM_M_AUDIO ||
+                              (m->kind == RM_M_CALC && (strcasestr(m->formula, "MeasureAudio") != NULL ||
+                                                        strcasestr(m->name, "Audio") != NULL)))) {
+                        is_audio = 1;
+                    }
                 }
                 int inv_vis = is_audio && (skin_var_double(sk, "InvertVisualizer", 0.0) > 0.5);
                 int drop_sh = is_audio && (skin_var_double(sk, "EnableDropShadow", 0.0) > 0.5);
@@ -3589,7 +4185,7 @@ static int render_skin_preview(const char *ini_path, const char *out_path) {
     copy_cstr(sm.ip_address, sizeof(sm.ip_address), "192.168.1.42");
     sm.audio_rms = 0.62;
     for (int b = 0; b < RM_MAX_AUDIO_BANDS; b++)
-        sm.audio_bands[b] = 0.2 + 0.55 * fabs(sin((double)b * 0.28));
+        sm.audio_bands[b] = 0.04 + 0.24 * fabs(sin((double)b * 0.28)) * (1.0 - 0.006 * (double)b);
     sm.num_top_cpu = 3;
     copy_cstr(sm.top_cpu[0].name, sizeof(sm.top_cpu[0].name), "firefox");
     sm.top_cpu[0].pid = 1842; sm.top_cpu[0].cpu_pct = 18.4; sm.top_cpu[0].mem_pct = 9.2;
@@ -3601,7 +4197,7 @@ static int render_skin_preview(const char *ini_path, const char *out_path) {
     memcpy(sm.top_mem, sm.top_cpu, sizeof(sm.top_cpu));
     g_metrics = sm;
 
-    WidgetInst w;
+    static WidgetInst w;
     memset(&w, 0, sizeof(w));
     w.enabled = 1;
     w.opacity_pct = 100;
@@ -3615,7 +4211,15 @@ static int render_skin_preview(const char *ini_path, const char *out_path) {
         fprintf(stderr, "purrallax-widgets: failed to load skin %s\n", ini_path);
         return 1;
     }
+    register_skin_fonts(&w.skin);
+    seed_weather_mocks(&w.skin);
+    w.loaded = 1;
+    g_in_preview = 1;
     rm_update_skin(&w.skin, &sm, 1920, 1080);
+    if (w.skin.on_refresh_action[0]) execute_rm_action(&w, w.skin.on_refresh_action);
+    run_measure_conditions(&w);
+    rm_update_skin(&w.skin, &sm, 1920, 1080);
+    g_in_preview = 0;
 
     // Seed gentle sample wave into any histogram meters so previews look alive
     for (int i = 0; i < w.skin.num_meters; i++) {

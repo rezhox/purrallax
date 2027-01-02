@@ -10,12 +10,13 @@
 extern "C" {
 #endif
 
-#define RM_MAX_VARS 128
-#define RM_MAX_MEASURES 64
-#define RM_MAX_METERS 64
+#define RM_MAX_VARS 192
+#define RM_MAX_MEASURES 256
+#define RM_MAX_METERS 192
 #define RM_MAX_UNSUP 16
 #define RM_MAX_SHAPES 8
-#define RM_MAX_SUBS 8
+#define RM_MAX_GRADS 4
+#define RM_MAX_SUBS 32
 #define RM_MAX_STYLES 24
 #define RM_MAX_STYLE_KVS 20
 #define RM_MAX_AUDIO_BANDS 64
@@ -29,7 +30,7 @@ typedef struct {
 
 typedef struct {
     char key[64];
-    char val[RM_MAX_STR];
+    char val[1024];
 } RmVar;
 
 typedef struct {
@@ -276,13 +277,17 @@ typedef struct {
     int hist_head;
     int hist_count;
 
-    // Shape (supports Shape=, Shape2=, ..., Shape16= with dynamic [Measure] refs)
+    // Shape (supports Shape=, Shape2=, ..., Shape8= with dynamic [Measure] refs & named gradients)
     char shape_specs[RM_MAX_SHAPES][RM_MAX_LONG];
     int num_shapes;
+    char grad_names[RM_MAX_GRADS][48];
+    char grad_specs[RM_MAX_GRADS][RM_MAX_STR];
+    int num_grads;
 
     // Image / Rotator / Button
     char image_expr[RM_MAX_LONG];
     char image_path[RM_MAX_LONG];
+    char image_dir[RM_MAX_LONG];
     char mask_image_path[RM_MAX_LONG];
     char button_image_path[RM_MAX_LONG];
     double image_alpha;
@@ -336,6 +341,10 @@ typedef struct {
     char context_titles[8][64];
     char context_actions[8][RM_MAX_STR];
     int num_context;
+    char group[96];
+    char root_config[96];
+    char root_config_path[RM_MAX_LONG];
+    char current_config[192];
 
     // Variables & Styles
     RmVar vars[RM_MAX_VARS];
@@ -435,10 +444,13 @@ void rm_expand_measures(const RmSkin *skin, const char *in, char *out, size_t ou
 void rm_decode_escapes(char *s, size_t sz);
 void rm_resolve_path(const char *base_dir, const char *rel, char *out, size_t out_sz);
 const RmMeasure *rm_find_measure(const RmSkin *skin, const char *name);
+RmMeasure *rm_find_measure_mut(RmSkin *skin, const char *name);
 RmMeter *rm_find_meter_mut(RmSkin *skin, const char *name);
 const RmStyle *rm_find_style_const(const RmSkin *skin, const char *name);
 const char *rm_find_style_kv(const RmSkin *skin, const char *style_name, const char *key);
 void rm_set_var(RmSkin *skin, const char *key, const char *val);
+const char *rm_get_var(const RmSkin *skin, const char *key);
+int rm_write_key_value_file(const char *path, const char *section, const char *key, const char *value);
 void rm_set_meter_hidden(RmSkin *skin, const char *name, int hidden);
 void rm_set_group_hidden(RmSkin *skin, const char *group, int hidden);
 void rm_apply_str_case(char *s, int mode);

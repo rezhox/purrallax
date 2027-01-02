@@ -38,6 +38,7 @@
 
 typedef struct {
     struct wl_output *out;
+    uint32_t reg_name;
     int32_t x, y, w, h;
     int has_mode;
     char name[64];
@@ -71,6 +72,7 @@ typedef struct {
 } BufRef;
 
 static struct wl_display *g_wl = NULL;
+static struct wl_registry *g_reg = NULL;
 static struct wl_compositor *g_comp = NULL;
 static struct zwp_linux_dmabuf_v1 *g_dmabuf = NULL;
 static struct wl_shm *g_shm = NULL;
@@ -532,12 +534,24 @@ static void on_global(void *d, struct wl_registry *reg, uint32_t name, const cha
     } else if (strcmp(iface, wl_output_interface.name) == 0 && g_num_outs < MAX_OUTPUTS) {
         OutInfo *oi = &g_outs[g_num_outs++];
         memset(oi, 0, sizeof(*oi));
+        oi->reg_name = name;
         uint32_t ov = ver >= 4 ? 4 : (ver < 2 ? ver : 2);
         oi->out = (struct wl_output *)wl_registry_bind(reg, name, &wl_output_interface, ov);
         wl_output_add_listener(oi->out, &g_out_l, oi);
     }
 }
-static void on_global_rm(void *d, struct wl_registry *reg, uint32_t name) { (void)d; (void)reg; (void)name; }
+static void on_global_rm(void *d, struct wl_registry *reg, uint32_t name) {
+    (void)d; (void)reg;
+    for (int i = 0; i < g_num_outs; i++) {
+        if (g_outs[i].reg_name == name) {
+            if (g_connector[0] && strcmp(g_outs[i].name, g_connector) == 0) {
+                /* Pinned monitor was unplugged: exit cleanly instead of falling back onto Display 1. */
+                g_stop = 1;
+            }
+            break;
+        }
+    }
+}
 static const struct wl_registry_listener g_reg_l = { .global = on_global, .global_remove = on_global_rm };
 
 static void release_slot(BufferSlot *slot) {
@@ -827,13 +841,15 @@ int32_t purr_dmabuf_init(const char *video_path) {
         }
         // Never hijack monitor 0 (eDP-1) when a pinned connector is absent.
         if (target_out_idx < 0) {
-            if (reg) wl_registry_destroy(reg);
+            if (reg) { wl_registry_destroy(reg); reg = NULL; }
             return -13;
         }
     } else if (g_monitor_idx >= 0 && g_monitor_idx < g_num_outs) {
         target_out_idx = g_monitor_idx;
     }
-    if (reg) { wl_registry_destroy(reg); reg = NULL; }
+    /* Keep registry alive so on_global_rm fires if a pinned monitor is unplugged. */
+    g_reg = reg;
+    reg = NULL;
 
     int use_span = (strcmp(g_arrange, "span") == 0 && target_out_idx < 0 && !g_connector[0] && g_num_outs > 1 && !g_layer_shell);
     if (use_span) {
@@ -1384,5 +1400,6 @@ void purr_dmabuf_shutdown(void) {
     if (g_dmabuf) { zwp_linux_dmabuf_v1_destroy(g_dmabuf); g_dmabuf = NULL; }
     if (g_shm) { wl_shm_destroy(g_shm); g_shm = NULL; }
     if (g_comp) { wl_compositor_destroy(g_comp); g_comp = NULL; }
+    if (g_reg) { wl_registry_destroy(g_reg); g_reg = NULL; }
     if (g_wl) { wl_display_disconnect(g_wl); g_wl = NULL; }
 }

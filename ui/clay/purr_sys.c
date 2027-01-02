@@ -1629,23 +1629,40 @@ static bool try_add_rmskin_manager(GPtrArray *out, GHashTable *saved, const char
     bool ok = g_key_file_load_from_file(kf, rmskin, G_KEY_FILE_NONE, NULL);
     if (!ok) { g_key_file_free(kf); return false; }
     gchar *load = g_key_file_get_string(kf, "rmskin", "Load", NULL);
-    if (!load || !load[0]) { g_free(load); g_key_file_free(kf); return false; }
+    gchar *ltype = g_key_file_get_string(kf, "rmskin", "LoadType", NULL);
     gchar *name = g_key_file_get_string(kf, "rmskin", "Name", NULL);
     gchar *author = g_key_file_get_string(kf, "rmskin", "Author", NULL);
-    for (char *p = load; *p; p++) if (*p == '\\') *p = '/';
-    char entry[1024];
-    snprintf(entry, sizeof(entry), "%s/Skins/%s", pack_dir, load);
-    if (!g_file_test(entry, G_FILE_TEST_IS_REGULAR)) {
-        snprintf(entry, sizeof(entry), "%s/%s", pack_dir, load);
-        if (!g_file_test(entry, G_FILE_TEST_IS_REGULAR)) {
-            g_free(load); g_free(name); g_free(author); g_key_file_free(kf);
-            return false;
+    char entry[1024] = "";
+    if (load && load[0]) {
+        for (char *p = load; *p; p++) if (*p == '\\') *p = '/';
+        if (!ltype || g_ascii_strcasecmp(ltype, "Skin") == 0) {
+            snprintf(entry, sizeof(entry), "%s/Skins/%s", pack_dir, load);
+            if (!g_file_test(entry, G_FILE_TEST_IS_REGULAR)) {
+                snprintf(entry, sizeof(entry), "%s/%s", pack_dir, load);
+                if (!g_file_test(entry, G_FILE_TEST_IS_REGULAR)) entry[0] = '\0';
+            }
         }
     }
-    char *bn = g_path_get_basename(pack_dir);
-    add_skin_row(out, saved, entry, (name && name[0]) ? name : bn, "Imported", true, name, author);
-    g_free(bn); g_free(load); g_free(name); g_free(author); g_key_file_free(kf);
-    return true;
+    /* For LoadType=Layout packs (e.g. Conky Vision, Enmon, Robik), prefer a single
+     * Settings/Settings.ini manager card when shipped so one toggle controls the suite! */
+    if (!entry[0]) {
+        char cand[1024];
+        snprintf(cand, sizeof(cand), "%s/Settings/Settings.ini", pack_dir);
+        if (g_file_test(cand, G_FILE_TEST_IS_REGULAR)) scopy(entry, sizeof(entry), cand);
+        else {
+            snprintf(cand, sizeof(cand), "%s/Skins/%s/Settings/Settings.ini", pack_dir, (name && name[0]) ? name : "");
+            if (g_file_test(cand, G_FILE_TEST_IS_REGULAR)) scopy(entry, sizeof(entry), cand);
+        }
+    }
+    bool added = false;
+    if (entry[0]) {
+        char *bn = g_path_get_basename(pack_dir);
+        add_skin_row(out, saved, entry, (name && name[0]) ? name : bn, "Imported", true, name, author);
+        g_free(bn);
+        added = true;
+    }
+    g_free(ltype); g_free(load); g_free(name); g_free(author); g_key_file_free(kf);
+    return added;
 }
 
 static bool is_conky_widget_file(const char *path, const char *name) {
@@ -1676,7 +1693,12 @@ static void scan_skins(GPtrArray *out, GHashTable *saved, const char *dir, bool 
         if (g_file_test(full, G_FILE_TEST_IS_DIR)) {
             if (de->d_name[0] != '.' &&
                 g_ascii_strcasecmp(de->d_name, "@Resources") != 0 &&
-                g_ascii_strcasecmp(de->d_name, "Addons") != 0)
+                g_ascii_strcasecmp(de->d_name, "Addons") != 0 &&
+                g_ascii_strcasecmp(de->d_name, "Layouts") != 0 &&
+                g_ascii_strcasecmp(de->d_name, "Filler") != 0 &&
+                g_ascii_strcasecmp(de->d_name, "Extra") != 0 &&
+                g_ascii_strcasecmp(de->d_name, "Position Help") != 0 &&
+                g_ascii_strcasecmp(de->d_name, "X,Y Position Help") != 0)
                 scan_skins(out, saved, full, is_user, depth + 1);
         } else if (is_conky_widget_file(full, de->d_name)) {
             char *par = g_path_get_dirname(full), *pbn = g_path_get_basename(par);
@@ -1782,9 +1804,15 @@ void purr_widgets_sync_daemon(GPtrArray *rows, bool edit_mode) {
 }
 
 bool purr_widgets_render_preview(const char *ini_path, const char *png_out) {
-    if (g_file_test(png_out, G_FILE_TEST_IS_REGULAR)) return true;
     char bdir[512], wbin[640]; purr_sys_get_paths(NULL, 0, NULL, 0, bdir, sizeof(bdir));
     snprintf(wbin, sizeof(wbin), "%s/purrallax-widgets", bdir);
+    struct stat st_out, st_ini, st_bin;
+    if (stat(png_out, &st_out) == 0 && st_out.st_size > 0) {
+        bool fresh = true;
+        if (ini_path && stat(ini_path, &st_ini) == 0 && st_ini.st_mtime > st_out.st_mtime) fresh = false;
+        if (stat(wbin, &st_bin) == 0 && st_bin.st_mtime > st_out.st_mtime) fresh = false;
+        if (fresh) return true;
+    }
     if (access(wbin, X_OK) != 0) return false;
     char *av[] = { wbin, "--preview", (char *)ini_path, (char *)png_out, "420", "220", NULL };
     gint rc = -1;
@@ -1817,14 +1845,48 @@ bool purr_widgets_import_rmskin(const char *rmskin_path) {
                            NULL, NULL, NULL, NULL, &rc, NULL) && rc == 0;
     if (ok) {
         char *sub = g_build_filename(tmp, "Skins", NULL);
-        const char *src = g_file_test(sub, G_FILE_TEST_IS_DIR) ? sub : tmp;
+        char *tsub = g_build_filename(tmp, "Template", "Skins", NULL);
+        const char *src = g_file_test(sub, G_FILE_TEST_IS_DIR) ? sub
+                        : (g_file_test(tsub, G_FILE_TEST_IS_DIR) ? tsub : tmp);
+        /* Remember the top-level pack folder name so we preserve RMSKIN.ini & Layouts/ inside it! */
+        char pack_name[160] = "";
+        if (src != tmp) {
+            DIR *sd = opendir(src);
+            if (sd) {
+                struct dirent *sde;
+                while ((sde = readdir(sd)) != NULL) {
+                    if (sde->d_name[0] == '.') continue;
+                    char *cand = g_build_filename(src, sde->d_name, NULL);
+                    if (g_file_test(cand, G_FILE_TEST_IS_DIR)) { scopy(pack_name, sizeof(pack_name), sde->d_name); g_free(cand); break; }
+                    g_free(cand);
+                }
+                closedir(sd);
+            }
+        }
         char src_dot[768];
         snprintf(src_dot, sizeof(src_dot), "%s/.", src);
         char *cp[] = { "cp", "-rn", src_dot, ud, NULL };
         gint cprc = -1;
         ok = g_spawn_sync(NULL, cp, NULL, G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
                           NULL, NULL, NULL, NULL, &cprc, NULL) && cprc == 0;
+        if (ok && pack_name[0]) {
+            char rms_src[768], rms_dst[768], lay_src[768], lay_dst[768];
+            snprintf(rms_src, sizeof(rms_src), "%s/RMSKIN.ini", tmp);
+            snprintf(rms_dst, sizeof(rms_dst), "%s/%s/RMSKIN.ini", ud, pack_name);
+            if (g_file_test(rms_src, G_FILE_TEST_IS_REGULAR)) {
+                gchar *rd = NULL; gsize rl = 0;
+                if (g_file_get_contents(rms_src, &rd, &rl, NULL)) { g_file_set_contents(rms_dst, rd, (gssize)rl, NULL); g_free(rd); }
+            }
+            snprintf(lay_src, sizeof(lay_src), "%s/Layouts", tmp);
+            snprintf(lay_dst, sizeof(lay_dst), "%s/%s/Layouts", ud, pack_name);
+            if (g_file_test(lay_src, G_FILE_TEST_IS_DIR)) {
+                char *cpl[] = { "cp", "-rn", lay_src, lay_dst, NULL };
+                g_spawn_sync(NULL, cpl, NULL, G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
+                             NULL, NULL, NULL, NULL, NULL, NULL);
+            }
+        }
         g_free(sub);
+        g_free(tsub);
     }
     char *rm[] = { "rm", "-rf", tmp, NULL };
     g_spawn_sync(NULL, rm, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, NULL, NULL, NULL);

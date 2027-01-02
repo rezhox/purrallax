@@ -152,6 +152,7 @@ export default class PurrallaxAnchorExtension extends Extension {
             }
         });
         this._monitorsId = Main.layoutManager.connect('monitors-changed', () => {
+            this._reconcileMonitors();
             for (const win of this._entries.keys())
                 this._apply(win);
             this._applyBarAppearance();
@@ -382,12 +383,117 @@ export default class PurrallaxAnchorExtension extends Extension {
         return title.startsWith('Purrallax Wallpaper Engine') || title.startsWith('Purrallax Static');
     }
 
+    _sanitizeConnector(conn) {
+        return String(conn || '').replace(/[^A-Za-z0-9._-]/g, '_');
+    }
+
+    _workerPinnedConnector(win) {
+        const title = win?.get_title?.() || '';
+        const match = title.match(/\[mon:([^\]]+)\]/);
+        return match ? match[1].trim() : null;
+    }
+
+    _isMonitorKeyConnected(key) {
+        const monitors = Main.layoutManager?.monitors || [];
+        if (monitors.length === 0)
+            return false;
+        if (/^\d+$/.test(key)) {
+            const want = parseInt(key, 10);
+            return want >= 0 && want < monitors.length;
+        }
+        return this._monitorIndexForConnector(key) >= 0;
+    }
+
+    _reconcileMonitors() {
+        const monitors = Main.layoutManager?.monitors || [];
+        if (monitors.length === 0)
+            return;
+        // Hide any worker pinned to a disconnected monitor immediately so it never
+        // migrates onto or overlaps Display 1.
+        for (const [win, entry] of this._entries) {
+            if (!this._isWorker(win))
+                continue;
+            const key = this._workerPinnedConnector(win);
+            if (!key)
+                continue;
+            const connected = this._isMonitorKeyConnected(key);
+            if (!connected) {
+                entry.orphaned = true;
+                entry.fading = false;
+                try {
+                    const actor = win.get_compositor_private();
+                    if (actor) {
+                        actor.remove_all_transitions();
+                        actor.hide();
+                        actor.opacity = 0;
+                    }
+                } catch (_e) {}
+            } else if (entry.orphaned) {
+                entry.orphaned = false;
+            }
+        }
+
+        // Schedule cleanup (quit) of orphaned per-monitor daemons after a brief 500ms
+        // grace window so transient DPMS modesets don't kill a live wallpaper.
+        if (!this._orphanQuitTimers)
+            this._orphanQuitTimers = new Map();
+        const rt = GLib.getenv('XDG_RUNTIME_DIR');
+        if (!rt)
+            return;
+        const connectedSafe = new Set(monitors.map(m => this._sanitizeConnector(m?.connector)));
+        const seenMissing = new Set();
+        try {
+            const dir = Gio.File.new_for_path(rt);
+            const en = dir.enumerate_children('standard::name', Gio.FileQueryInfoFlags.NONE, null);
+            let info;
+            while ((info = en.next_file(null)) !== null) {
+                const fn = info.get_name();
+                if (!fn.startsWith('purrallax-m-') || !fn.endsWith('.sock'))
+                    continue;
+                const conn = fn.slice('purrallax-m-'.length, -'.sock'.length);
+                if (connectedSafe.has(conn)) {
+                    const tid = this._orphanQuitTimers.get(fn);
+                    if (tid) {
+                        GLib.source_remove(tid);
+                        this._orphanQuitTimers.delete(fn);
+                    }
+                    continue;
+                }
+                seenMissing.add(fn);
+                if (!this._orphanQuitTimers.has(fn)) {
+                    const tid = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => {
+                        this._orphanQuitTimers?.delete(fn);
+                        const curMons = Main.layoutManager?.monitors || [];
+                        if (curMons.length === 0)
+                            return GLib.SOURCE_REMOVE;
+                        const curSafe = new Set(curMons.map(m => this._sanitizeConnector(m?.connector)));
+                        if (!curSafe.has(conn)) {
+                            this._sendIpcTo(fn, 'quit');
+                            this._debug(`quit orphaned daemon ${fn}`);
+                        }
+                        return GLib.SOURCE_REMOVE;
+                    });
+                    this._orphanQuitTimers.set(fn, tid);
+                }
+            }
+            en.close(null);
+        } catch (_e) {}
+        for (const [fn, tid] of Array.from(this._orphanQuitTimers.entries())) {
+            if (!seenMissing.has(fn)) {
+                GLib.source_remove(tid);
+                this._orphanQuitTimers.delete(fn);
+            }
+        }
+    }
+
     _monitorIndexForConnector(conn) {
         const monitors = Main.layoutManager.monitors || [];
+        const safeConn = this._sanitizeConnector(conn);
         // Prefer Main.layoutManager.monitors[].connector so the returned index
         // strictly matches the exact monitors[idx] geometry array.
         for (let i = 0; i < monitors.length; i++) {
-            if (monitors[i]?.connector === conn)
+            const mc = monitors[i]?.connector;
+            if (mc === conn || (safeConn && this._sanitizeConnector(mc) === safeConn))
                 return i;
         }
         try {
@@ -428,11 +534,13 @@ export default class PurrallaxAnchorExtension extends Extension {
                     const want = parseInt(key, 10);
                     if (want >= 0 && want < monitors.length)
                         return monitors[want];
-                    return monitors[0];
+                    return null;
                 }
                 const cidx = this._monitorIndexForConnector(key);
                 if (cidx >= 0 && cidx < monitors.length)
                     return monitors[cidx];
+                // Disconnected monitor: NEVER fall back to Display 1 / primary monitor!
+                return null;
             }
             let idx = -1;
             try {
@@ -455,6 +563,20 @@ export default class PurrallaxAnchorExtension extends Extension {
         if (!entry)
             return;
         const rect = this._rectFor(win);
+        if (!rect) {
+            entry.orphaned = true;
+            entry.fading = false;
+            try {
+                const actor = win.get_compositor_private();
+                if (actor) {
+                    actor.remove_all_transitions();
+                    actor.hide();
+                    actor.opacity = 0;
+                }
+            } catch (_e) {}
+            return;
+        }
+        entry.orphaned = false;
 
         let type = -1;
         try {
@@ -1019,7 +1141,7 @@ export default class PurrallaxAnchorExtension extends Extension {
             const actor = win.get_compositor_private();
             if (!actor)
                 continue;
-            if (hide) {
+            if (hide || entry.orphaned) {
                 if (!entry.hidden || actor.visible) {
                     entry.hidden = true;
                     entry.fading = false;
@@ -1040,13 +1162,15 @@ export default class PurrallaxAnchorExtension extends Extension {
                 // Keep covering the top bar if Mutter/animations reset translation.
                 try {
                     const rect = this._rectFor(win);
-                    const f = win.get_frame_rect();
-                    const tx = rect.x - f.x;
-                    const ty = rect.y - f.y;
-                    if (actor.translation_x !== tx)
-                        actor.translation_x = tx;
-                    if (actor.translation_y !== ty)
-                        actor.translation_y = ty;
+                    if (rect) {
+                        const f = win.get_frame_rect();
+                        const tx = rect.x - f.x;
+                        const ty = rect.y - f.y;
+                        if (actor.translation_x !== tx)
+                            actor.translation_x = tx;
+                        if (actor.translation_y !== ty)
+                            actor.translation_y = ty;
+                    }
                 } catch (_e) {}
             }
         }
@@ -2193,6 +2317,13 @@ export default class PurrallaxAnchorExtension extends Extension {
         if (this._origShouldAnimate && Main.wm) {
             Main.wm._shouldAnimateActor = this._origShouldAnimate;
             this._origShouldAnimate = null;
+        }
+        if (this._orphanQuitTimers) {
+            for (const tid of this._orphanQuitTimers.values()) {
+                try { GLib.source_remove(tid); } catch (_e) {}
+            }
+            this._orphanQuitTimers.clear();
+            this._orphanQuitTimers = null;
         }
         if (this._tickId) {
             GLib.source_remove(this._tickId);
